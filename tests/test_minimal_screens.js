@@ -76,7 +76,7 @@ check("the statusbar theme switch is gone",
   !html.includes("theme-switch") && !html.includes("data-theme-set"));
 check("the statusbar center shows when files were last updated",
   html.includes('id="last-update"') && mjs.includes("last_change") &&
-  mjs.includes("Обновлено") && mjs.includes("setInterval"));
+  mjs.includes('"minimal.lastupdate.updated"') && mjs.includes("setInterval"));
 check("cards show a hover preview",
   html.includes('id="hover-preview"') && mjs.includes("wireHover") &&
   mjs.includes("/api/preview?id="));
@@ -126,6 +126,9 @@ check("screens are styled", css.includes("#settings-screen") && css.includes("#l
 // as the settings, the window-mode picker is the same card component in both,
 // and the launcher's actions sit in the same floating pill.
 check("launcher reuses the settings page anatomy", html.includes('class="set-page ln-page"'));
+check("sidebar navigation is scoped to the settings screen",
+  js.includes('".set-main .set-page"'));
+check("opening the launcher restores its page", js.includes('document.querySelector(".ln-page").hidden'));
 check("mode picker is one component in both screens",
   (html.match(/class="mini-window"/g) || []).length === 2 &&
   (html.match(/class="mini-launcher"/g) || []).length === 2 &&
@@ -161,12 +164,13 @@ check("the eye icon is replaced by the menu-layout tiles",
 // found files instead of a percent, the bar holds 99% until the run really
 // finishes, and the panel dismisses itself on success.
 check("progress statuses are localized",
-  js.includes("STATUS_RU") && js.includes('undecodable: "Не читается"') &&
-  js.includes('finalize: "Финализация"'));
+  js.includes("STATUS_KEYS") && js.includes('"minimal.status.undecodable"') &&
+  js.includes('"minimal.status.finalize"'));
 check("the bar holds 99% until the job really finishes", js.includes("Math.min(99"));
-check("the scan phase shows found files, not a percent", js.includes("найдено"));
+check("the scan phase shows found files, not a percent",
+  js.includes('"minimal.progress.found"'));
 check("the panel dismisses itself after success",
-  js.includes("hideProgressTimer") && js.includes('"Готово"'));
+  js.includes("hideProgressTimer") && js.includes('"minimal.progress.done"'));
 check("hover preview marks matched words on the screenshot",
   mjs.includes("/api/ocr-boxes") && mjs.includes("hv-box"));
 check("details render the screenshot with the marker boxes",

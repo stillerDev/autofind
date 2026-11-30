@@ -38,6 +38,7 @@ function showScreen(name) {
   hideScreens();
   $("settings-screen").hidden = name !== "settings";
   $("launcher-screen").hidden = name !== "launcher";
+  document.querySelector(".ln-page").hidden = name !== "launcher";
   syncThemeControls();
   syncMenuStyle();
   if (name === "settings") syncScreenSettings();
@@ -106,10 +107,12 @@ function showSetPage(name, label) {
     page.className = "set-page";
     page.dataset.setName = name;
     page.innerHTML = `<h1>${esc(label)}</h1>
-      <p class="lead">Этот раздел доступен в классическом окне AutoFind.</p>`;
+      <p class="lead">${esc(t("minimal.placeholderSection"))}</p>`;
     document.querySelector(".set-main").appendChild(page);
   }
-  document.querySelectorAll(".set-page").forEach((node) => { node.hidden = true; });
+  // The launcher page is also a .set-page, but it belongs to the other screen.
+  // Hiding it here makes the launcher look empty after a settings visit.
+  document.querySelectorAll(".set-main .set-page").forEach((node) => { node.hidden = true; });
   page.hidden = false;
   document.querySelectorAll(".side-item").forEach((node) => {
     node.classList.toggle("active", node.dataset.setPage === name);
@@ -146,15 +149,41 @@ let openMode = "launcher";
 try { openMode = localStorage.getItem("autofind.minimal.openMode") || "launcher"; } catch (error) { /* default */ }
 selectOpenMode(openMode);
 
+/* The selector writes both keys: the minimal choice keeps "auto" so the
+   launcher can follow the system again, while setLang drives the shared table
+   that translates this page and the classic window. */
+function applyMinimalLanguage() {
+  applyStaticText();
+  document.title = t("minimal.title");
+  refreshMinimalText();
+  syncThemeControls();
+  syncMenuStyle();
+}
+
+function chosenLang() {
+  let choice = "auto";
+  try { choice = localStorage.getItem("autofind.minimal.lang") || "auto"; } catch (error) { /* default */ }
+  return I18N[choice] ? choice : "auto";
+}
+
 const langSelect = $("screen-lang");
-try { langSelect.value = localStorage.getItem("autofind.minimal.lang") || "auto"; } catch (error) { /* default */ }
-langSelect.addEventListener("change", () => remember("autofind.minimal.lang", langSelect.value));
+langSelect.value = chosenLang();
+let activeLang = chosenLang() === "auto" ? detectLang(false) : chosenLang();
+if (I18N[activeLang] && activeLang !== currentLang()) setLang(activeLang);
+applyMinimalLanguage();
+
+langSelect.addEventListener("change", () => {
+  remember("autofind.minimal.lang", langSelect.value);
+  const code = langSelect.value === "auto" ? detectLang(false) : langSelect.value;
+  if (I18N[code] && code !== currentLang()) setLang(code);
+  applyMinimalLanguage();
+});
 
 $("hotkey-change").addEventListener("click", (event) => {
   event.stopImmediatePropagation();
   capturingHotkey = true;
   const button = event.currentTarget;
-  button.textContent = "Нажмите сочетание…";
+  button.textContent = t("minimal.capture");
   const capture = (keyEvent) => {
     keyEvent.preventDefault();
     keyEvent.stopImmediatePropagation();
@@ -169,7 +198,7 @@ $("hotkey-change").addEventListener("click", (event) => {
       keys.forEach((node, index) => { node.textContent = parts[index] || ""; });
       remember("autofind.minimal.hotkey", parts.join(" + "));
     }
-    button.textContent = "Изменить";
+    button.textContent = t("minimal.change");
     capturingHotkey = false;
     document.removeEventListener("keydown", capture, true);
   };
@@ -202,22 +231,24 @@ function renderRoots() {
   $("scr-roots").innerHTML = paths.map((path) => {
     const rule = screenState.rules[path] || {};
     const extras = [];
-    if (rule.exclusions && rule.exclusions.length) extras.push(`исключения: ${rule.exclusions.length}`);
-    if (rule.max_file_mb) extras.push(`до ${rule.max_file_mb} МБ`);
+    if (rule.exclusions && rule.exclusions.length) {
+      extras.push(t("minimal.rule.exclusions", { n: rule.exclusions.length }));
+    }
+    if (rule.max_file_mb) extras.push(t("minimal.rule.maxSize", { n: rule.max_file_mb }));
     return `<label class="set-row">
       <span class="root-path">${esc(path)}${extras.length ? `<small>${esc(extras.join(" · "))}</small>` : ""}</span>
       <input type="checkbox" data-root="${esc(path)}"${rule.enabled !== false ? " checked" : ""}>
     </label>`;
-  }).join("") || `<p class="settings-note">Папки индекса ещё не заданы.</p>`;
+  }).join("") || `<p class="settings-note">${esc(t("minimal.emptyRoots"))}</p>`;
 }
 
 function renderStats(stats) {
   if (!stats) { $("scr-stats").innerHTML = ""; return; }
-  const fmt = (value) => Number(value || 0).toLocaleString("ru-RU");
+  const fmt = (value) => Number(value || 0).toLocaleString(dateLocale());
   const rows = [
-    ["Файлы", fmt(stats.files)], ["Фрагменты", fmt(stats.chunks)],
-    ["Изображения", fmt(stats.images)], ["С OCR-текстом", fmt(stats.ocr_images)],
-    ["Вектора", fmt(stats.vectors)], ["Размер базы", size(stats.db_bytes)],
+    [t("minimal.stats.files"), fmt(stats.files)], [t("minimal.stats.chunks"), fmt(stats.chunks)],
+    [t("minimal.stats.images"), fmt(stats.images)], [t("minimal.stats.ocrImages"), fmt(stats.ocr_images)],
+    [t("minimal.stats.vectors"), fmt(stats.vectors)], [t("minimal.stats.db"), size(stats.db_bytes)],
   ];
   $("scr-stats").innerHTML = rows.map(([label, value]) =>
     `<div class="stat"><span>${esc(label)}</span><b>${esc(value)}</b></div>`).join("");
@@ -243,12 +274,12 @@ async function syncScreenSettings() {
   startBox.checked = Boolean(autostart && autostart.enabled);
   startBox.disabled = !autostart || !autostart.supported;
   startBox.title = !autostart || !autostart.supported
-    ? "Автозапуск не поддерживается этой системой" : "";
+    ? t("minimal.note.autostartUnsupported") : "";
   syncToggle("scr-privacy", prefs.privacy);
   syncToggle("set-privacy", prefs.privacy);
   $("scr-cats").innerHTML = ((privacy && privacy.categories) || []).map((item) =>
     `<label><input type="checkbox" data-cat="${esc(item.id)}"${item.enabled ? " checked" : ""}> ${esc(item.id)}</label>`
-  ).join("") || `<span class="empty">Категорий нет</span>`;
+  ).join("") || `<span class="empty">${esc(t("minimal.categoryEmpty"))}</span>`;
   syncToggle("scr-minimal-menu", true);
   syncToggle("scr-compact", custom.compact);
   syncToggle("scr-ext", custom.showExt);
@@ -274,7 +305,7 @@ async function syncScreenSettings() {
     renderStats(stats);
     screenNote("");
   } catch (error) {
-    screenNote(`Состояние недоступно: ${error.message}`);
+    screenNote(t("minimal.note.stateUnavailable", { error: error.message }));
   }
   try {
     const data = await api("/api/exclusions");
@@ -291,7 +322,7 @@ async function applyScreenPrivacy() {
       categories: chosen,
     });
   } catch (error) {
-    screenNote(`Ошибка: ${error.message}`);
+    screenNote(t("minimal.note.error", { error: error.message }));
   }
 }
 
@@ -336,7 +367,7 @@ $("scr-autostart").addEventListener("change", async (event) => {
     syncToggle("set-autostart", wanted);
   } catch (error) {
     event.target.checked = !wanted;
-    screenNote(`Ошибка: ${error.message}`);
+    screenNote(t("minimal.note.error", { error: error.message }));
   }
 });
 
@@ -377,10 +408,10 @@ $("scr-detailed").addEventListener("change", (event) => {
 $("scr-purge").addEventListener("click", async (event) => {
   const button = event.currentTarget;
   if (!button.classList.contains("confirm")) {
-    button.textContent = "Точно удалить?";
+    button.textContent = t("minimal.purge.confirm");
     button.classList.add("confirm");
     setTimeout(() => {
-      button.textContent = "Удалить приватное из индекса";
+      button.textContent = t("minimal.purge");
       button.classList.remove("confirm");
     }, 4000);
     return;
@@ -388,14 +419,14 @@ $("scr-purge").addEventListener("click", async (event) => {
   button.disabled = true;
   try {
     await postJSON("/api/privacy/purge", {});
-    button.textContent = "Готово";
+    button.textContent = t("minimal.purge.done");
     load();
   } catch (error) {
-    screenNote(`Ошибка: ${error.message}`);
+    screenNote(t("minimal.note.error", { error: error.message }));
   } finally {
     button.disabled = false;
     button.classList.remove("confirm");
-    setTimeout(() => { button.textContent = "Удалить приватное из индекса"; }, 2000);
+    setTimeout(() => { button.textContent = t("minimal.purge"); }, 2000);
   }
 });
 
@@ -407,12 +438,17 @@ $("scr-selftest").addEventListener("click", async (event) => {
     const report = await api("/api/self-test");
     out.hidden = false;
     out.textContent = report.ok
-      ? `Ок: файлы ${report.files}, фрагменты ${report.chunks}, тексты ${report.texts}, изображения ${report.images}` +
-        (report.issues && report.issues.length ? `; замечания: ${report.issues.join("; ")}` : "")
-      : `Проблемы: ${(report.issues || []).join("; ") || "неизвестно"}`;
+      ? t("minimal.selftest.ok", {
+          files: report.files, chunks: report.chunks,
+          texts: report.texts, images: report.images,
+        }) + (report.issues && report.issues.length
+          ? t("minimal.selftest.issues", { issues: report.issues.join("; ") }) : "")
+      : t("minimal.selftest.problems", {
+          issues: (report.issues || []).join("; ") || t("minimal.selftest.unknown"),
+        });
   } catch (error) {
     out.hidden = false;
-    out.textContent = `Ошибка: ${error.message}`;
+    out.textContent = t("minimal.note.error", { error: error.message });
   } finally {
     button.disabled = false;
   }
@@ -426,24 +462,30 @@ $("scr-replay").addEventListener("click", async () => {
 /* ---------------------------------------------------------------- indexing */
 
 function fmtEta(seconds) {
-  if (!Number.isFinite(seconds) || seconds <= 1) return "~ 1 с";
-  if (seconds < 60) return `~ ${Math.ceil(seconds)} с`;
-  if (seconds < 3600) return `~ ${Math.ceil(seconds / 60)} мин`;
-  return `~ ${(seconds / 3600).toFixed(1)} ч`;
+  if (!Number.isFinite(seconds) || seconds <= 1) return t("minimal.eta.now");
+  if (seconds < 60) return t("minimal.eta.seconds", { n: Math.ceil(seconds) });
+  if (seconds < 3600) return t("minimal.eta.minutes", { n: Math.ceil(seconds / 60) });
+  return t("minimal.eta.hours", { n: (seconds / 3600).toFixed(1) });
 }
 
-const STATUS_RU = {
-  scan: "Сканирование папок",
-  unchanged: "Без изменений",
-  duplicate: "Дубликат",
-  "same-content": "Дубликат",
-  "seen-image": "Дубликат",
-  "name-only": "Только имя",
-  "no-text": "Без текста",
-  undecodable: "Не читается",
-  error: "Ошибка чтения",
-  finalize: "Финализация",
+/* Server status tokens stay stable; only their labels follow the language. */
+const STATUS_KEYS = {
+  scan: "minimal.status.scan",
+  unchanged: "minimal.status.unchanged",
+  duplicate: "minimal.status.duplicate",
+  "same-content": "minimal.status.duplicate",
+  "seen-image": "minimal.status.duplicate",
+  "name-only": "minimal.status.nameOnly",
+  "no-text": "minimal.status.noText",
+  undecodable: "minimal.status.undecodable",
+  error: "minimal.status.errorRead",
+  finalize: "minimal.status.finalize",
 };
+
+function statusLabel(status) {
+  const key = STATUS_KEYS[status];
+  return key ? t(key) : (status || "");
+}
 
 let hideProgressTimer = 0;
 
@@ -455,13 +497,13 @@ function hideProgressSoon() {
 function setProgress(position, total, elapsed, status, running) {
   const done = Number(position) || 0;
   const all = Number(total) || 0;
-  const label = STATUS_RU[status] || status || "";
+  const label = statusLabel(status);
   if (!all) {
     // The filesystem walk runs before any percent can be honest: show found
     // files instead of a bar racing to 100%.
     $("idx-percent").textContent = "…";
     $("idx-bar").style.width = "24%";
-    $("idx-count").textContent = `${done.toLocaleString("ru-RU")} найдено`;
+    $("idx-count").textContent = t("minimal.progress.found", { n: done.toLocaleString(dateLocale()) });
     $("idx-eta").textContent = "~ —";
     $("idx-status").textContent = label;
     return;
@@ -470,8 +512,9 @@ function setProgress(position, total, elapsed, status, running) {
   // sealed sidecar) holds the bar at 99% instead of claiming completion.
   const pct = running ? Math.min(99, Math.round((done / all) * 100)) : 100;
   $("idx-percent").textContent = `${pct}%`;
-  $("idx-count").textContent =
-    `${done.toLocaleString("ru-RU")} / ${all.toLocaleString("ru-RU")} файлов`;
+  $("idx-count").textContent = t("minimal.progress.count", {
+    done: done.toLocaleString(dateLocale()), all: all.toLocaleString(dateLocale()),
+  });
   $("idx-bar").style.width = `${pct}%`;
   const rate = done > 0 ? (Number(elapsed) || 0) / done : 0;
   $("idx-eta").textContent = fmtEta(all > done ? rate * (all - done) : 0);
@@ -500,9 +543,9 @@ async function startIndex() {
         $("idx-bar").style.width = "100%";
         $("idx-percent").textContent = "100%";
         if (job.error) {
-          $("idx-status").textContent = `Ошибка: ${job.error}`;
+          $("idx-status").textContent = t("minimal.progress.error", { error: job.error });
         } else {
-          $("idx-status").textContent = "Готово";
+          $("idx-status").textContent = t("minimal.progress.done");
           hideProgressSoon();
         }
       }
@@ -522,7 +565,7 @@ $("settings-save-reindex").addEventListener("click", async () => {
   try {
     await savePending();
   } catch (error) {
-    screenNote(`Не сохранено: ${error.message}`);
+    screenNote(t("minimal.note.notSaved", { error: error.message }));
     return;
   }
   hideScreens();
@@ -533,7 +576,7 @@ $("settings-save").addEventListener("click", async () => {
   try {
     await savePending();
   } catch (error) {
-    screenNote(`Не сохранено: ${error.message}`);
+    screenNote(t("minimal.note.notSaved", { error: error.message }));
     return;
   }
   hideScreens();

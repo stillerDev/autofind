@@ -41,20 +41,26 @@ function extension(name) {
   return dot > 0 ? text.slice(dot).toLowerCase().slice(0, 12) : "";
 }
 
+const DATE_LOCALE = { ru: "ru-RU", en: "en-US", zh: "zh-CN" };
+
+function dateLocale() {
+  return DATE_LOCALE[currentLang()] || "en-US";
+}
+
 function ago(seconds) {
   const age = Math.max(0, Date.now() / 1000 - Number(seconds || 0));
-  if (!Number.isFinite(age) || age < 60) return "только что";
-  if (age < 3600) return `${Math.floor(age / 60)} мин. назад`;
-  if (age < 86400) return `${Math.floor(age / 3600)} ч. назад`;
-  if (age < 604800) return `${Math.floor(age / 86400)} дн. назад`;
-  return new Date(Number(seconds) * 1000).toLocaleDateString("ru-RU");
+  if (!Number.isFinite(age) || age < 60) return t("minimal.time.just");
+  if (age < 3600) return t("minimal.time.min", { n: Math.floor(age / 60) });
+  if (age < 86400) return t("minimal.time.hour", { n: Math.floor(age / 3600) });
+  if (age < 604800) return t("minimal.time.day", { n: Math.floor(age / 86400) });
+  return new Date(Number(seconds) * 1000).toLocaleDateString(dateLocale());
 }
 
 function size(bytes) {
   const value = Number(bytes || 0);
-  if (value < 1024) return `${value} Б`;
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} КБ`;
-  return `${(value / 1048576).toFixed(1)} МБ`;
+  if (value < 1024) return t("minimal.size.b", { n: value });
+  if (value < 1024 * 1024) return t("minimal.size.kb", { n: (value / 1024).toFixed(1) });
+  return t("minimal.size.mb", { n: (value / 1048576).toFixed(1) });
 }
 
 function highlight(text, query, minLength = 3) {
@@ -100,7 +106,7 @@ function render() {
   state.selected = -1;
   $("empty").hidden = state.items.length > 0;
   $("count").textContent = state.items.length ? `· ${state.items.length}` : "";
-  $("section-title").textContent = state.query ? "Результаты" : "Недавние";
+  $("section-title").textContent = state.query ? t("minimal.results") : t("minimal.recent");
   closeHover();
 }
 
@@ -156,7 +162,7 @@ async function load() {
     if (seq !== state.seq || searchSuspended()) return;
     state.items = [];
     render();
-    $("status").textContent = `Ошибка: ${error.message}`;
+    $("status").textContent = t("minimal.status.error", { error: error.message });
   }
 }
 
@@ -166,22 +172,26 @@ function renderLastUpdate() {
   const host = $("last-update");
   if (!host) return;
   if (!lastChange) {
-    host.textContent = "Обновлений ещё не было";
+    host.textContent = t("minimal.lastupdate.none");
     host.title = "";
     return;
   }
-  host.textContent = `Обновлено ${ago(lastChange)}`;
-  host.title = `Последнее изменение файлов: ${new Date(lastChange * 1000).toLocaleString("ru-RU")}`;
+  host.textContent = t("minimal.lastupdate.updated", { when: ago(lastChange) });
+  host.title = t("minimal.lastupdate.title", {
+    when: new Date(lastChange * 1000).toLocaleString(dateLocale()),
+  });
 }
 
 async function loadStats() {
   try {
     const data = await api("/api/stats");
-    $("status").textContent = `Файлов: ${Number(data.files || 0).toLocaleString("ru-RU")}`;
+    $("status").textContent = t("minimal.status.files", {
+      n: Number(data.files || 0).toLocaleString(dateLocale()),
+    });
     lastChange = Number(data.last_change) || 0;
     renderLastUpdate();
   } catch (error) {
-    $("status").textContent = "Индекс недоступен";
+    $("status").textContent = t("minimal.status.indexUnavailable");
   }
 }
 
@@ -192,7 +202,7 @@ async function openFile(id, reveal) {
   try {
     await api(`/api/${reveal ? "reveal" : "open"}?id=${id}`);
   } catch (error) {
-    $("status").textContent = `Ошибка: ${error.message}`;
+    $("status").textContent = t("minimal.status.error", { error: error.message });
   }
 }
 
@@ -210,7 +220,7 @@ async function showDetails() {
   panel.hidden = false;
   const body = $("details-body");
   body.innerHTML = `<h2>${esc(item.name)}</h2><p class="path">${esc(item.path)}</p>
-    <p>Загрузка…</p>`;
+    <p>${esc(t("minimal.details.loading"))}</p>`;
   try {
     const data = await api(`/api/preview?id=${item.file_id}&chars=1400`);
     if (seq !== state.detailsSeq) return;
@@ -222,16 +232,16 @@ async function showDetails() {
       <p class="path">${esc(data.path || item.path)}</p>
       ${shot}
       <dl>
-        <dt>Тип</dt><dd>${esc(data.kind || item.kind || "—")}</dd>
-        <dt>Размер</dt><dd>${esc(size(data.size ?? item.size))}</dd>
-        <dt>Изменён</dt><dd>${esc(new Date(Number(data.mtime || item.mtime) * 1000).toLocaleString("ru-RU"))}</dd>
-        <dt>Открытий</dt><dd>${esc(data.opens ?? 0)}</dd>
+        <dt>${esc(t("minimal.details.type"))}</dt><dd>${esc(data.kind || item.kind || "—")}</dd>
+        <dt>${esc(t("minimal.details.size"))}</dt><dd>${esc(size(data.size ?? item.size))}</dd>
+        <dt>${esc(t("minimal.details.modified"))}</dt><dd>${esc(new Date(Number(data.mtime || item.mtime) * 1000).toLocaleString(dateLocale()))}</dd>
+        <dt>${esc(t("minimal.details.opens"))}</dt><dd>${esc(data.opens ?? 0)}</dd>
       </dl>
-      <pre>${esc(String(data.text || data.image?.ocr || "").slice(0, 1400) || "Текст не извлечён")}</pre>`;
+      <pre>${esc(String(data.text || data.image?.ocr || "").slice(0, 1400) || t("minimal.details.noText"))}</pre>`;
     paintOcrBoxes(body, () => seq === state.detailsSeq);
   } catch (error) {
     body.innerHTML = `<h2>${esc(item.name)}</h2><p class="path">${esc(item.path)}</p>
-      <p>Предпросмотр недоступен: ${esc(error.message)}</p>`;
+      <p>${esc(t("minimal.details.unavailable", { error: error.message }))}</p>`;
   }
 }
 
@@ -248,7 +258,7 @@ function applyTheme(light) {
   document.documentElement.dataset.theme = light ? "light" : "dark";
   const button = $("theme-btn");
   button.setAttribute("aria-pressed", String(light));
-  const label = light ? "Тёмная тема" : "Светлая тема";
+  const label = light ? t("minimal.theme.dark") : t("minimal.theme.light");
   button.setAttribute("aria-label", label);
   button.title = label;
   // The SVG stays the same in both modes; CSS only drops the rays in light.
@@ -381,7 +391,7 @@ async function loadSettings() {
   $("set-autostart").checked = Boolean(autostart && autostart.enabled);
   $("set-autostart").disabled = !autostart || !autostart.supported;
   $("set-autostart").title = !autostart || !autostart.supported
-    ? "Автозапуск не поддерживается этой системой" : "";
+    ? t("minimal.note.autostartUnsupported") : "";
   $("set-privacy").checked = prefs.privacy;
   $("set-theme").checked = document.documentElement.dataset.theme === "light";
   $("set-minimal-menu").checked = true;
@@ -390,8 +400,8 @@ async function loadSettings() {
   $("set-detailed").checked = custom.detailed;
   $("set-categories").innerHTML = prefs.categories.map((item) =>
     `<label><input type="checkbox" data-cat="${esc(item.id)}"${item.enabled ? " checked" : ""}> ${esc(item.id)}</label>`
-  ).join("") || `<span class="empty">Категорий нет</span>`;
-  $("set-purge").textContent = "Удалить приватное из индекса";
+  ).join("") || `<span class="empty">${esc(t("minimal.categoryEmpty"))}</span>`;
+  $("set-purge").textContent = t("minimal.purge");
   $("set-purge").classList.remove("confirm");
 }
 
@@ -407,7 +417,7 @@ async function applyWatch() {
     $("set-watch").checked = Boolean(data.running);
   } catch (error) {
     $("set-watch").checked = !prefs.watch;
-    $("status").textContent = `Ошибка: ${error.message}`;
+    $("status").textContent = t("minimal.status.error", { error: error.message });
   }
 }
 
@@ -420,7 +430,7 @@ async function applyPrivacy() {
       categories: chosen,
     });
   } catch (error) {
-    $("status").textContent = `Ошибка: ${error.message}`;
+    $("status").textContent = t("minimal.status.error", { error: error.message });
   }
 }
 
@@ -440,7 +450,7 @@ $("set-autostart").addEventListener("change", async (event) => {
     await postJSON("/api/autostart", { enabled: wanted });
   } catch (error) {
     event.target.checked = !wanted;
-    $("status").textContent = `Ошибка: ${error.message}`;
+    $("status").textContent = t("minimal.status.error", { error: error.message });
   }
 });
 
@@ -456,10 +466,10 @@ $("settings-close").addEventListener("click", () => openSettings(false));
 $("set-purge").addEventListener("click", async (event) => {
   const button = event.currentTarget;
   if (!button.classList.contains("confirm")) {
-    button.textContent = "Точно удалить?";
+    button.textContent = t("minimal.purge.confirm");
     button.classList.add("confirm");
     setTimeout(() => {
-      button.textContent = "Удалить приватное из индекса";
+      button.textContent = t("minimal.purge");
       button.classList.remove("confirm");
     }, 4000);
     return;
@@ -467,14 +477,14 @@ $("set-purge").addEventListener("click", async (event) => {
   button.disabled = true;
   try {
     await postJSON("/api/privacy/purge", {});
-    button.textContent = "Готово";
+    button.textContent = t("minimal.purge.done");
     load();
   } catch (error) {
-    $("status").textContent = `Ошибка: ${error.message}`;
+    $("status").textContent = t("minimal.status.error", { error: error.message });
   } finally {
     button.disabled = false;
     button.classList.remove("confirm");
-    setTimeout(() => { button.textContent = "Удалить приватное из индекса"; }, 2000);
+    setTimeout(() => { button.textContent = t("minimal.purge"); }, 2000);
   }
 });
 
@@ -625,7 +635,7 @@ $("menu").addEventListener("click", (event) => {
   openMenu(false);
   if (action === "refresh") { load(); loadStats(); }
   else if (action === "folder") {
-    $("status").textContent = "Папка индекса: ~/.autofind";
+    $("status").textContent = t("minimal.status.indexFolder");
   } else if (action === "settings") {
     openSettings(true);
   } else if (action === "classic") {
@@ -664,6 +674,17 @@ document.addEventListener("keydown", (event) => {
   }
   event.preventDefault();
 });
+
+/* A language switch changes relative times, sizes and status text as well as
+   the static markup. Called from minimal-screens.js after applyStaticText(). */
+function refreshMinimalText() {
+  applyTheme(document.documentElement.dataset.theme === "light");
+  if (!$("settings-panel").hidden) loadSettings();
+  render();
+  renderLastUpdate();
+  loadStats();
+  if (!$("details").hidden) showDetails();
+}
 
 load();
 loadStats();
