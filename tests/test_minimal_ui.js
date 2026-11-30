@@ -65,4 +65,12 @@ check("dark theme drops the sun", css.includes(".sun-core { display: none"));
 check("dark theme shows the crescent", css.includes(".moon-core { display: block"));
 check("theme knob moves right in dark mode", css.includes("translateX(18px)"));
 check("search pauses while settings are open", js.includes("searchSuspended()"));
+check("small labels use the readable muted color",
+  /\.count\s*\{\s*color:\s*var\(--muted\);/.test(css) &&
+  /\.grid\.detailed \.details-line\s*\{[^}]*color:\s*var\(--muted\);/s.test(css));
+check("search placeholder keeps the dim tone",
+  /#q::placeholder\s*\{\s*color:\s*var\(--muted-dim\);/.test(css));
+check("reference palette is unchanged",
+  ["--bg: #0e0e10", "--surface: #1b1b1e", "--border: #2b2b30", "--text: #f4f4f6",
+   "--muted: #8a8a92", "--green: #3ecf8e"].every((token) => css.includes(token)));
 check("settings swallow the wheel", js.includes('"wheel"'));

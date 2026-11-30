@@ -211,7 +211,7 @@ svg { display: block; }
   font-size: 12px;
   letter-spacing: .2px;
 }
-.count { color: var(--muted-dim); }
+.count { color: var(--muted); }
 
 .grid {
   display: grid;
@@ -230,7 +230,7 @@ svg { display: block; }
 .grid.detailed .details-line {
   display: block;
   margin-top: 5px;
-  color: var(--muted-dim);
+  color: var(--muted);
   font-size: 10px;
   line-height: 1.4;
   overflow-wrap: anywhere;

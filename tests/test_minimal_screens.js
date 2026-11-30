@@ -151,6 +151,11 @@ check("cards share one border and hover rule",
 check("selected titles turn green on every card",
   css.includes(".menu-style-card.on b") && css.includes(".mode-card.selected b") &&
   css.includes(".theme-card.selected span.label"));
+check("screen labels use the readable muted color",
+  /\.group-head\s*\{[^}]*color:\s*var\(--muted\);/s.test(css) &&
+  /\.choice-card \.mode-kind\s*\{[^}]*color:\s*var\(--muted\);/s.test(css) &&
+  /\.progress-status\s*\{[^}]*color:\s*var\(--muted\);/s.test(css));
+check("no bare dim hex is left in screen labels", !css.includes("#66666e"));
 check("cards collapse to one column on narrow windows",
   css.includes("@media (max-width: 460px)") &&
   css.includes(".theme-cards, .mode-cards, .menu-style-cards"));

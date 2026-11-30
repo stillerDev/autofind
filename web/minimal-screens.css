@@ -138,7 +138,7 @@
   align-items: center;
   gap: 8px;
   margin: 0 0 12px;
-  color: var(--muted-dim);
+  color: var(--muted);
   font-size: 11px;
   letter-spacing: .3px;
 }
@@ -334,7 +334,7 @@
 .tray i { width: 4px; height: 4px; border-radius: 50%; background: var(--muted-dim); }
 .tray i:last-child { background: var(--green); }
 
-.choice-card .mode-kind { display: block; margin-bottom: 4px; color: var(--muted-dim); font-size: 9px; letter-spacing: .3px; }
+.choice-card .mode-kind { display: block; margin-bottom: 4px; color: var(--muted); font-size: 9px; letter-spacing: .3px; }
 .choice-card b { display: block; margin: 6px 0 5px; font-size: 13px; }
 .choice-card small { display: block; color: var(--muted); font-size: 11px; line-height: 1.45; }
 .choice-card .radio {
@@ -468,7 +468,7 @@ kbd {
 .progress-track { height: 6px; margin-top: 5px; border-radius: 4px; background: #2f2f34; overflow: hidden; }
 .progress-track span { display: block; height: 100%; width: 0; border-radius: 4px; background: #3ecf8e; transition: width 220ms ease; }
 .progress-count { margin-top: 8px; color: #8a8a92; font-size: 11px; }
-.progress-status { margin-top: 3px; color: #66666e; font-size: 10px; }
+.progress-status { margin-top: 3px; color: var(--muted); font-size: 10px; }
 
 [data-theme="light"] .progress { background: #e9e9ed; }
 
