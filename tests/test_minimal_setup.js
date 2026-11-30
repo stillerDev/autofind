@@ -46,6 +46,11 @@ check("indexing from setup continues to the launcher when the job is done",
 
 check("setup uses the shared tokens", css.includes("#setup-screen") &&
   css.includes("var(--surface)") && css.includes("var(--muted)"));
+check("setup fills the screen like the launcher",
+  css.includes("#setup-screen { display: block; padding: 26px 30px 84px") &&
+  /#setup-screen \.setup-page\s*\{[^}]*margin:\s*0 auto/.test(css));
+check("setup carries the brand icon", html.includes("ln-brand") &&
+  /ln-brand[\s\S]{0,200}brand-icon/.test(html));
 check("setup entry motion is gated", css.includes("prefers-reduced-motion") &&
   css.includes("opacity") && css.includes("translateY"));
 
