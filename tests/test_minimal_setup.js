@@ -59,6 +59,20 @@ check("language chips reflect the current language",
   /currentLang\(\)[\s\S]{0,300}aria-checked/.test(js) &&
   js.includes("syncSetupLang()"));
 
+check("setup offers the Windows autostart choice",
+  html.includes('id="setup-autostart"') &&
+  /setup\.launch[\s\S]{0,700}setup-autostart/.test(html));
+check("setup autostart uses the settings wording",
+  /data-i18n="minimal\.autostart"[\s\S]{0,300}setup-autostart/.test(html) &&
+  /data-i18n="minimal\.autostart\.note"[\s\S]{0,300}setup-autostart/.test(html));
+check("setup autostart syncs with the real state",
+  js.includes('const setupStart = $("setup-autostart");') &&
+  /setupStart\.checked[\s\S]{0,300}autostart\.supported/.test(js) &&
+  js.includes("setupStart.disabled"));
+check("setup autostart writes the choice",
+  js.includes('$("setup-autostart").addEventListener("change"') &&
+  /\$\("setup-autostart"\)[\s\S]{0,600}postJSON\("\/api\/autostart"/.test(js));
+
 check("setup uses the shared tokens", css.includes("#setup-screen") &&
   css.includes("var(--surface)") && css.includes("var(--muted)"));
 check("setup fills the screen like the launcher",

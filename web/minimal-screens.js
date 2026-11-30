@@ -290,6 +290,13 @@ async function syncScreenSettings() {
   startBox.disabled = !autostart || !autostart.supported;
   startBox.title = !autostart || !autostart.supported
     ? t("minimal.note.autostartUnsupported") : "";
+  // The setup screen asks the same question on first run.
+  const setupStart = $("setup-autostart");
+  if (setupStart) {
+    setupStart.checked = Boolean(autostart && autostart.enabled);
+    setupStart.disabled = !autostart || !autostart.supported;
+    setupStart.title = startBox.title;
+  }
   syncToggle("scr-privacy", prefs.privacy);
   syncToggle("set-privacy", prefs.privacy);
   $("scr-cats").innerHTML = ((privacy && privacy.categories) || []).map((item) =>
@@ -383,6 +390,18 @@ $("scr-autostart").addEventListener("change", async (event) => {
   } catch (error) {
     event.target.checked = !wanted;
     screenNote(t("minimal.note.error", { error: error.message }));
+  }
+});
+
+$("setup-autostart").addEventListener("change", async (event) => {
+  const wanted = event.target.checked;
+  try {
+    await postJSON("/api/autostart", { enabled: wanted });
+    syncToggle("scr-autostart", wanted);
+    syncToggle("set-autostart", wanted);
+  } catch (error) {
+    event.target.checked = !wanted;
+    setupNote(t("minimal.note.error", { error: error.message }));
   }
 });
 

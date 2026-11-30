@@ -221,6 +221,8 @@
    evenly; in the add row the input grows instead and the button stays compact. */
 .setup-row .set-action { margin-top: 0; }
 .setup-add-row .set-action { width: auto; flex: 0 0 auto; }
+/* The setup column is wider than the settings panes: rows fill it. */
+#setup-screen .set-row { max-width: none; }
 
 .setup-state { min-height: 18px; margin: 10px 0 0; color: var(--muted); font-size: 12px; }
 .setup-state:empty { margin: 0; }
