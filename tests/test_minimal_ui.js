@@ -47,8 +47,9 @@ check("theme button carries a crescent for light mode", html.includes('class="mo
 check("theme button precedes gear", html.indexOf("theme-btn") < html.indexOf('id="gear"'));
 check("light theme tokens", css.includes('[data-theme="light"]'));
 check("theme choice is persisted", js.includes("autofind.minimal.theme"));
-check("gear is a thin hollow outline cog",
-  html.includes("M19.40 12.00") && html.includes('stroke-width="1.3"'));
+check("gear is the smooth cog, not the spiky one",
+  html.includes("M19.4 15a1.65") && html.includes('stroke-width="1.6"') &&
+  !html.includes("M19.40 12.00"));
 
 // Self-contained settings: every switch stays on this page and reaches an API.
 for (const id of ["settings-panel", "set-watch", "set-idle", "set-autostart",
@@ -74,3 +75,26 @@ check("reference palette is unchanged",
   ["--bg: #0e0e10", "--surface: #1b1b1e", "--border: #2b2b30", "--text: #f4f4f6",
    "--muted: #8a8a92", "--green: #3ecf8e"].every((token) => css.includes(token)));
 check("settings swallow the wheel", js.includes('"wheel"'));
+
+// Detailed menu: real blurred wallpaper, search stays, five icons instead of
+// the gear dropdown; the gear itself is the smooth cog in both menu styles.
+check("detailed mode puts the wallpaper behind the app",
+  html.includes('class="detailed-bg"') && css.includes("fon.jpg") &&
+  css.includes("blur("));
+check("wallpaper sits under the content",
+  /\.detailed-bg\s*\{[^}]*z-index:\s*-1/.test(css));
+check("detailed never hides the search field",
+  !/body\.detailed[^{]*(\.search-wrap|#q)[^{]*\{[^}]*display:\s*none/.test(css));
+check("detailed hides the dropdown gear and the theme pill",
+  css.includes("body.detailed #gear") && css.includes("body.detailed #theme-btn"));
+check("detailed shows five icon actions",
+  (html.match(/class="detailed-actions"/g) || []).length === 1 &&
+  ["theme", "refresh", "launcher-screen", "settings-screen", "classic"]
+    .every((action) => html.includes(`data-action="${action}"`)));
+check("detailed actions are wired in minimal.js",
+  js.includes('detailed-actions') && js.includes("loadStats()"));
+check("detailed applies on the body, not only the grid",
+  js.includes('classList.toggle("detailed"') &&
+  js.includes('document.body.classList.toggle("detailed"'));
+check("gear is the smooth cog in both styles",
+  (html.match(/M19\.4 15a1\.65/g) || []).length >= 1);

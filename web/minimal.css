@@ -585,3 +585,30 @@ kbd {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
+
+/* ------------------------------------------------------- detailed menu */
+/* The same header, but the real wallpaper (fon.jpg) sits blurred behind the
+   app and the gear dropdown gives way to five direct icon actions. */
+.detailed-bg {
+  display: none;
+  position: fixed;
+  inset: -48px;
+  z-index: -1;
+  background: url("/fon.jpg") center / cover no-repeat;
+  filter: blur(14px) brightness(.8);
+  transform: scale(1.06);
+}
+body.detailed .detailed-bg { display: block; }
+body.detailed .app { background: rgba(14, 14, 16, .55); }
+[data-theme="light"] body.detailed .app { background: rgba(240, 240, 242, .62); }
+[data-theme="light"] body.detailed .detailed-bg { filter: blur(14px) brightness(1.05); }
+
+body.detailed #gear,
+body.detailed #theme-btn { display: none; }
+.detailed-actions { display: none; }
+body.detailed .detailed-actions { display: flex; align-items: center; gap: 4px; }
+.detailed-actions .icon-sun { display: none; }
+[data-theme="dark"] .detailed-actions .icon-sun { display: none; }
+[data-theme="light"] .detailed-actions .icon-sun { display: block; }
+[data-theme="dark"] .detailed-actions .icon-moon { display: block; }
+[data-theme="light"] .detailed-actions .icon-moon { display: none; }

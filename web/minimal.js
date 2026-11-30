@@ -314,6 +314,9 @@ function applyCustom() {
   grid.classList.toggle("detailed", custom.detailed);
   grid.classList.toggle("compact", custom.compact && !custom.detailed);
   grid.classList.toggle("no-ext", !custom.showExt);
+  // Detailed is more than a grid: the body flag brings in the blurred
+  // wallpaper and swaps the gear dropdown for the direct icon row.
+  document.body.classList.toggle("detailed", custom.detailed);
 }
 
 function loadCustom() {
@@ -663,6 +666,25 @@ $("menu").addEventListener("click", (event) => {
     openSettings(true);
   } else if (action === "classic") {
     location.href = "/";
+  }
+});
+
+/* The detailed menu repeats the dropdown's actions as direct icons; the
+   settings-screen and launcher-screen routes live in minimal-screens.js and
+   resolve at click time. */
+$("detailed-actions").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-action]");
+  if (!button) return;
+  const action = button.dataset.action;
+  if (action === "theme") {
+    setTheme(document.documentElement.dataset.theme !== "light");
+  } else if (action === "refresh") {
+    load();
+    loadStats();
+  } else if (action === "classic") {
+    location.href = "/";
+  } else if (action === "settings-screen" || action === "launcher-screen") {
+    showScreen(action === "settings-screen" ? "settings" : "launcher");
   }
 });
 
