@@ -884,7 +884,7 @@ fn spawn_backend(port: u16) {
     let python = env::var_os("PYTHON")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("python"));
-    let root = env::current_dir().unwrap_or_default();
+    let root = backend_root();
     let port_arg = port.to_string();
     if env::var_os("AUTOFIND_FROZEN").is_some() {
         let _ = Command::new(&python)
@@ -896,6 +896,24 @@ fn spawn_backend(port: u16) {
             .args(["-m", "core.cli", "serve", "--no-browser", "--port", &port_arg])
             .spawn();
     }
+}
+
+/// The directory that holds the `core` package: the working directory the
+/// shell was started from, or - when it was launched from somewhere else,
+/// e.g. a shortcut - the first ancestor of the exe that contains `core`.
+fn backend_root() -> PathBuf {
+    let cwd = env::current_dir().unwrap_or_default();
+    if cwd.join("core").is_dir() {
+        return cwd;
+    }
+    if let Ok(exe) = env::current_exe() {
+        for ancestor in exe.ancestors().skip(1) {
+            if ancestor.join("core").is_dir() {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+    cwd
 }
 
 fn main() -> wry::Result<()> {
@@ -914,7 +932,10 @@ fn main() -> wry::Result<()> {
     };
     mark("start", t0);
     let port = port();
-    let url = format!("http://127.0.0.1:{port}/");
+    // The minimal menu is the default face of the app; the classic view stays
+    // reachable from it ("Классический вид"). The setup screen decides for
+    // itself whether to show the first-run flow.
+    let url = format!("http://127.0.0.1:{port}/minimal.html");
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     mark("event-loop", t0);
