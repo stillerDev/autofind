@@ -12,12 +12,14 @@ const JOB_POLL_MS = 400;      // frequent enough to look live, rare enough to st
 const PROGRESS_HIDE_MS = 3000; // long enough to read the final file count
 
 function anyScreenOpen() {
-  return !$("settings-screen").hidden || !$("launcher-screen").hidden;
+  return !$("settings-screen").hidden || !$("launcher-screen").hidden ||
+    !$("setup-screen").hidden;
 }
 
 function hideScreens() {
   $("settings-screen").hidden = true;
   $("launcher-screen").hidden = true;
+  $("setup-screen").hidden = true;
   remember("autofind.minimal.onboarded", "1");
 }
 
@@ -43,10 +45,15 @@ function showScreen(name) {
   hideScreens();
   $("settings-screen").hidden = name !== "settings";
   $("launcher-screen").hidden = name !== "launcher";
-  document.querySelector(".ln-page").hidden = name !== "launcher";
+  $("setup-screen").hidden = name !== "setup";
+  // The launcher page and the setup page are both .ln-page; scope the lookup
+  // to their own screen so one never unhides the other's page.
+  $("launcher-screen").querySelector(".ln-page").hidden = name !== "launcher";
+  $("setup-screen").querySelector(".setup-page").hidden = name !== "setup";
   syncThemeControls();
   syncMenuStyle();
   if (name === "settings") syncScreenSettings();
+  if (name === "setup") syncSetup();
 }
 
 document.querySelectorAll("[data-menu-style]").forEach((node) => {
@@ -590,8 +597,119 @@ $("settings-save").addEventListener("click", async () => {
 syncThemeControls();
 syncMenuStyle();
 
-// On the very first launch the setup overlay sits on top of the search view:
-// window vs launcher, the open hotkey, and the minimal/detailed menu choice.
+/* ------------------------------------------------------------ first run */
+
+/* The setup screen walks a fresh install through three steps: bring the
+   searches over from Kensaku, pick the folders to index, then the existing
+   launcher asks how the window should open. */
+
+const setupState = { rules: {}, defaultRoots: [] };
+
+function setupNote(message) {
+  $("setup-state").textContent = message;
+}
+
+function renderSetupRoots() {
+  const known = Object.keys(setupState.rules);
+  const paths = [...known, ...setupState.defaultRoots.filter((path) => !known.includes(path))];
+  $("setup-roots").innerHTML = paths.map((path) => {
+    const rule = setupState.rules[path] || {};
+    return `<label class="set-row">
+      <span class="root-path">${esc(path)}</span>
+      <input type="checkbox" data-root="${esc(path)}"${rule.enabled !== false ? " checked" : ""}>
+    </label>`;
+  }).join("") || `<p class="settings-note">${esc(t("setup.rootsEmpty"))}</p>`;
+}
+
+async function syncSetup() {
+  try {
+    const [rules, status] = await Promise.all([api("/api/rules"), api("/api/status")]);
+    setupState.rules = (rules && rules.roots) || {};
+    setupState.defaultRoots = (status && status.default_roots) || [];
+    renderSetupRoots();
+    setupNote("");
+  } catch (error) {
+    setupNote(t("setup.error", { error: error.message }));
+  }
+}
+
+/* The same rule shape the settings screen saves: keep the stored rule and
+   only flip `enabled`, so exclusions and size limits survive the first run. */
+function setupRootsFromBoxes() {
+  const roots = {};
+  for (const box of $("setup-roots").querySelectorAll("input[data-root]")) {
+    const rule = setupState.rules[box.dataset.root] || {};
+    roots[box.dataset.root] = {
+      enabled: box.checked,
+      exclusions: rule.exclusions || [],
+      excluded_dirs: rule.excluded_dirs || [],
+      max_file_mb: rule.max_file_mb || 0,
+    };
+  }
+  return roots;
+}
+
+$("setup-scan").addEventListener("click", async () => {
+  setupNote("…");
+  try {
+    const found = await api("/api/import/kensaku");
+    setupNote(found.found
+      ? t("setup.scanResult", { saved: found.saved, pins: found.pins, aliases: found.aliases })
+      : t("setup.nothingFound"));
+  } catch (error) {
+    setupNote(t("setup.error", { error: error.message }));
+  }
+});
+
+$("setup-import").addEventListener("click", async () => {
+  setupNote("…");
+  try {
+    const report = await postJSON("/api/import/kensaku", {});
+    setupNote(report.found
+      ? t("setup.imported", { pins: report.pins, saved: report.saved, aliases: report.aliases })
+      : t("setup.nothingFound"));
+  } catch (error) {
+    setupNote(t("setup.error", { error: error.message }));
+  }
+});
+
+function addSetupFolder() {
+  const input = $("setup-path");
+  const path = input.value.trim();
+  if (!path) return;
+  const existing = setupState.defaultRoots.includes(path);
+  if (!existing) setupState.defaultRoots.push(path);
+  input.value = "";
+  renderSetupRoots();
+  setupNote(t("setup.rootAdded"));
+}
+
+$("setup-add").addEventListener("click", addSetupFolder);
+// Enter must add the folder while the setup screen holds the keyboard: the
+// global screen keyguard stops everything below document capture, so this
+// listener rides one level above it.
+window.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.target !== $("setup-path")) return;
+  event.preventDefault();
+  addSetupFolder();
+}, true);
+
+$("setup-start").addEventListener("click", async () => {
+  try {
+    await postJSON("/api/rules", { roots: setupRootsFromBoxes() });
+  } catch (error) {
+    setupNote(t("setup.error", { error: error.message }));
+    return;
+  }
+  setupNote(t("setup.progress"));
+  startIndex();
+});
+
+$("setup-next").addEventListener("click", () => showScreen("launcher"));
+$("setup-skip").addEventListener("click", hideScreens);
+
+// On the very first launch the setup screen sits on top of the search view:
+// Kensaku import, folder choice and the launch step, then the launcher.
 let onboarded = false;
 try { onboarded = localStorage.getItem("autofind.minimal.onboarded") === "1"; } catch (error) { /* show it */ }
-if (!onboarded) showScreen("launcher");
+if (!onboarded) showScreen("setup");

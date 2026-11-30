@@ -347,6 +347,56 @@
   </div>
 </section>
 
+<section class="screen" id="setup-screen" hidden aria-label="Первый запуск"
+         data-i18n-aria="setup.title">
+  <div class="ln-shell">
+    <div class="ln-head">
+      <span class="ln-brand">AutoFind</span>
+      <button type="button" id="setup-skip" class="text-btn"
+              data-i18n="setup.skip">Пропустить</button>
+    </div>
+    <div class="set-page ln-page setup-page">
+      <h1 data-i18n="setup.title">Первый запуск</h1>
+      <p class="lead" data-i18n="setup.lead">Перенеси поиск, выбери папки и реши, как открывается AutoFind.</p>
+      <div class="group-head">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12M8 11l4 4 4-4"></path><path d="M4 17v3h16v-3"></path></svg>
+        <span data-i18n="setup.import">Импорт из Kensaku</span>
+      </div>
+      <p class="ob-note" data-i18n="setup.importNote">Перенести закреплённые файлы, сохранённые запросы и алиасы из Kensaku.</p>
+      <div class="setup-row">
+        <button type="button" class="set-action" id="setup-scan"
+                data-i18n="setup.scan">Найти Kensaku</button>
+        <button type="button" class="set-action" id="setup-import"
+                data-i18n="setup.importButton">Импортировать</button>
+      </div>
+      <p class="setup-state" id="setup-state" role="status" aria-live="polite"></p>
+      <div class="group-head">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg>
+        <span data-i18n="setup.folders">Папки для индексации</span>
+      </div>
+      <p class="ob-note" data-i18n="setup.foldersNote">Поиск будет работать только по этим папкам.</p>
+      <div class="root-list" id="setup-roots"></div>
+      <div class="setup-row setup-add-row">
+        <input type="text" id="setup-path" autocomplete="off" spellcheck="false"
+               placeholder="Путь к папке" data-i18n-placeholder="setup.pathPlaceholder"
+               aria-label="Путь к папке" data-i18n-aria="setup.pathPlaceholder">
+        <button type="button" class="set-action" id="setup-add"
+                data-i18n="setup.add">Добавить папку</button>
+      </div>
+      <div class="group-head">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v8"></path><path d="M6.3 6.5a8 8 0 1 0 11.4 0"></path></svg>
+        <span data-i18n="setup.launch">Запуск</span>
+      </div>
+      <p class="ob-note" data-i18n="setup.launchNote">Начать индексацию сразу или продолжить к выбору окна.</p>
+    </div>
+  </div>
+  <div class="set-bottom">
+    <span class="live"><i></i> <span data-i18n="minimal.firstRun">Первый запуск</span></span>
+    <button type="button" id="setup-next" data-i18n="setup.next">Далее</button>
+    <button type="button" id="setup-start" class="primary" data-i18n="setup.start">Начать индексацию</button>
+  </div>
+</section>
+
 <section class="screen" id="launcher-screen" hidden aria-label="Лаунчер"
          data-i18n-aria="minimal.screen.launcher.aria">
   <div class="ln-shell">

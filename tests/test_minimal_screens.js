@@ -128,7 +128,8 @@ check("screens are styled", css.includes("#settings-screen") && css.includes("#l
 check("launcher reuses the settings page anatomy", html.includes('class="set-page ln-page"'));
 check("sidebar navigation is scoped to the settings screen",
   js.includes('".set-main .set-page"'));
-check("opening the launcher restores its page", js.includes('document.querySelector(".ln-page").hidden'));
+check("opening the launcher restores its page",
+  js.includes('querySelector(".ln-page").hidden'));
 check("mode picker is one component in both screens",
   (html.match(/class="mini-window"/g) || []).length === 2 &&
   (html.match(/class="mini-launcher"/g) || []).length === 2 &&
@@ -138,9 +139,9 @@ check("every selectable card shares the choice-card language",
   (html.match(/choice-card/g) || []).length === 8);
 check("picker cards carry the radio dot", (html.match(/class="radio"/g) || []).length === 6);
 check("group titles are headed by icons",
-  (html.match(/class="group-head"/g) || []).length === 6);
+  (html.match(/class="group-head"/g) || []).length === 9);
 check("launcher actions sit in the same floating pill",
-  (html.match(/class="set-bottom"/g) || []).length === 2);
+  (html.match(/class="set-bottom"/g) || []).length === 3);
 check("the bespoke launcher card is gone",
   !html.includes("ln-card") && !html.includes("ln-foot"));
 check("the chosen open mode is restored on load",

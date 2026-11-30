@@ -193,6 +193,52 @@
 .root-list .root-path { font-size: 12px; word-break: break-all; }
 .root-list .root-path small { font-size: 10px; }
 
+/* ------------------------------------------------------------- first run */
+
+/* One page, three sections: Kensaku import, folders to index, launch. The
+   shared tokens keep it inside the fixed gray-white palette. */
+#setup-screen .setup-page { max-width: 640px; }
+#setup-screen .ob-note { margin-top: 8px; font-size: 12px; color: var(--muted); line-height: 1.5; }
+
+.setup-row { display: flex; gap: 8px; align-items: center; margin-top: 14px; max-width: 560px; }
+.setup-row input[type="text"] {
+  flex: 1;
+  min-width: 0;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font: 12px var(--font);
+}
+.setup-row input[type="text"]::placeholder { color: var(--muted-dim); }
+.setup-row input[type="text"]:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+/* .set-action defaults to width:100%, so the scan/import pills share the row
+   evenly; in the add row the input grows instead and the button stays compact. */
+.setup-row .set-action { margin-top: 0; }
+.setup-add-row .set-action { width: auto; flex: 0 0 auto; }
+
+.setup-state { min-height: 18px; margin: 10px 0 0; color: var(--muted); font-size: 12px; }
+.setup-state:empty { margin: 0; }
+
+/* First-run is a rare screen, so one quiet entrance is allowed; transform and
+   opacity only, on the token curve the rest of this file already uses. */
+#setup-screen {
+  animation: setup-enter 200ms cubic-bezier(.23, 1, .32, 1) both;
+}
+@keyframes setup-enter {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  #setup-screen { animation: setup-enter-quiet 200ms ease-out both; }
+}
+@keyframes setup-enter-quiet {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
 .scr-textarea {
   width: 100%;
   max-width: 560px;
