@@ -34,7 +34,8 @@ check("language options are translated",
 // The select drives the shared language state instead of only remembering it.
 check("language change applies the language",
   sjs.includes("setLang(") && sjs.includes("applyStaticText()"));
-check("auto resolves through detectLang", sjs.includes("detectLang(false)"));
+check("auto keeps the resolved language, not a system override",
+  /chosenLang\(\) === "auto" \? currentLang\(\) : chosenLang\(\)/.test(sjs));
 check("language choice is still remembered", sjs.includes('autofind.minimal.lang'));
 check("language choice is mirrored into the shared key", i18nSource.includes('autofind.lang'));
 

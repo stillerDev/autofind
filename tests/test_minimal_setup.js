@@ -44,6 +44,21 @@ check("indexing from setup continues to the launcher when the job is done",
   js.includes("startIndex(true)") &&
   /advance[\s\S]{0,600}showScreen\("launcher"\)/.test(js));
 
+check("setup has a language switcher like the classic onboarding",
+  /id="setup-lang" role="radiogroup"/.test(html) &&
+  html.includes('data-lang="en"') && html.includes('data-lang="ru"') &&
+  html.includes('data-lang="zh"'));
+check("language chips sit in the setup head",
+  /ln-head[\s\S]{0,900}id="setup-lang"/.test(html));
+check("language chips use the fixed native labels",
+  />English<\/button>/.test(html) && />Русский<\/button>/.test(html) &&
+  />中文<\/button>/.test(html));
+check("language chips route through setLang",
+  js.includes("setup-lang") && /setLang\(\w+\.dataset\.lang\)/.test(js));
+check("language chips reflect the current language",
+  /currentLang\(\)[\s\S]{0,300}aria-checked/.test(js) &&
+  js.includes("syncSetupLang()"));
+
 check("setup uses the shared tokens", css.includes("#setup-screen") &&
   css.includes("var(--surface)") && css.includes("var(--muted)"));
 check("setup fills the screen like the launcher",

@@ -180,13 +180,16 @@ function chosenLang() {
 
 const langSelect = $("screen-lang");
 langSelect.value = chosenLang();
-let activeLang = chosenLang() === "auto" ? detectLang(false) : chosenLang();
+// "auto" keeps the language the page already resolved: detectLang() honours a
+// stored explicit choice (setup chips, classic onboarding) before falling back
+// to the system language, so an explicit pick survives a reload here.
+let activeLang = chosenLang() === "auto" ? currentLang() : chosenLang();
 if (I18N[activeLang] && activeLang !== currentLang()) setLang(activeLang);
 applyMinimalLanguage();
 
 langSelect.addEventListener("change", () => {
   remember("autofind.minimal.lang", langSelect.value);
-  const code = langSelect.value === "auto" ? detectLang(false) : langSelect.value;
+  const code = langSelect.value === "auto" ? currentLang() : langSelect.value;
   if (I18N[code] && code !== currentLang()) setLang(code);
   applyMinimalLanguage();
 });
@@ -715,6 +718,22 @@ $("setup-start").addEventListener("click", async () => {
 
 $("setup-next").addEventListener("click", () => showScreen("launcher"));
 $("setup-skip").addEventListener("click", hideScreens);
+
+// The setup head carries the same language switcher as the classic onboarding:
+// three fixed-label chips so the choice is readable before any translation.
+function syncSetupLang() {
+  document.querySelectorAll("#setup-lang [data-lang]").forEach((chip) => {
+    const active = chip.dataset.lang === currentLang();
+    chip.classList.toggle("on", active);
+    chip.setAttribute("aria-checked", String(active));
+  });
+}
+document.querySelectorAll("#setup-lang [data-lang]").forEach((chip) => {
+  chip.addEventListener("click", () => {
+    if (setLang(chip.dataset.lang)) syncSetupLang();
+  });
+});
+syncSetupLang();
 
 // On the very first launch the setup screen sits on top of the search view:
 // Kensaku import, folder choice and the launch step, then the launcher.
