@@ -29,7 +29,7 @@ from typing import Callable, Sequence
 
 from .config import IndexConfig
 from .embed import get_embedder, get_visual_embedder
-from .idle import IdleGate
+from .idle import IDLE_THRESHOLD_S, IdleGate
 from .indexer import run_index
 from .scanner import iter_entries
 from . import vault as _vault_mod
@@ -81,7 +81,7 @@ class Watcher:
         on_batch: Callable[[list[str], list[str], dict], None] | None = None,
         pause_when: Callable[[], bool] | None = None,
         idle_only: bool = False,
-        idle_min: float = 30.0,
+        idle_min: float = IDLE_THRESHOLD_S,
         allow_remote: bool = False,
     ) -> None:
         self.roots = [str(Path(root).expanduser()) for root in roots]

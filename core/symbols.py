@@ -23,6 +23,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from .config import MAX_TEXT_FIELD_CHARS
+
 # One entry per language family. Order inside a table matters: the first match
 # wins, so the more specific pattern is listed first.
 PYTHON: list[tuple[str, re.Pattern[str]]] = [
@@ -152,7 +154,7 @@ def extract(text: str, language: str, limit: int = MAX_SYMBOLS) -> list[Symbol]:
                 name = match.group(1).strip("\"'`[]")
                 if not name or len(name) > 120:
                     break
-                found.append(Symbol(name, kind, number, stripped[:200]))
+                found.append(Symbol(name, kind, number, stripped[:MAX_TEXT_FIELD_CHARS]))
                 if len(found) >= limit:
                     return found
                 break

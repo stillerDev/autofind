@@ -18,6 +18,11 @@
 const I18N = {
   en: {
 
+    "dialog.confirm": "Confirm",
+    "dialog.settings": "Settings",
+    "dialog.wall": "Wallpaper editor",
+    "dialog.preview": "Preview",
+    "dialog.images": "Similar images",
     "screenshot.saved": "Screenshot saved: {name}",
     "screenshot.indexed": "Screenshot added to the index",
     "help.title": 'Keyboard shortcuts',
@@ -549,6 +554,11 @@ const I18N = {
 
   ru: {
 
+    "dialog.confirm": "Подтверждение",
+    "dialog.settings": "Настройки",
+    "dialog.wall": "Редактор обоев",
+    "dialog.preview": "Предпросмотр",
+    "dialog.images": "Похожие изображения",
     "screenshot.saved": "Скриншот сохранён: {name}",
     "screenshot.indexed": "Скриншот добавлен в индекс",
     "help.title": 'Горячие клавиши',
@@ -1079,6 +1089,11 @@ const I18N = {
   },
   zh: {
 
+    "dialog.confirm": "确认",
+    "dialog.settings": "设置",
+    "dialog.wall": "壁纸编辑器",
+    "dialog.preview": "预览",
+    "dialog.images": "相似图片",
     "screenshot.saved": "截图已保存：{name}",
     "screenshot.indexed": "截图已加入索引",
     "help.title": '键盘快捷键',

@@ -31,6 +31,7 @@ from itertools import groupby
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Sequence
 
+from .config import MAX_TEXT_FIELD_CHARS
 from .lazynp import np
 
 from . import vectors as vecstore
@@ -3288,8 +3289,8 @@ class Store:
         email corpus — a small fraction of any index — and matches the header
         line case-insensitively.
         """
-        froms = [str(v or "").strip().lower()[:200] for v in from_values]
-        subjects = [str(v or "").strip().lower()[:200] for v in subject_values]
+        froms = [str(v or "").strip().lower()[:MAX_TEXT_FIELD_CHARS] for v in from_values]
+        subjects = [str(v or "").strip().lower()[:MAX_TEXT_FIELD_CHARS] for v in subject_values]
         froms = [v for v in froms if v]
         subjects = [v for v in subjects if v]
         if not froms and not subjects:

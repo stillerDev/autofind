@@ -45,6 +45,9 @@ def _idle_from(last: int, now: int) -> float:
     return delta / 1000.0
 
 
+IDLE_THRESHOLD_S = 30.0  # away-from-keyboard time before background work is allowed
+
+
 class IdleGate:
     """True when the user has been idle long enough (or idle cannot be known).
 
@@ -54,7 +57,7 @@ class IdleGate:
     question cannot be answered would stop indexing entirely.
     """
 
-    def __init__(self, min_idle: float = 30.0, seconds_idle_fn=seconds_idle) -> None:
+    def __init__(self, min_idle: float = IDLE_THRESHOLD_S, seconds_idle_fn=seconds_idle) -> None:
         self.min_idle = min_idle
         self._seconds_idle_fn = seconds_idle_fn
 

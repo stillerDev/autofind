@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from ..config import MAX_FILE_BYTES
 
-def extract_msg(path, max_bytes=20 * 1024 * 1024):
+
+def extract_msg(path, max_bytes=MAX_FILE_BYTES):
     """Read an Outlook .msg file and return Subject + From + body text."""
     try:
         import extract_msg

@@ -24,6 +24,8 @@ import re
 import zlib
 from pathlib import Path
 
+from ..config import MAX_FILE_BYTES
+
 STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.S)
 PIECE_RE = re.compile(rb"\((?:[^()\\]|\\.)*\)|<[0-9A-Fa-f\s]*>|T\*|Td|TD|Tj|TJ|ET")
 ESCAPES = {
@@ -131,7 +133,7 @@ def _ocr_scanned(document, max_bytes: int) -> tuple[str, bool]:
     return "\n\n".join(collected), False
 
 
-def extract_pdf(path: str | Path, max_bytes: int = 20 * 1024 * 1024, ocr: bool = True) -> str:
+def extract_pdf(path: str | Path, max_bytes: int = MAX_FILE_BYTES, ocr: bool = True) -> str:
     try:
         import pymupdf  # type: ignore
     except ImportError:

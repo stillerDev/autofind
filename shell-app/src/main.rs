@@ -20,6 +20,10 @@
 //! conhost first, which cost ~900 ms here. GUI subsystem removes it; the window
 //! appears ~100 ms after launch, which is at or below the kensaku Rust GUI.
 
+// The shell must agree with core/api.py DEFAULT_PORT; a mismatch makes the
+// window open against a dead port while the Python server is running.
+const DEFAULT_PORT: u16 = 8765;
+
 use std::env;
 use std::fs;
 use std::net::TcpStream;
@@ -807,7 +811,7 @@ fn port() -> u16 {
         .ok()
         .and_then(|text| text.trim().parse::<u16>().ok())
         .filter(|port| *port > 0)
-        .unwrap_or(8765)
+        .unwrap_or(DEFAULT_PORT)
 }
 
 fn listening(port: u16) -> bool {

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Iterator
 
+from .config import MAX_FILE_BYTES
 from .ignore import IGNORE_FILES, IgnoreSet
 from .privacy import match_reason, sensitive_dirs
 
@@ -194,7 +195,7 @@ def dedupe_roots(roots: Iterable[str | Path]) -> list[str]:
 def iter_entries(
     roots: Iterable[str | Path],
     excluded_dirs: frozenset[str] = frozenset(),
-    max_bytes: int = 20 * 1024 * 1024,
+    max_bytes: int = MAX_FILE_BYTES,
     min_bytes: int = 32,
     privacy: bool = True,
     skipped: list[tuple[str, str]] | None = None,

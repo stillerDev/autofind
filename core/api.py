@@ -37,6 +37,9 @@ import numpy as np
 from . import autostart, migrate, transfer
 from .config import (
     IndexConfig,
+    MAX_FILE_BYTES,
+    MAX_PATH_CHARS,
+    MAX_TEXT_FIELD_CHARS,
     mark_onboarding_done,
     normalise_patterns,
     onboarding_done,
@@ -99,6 +102,7 @@ CSP = (
 # A wallpaper data URL is ~1.4x the decoded size; 32 MB still bounds a hostile
 # body while leaving the 12 MB image cap enforced by the handler itself.
 MAX_POST_BYTES = 32 * 1024 * 1024
+WAL_CHECKPOINT_INTERVAL_S = 300  # a passive checkpoint every five minutes bounds WAL growth
 KIND_MAP = {
     "docs": ("text", "code", "pdf", "docx", "pptx", "xlsx", "epub", "odt", "rtf"),
     "text": ("text",),
@@ -1081,7 +1085,7 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError):
             self._error("path must be a file inside the screenshots folder")
             return
-        if size > 20 * 1024 * 1024:
+        if size > MAX_FILE_BYTES:
             self._error("screenshot is too large", 413)
             return
         if JOB.running:
@@ -2349,7 +2353,7 @@ class Handler(BaseHTTPRequestHandler):
             self._error("destination (to) required")
             return
         destination = Path(raw.strip()).expanduser()
-        if not destination.is_absolute() or len(str(destination)) > 1024:
+        if not destination.is_absolute() or len(str(destination)) > MAX_PATH_CHARS:
             self._error("destination must be an absolute path")
             return
         try:
@@ -3286,7 +3290,7 @@ def serve(
     # WAL as large as the index itself. PASSIVE never blocks readers.
     def _checkpoint_loop() -> None:
         while True:
-            time.sleep(300)
+            time.sleep(WAL_CHECKPOINT_INTERVAL_S)
             try:
                 with _WRITE_STORE_LOCK:
                     if _WRITE_STORE is not None:
@@ -3362,7 +3366,7 @@ def _prewarm(db_path: Path, config: IndexConfig) -> None:
         store.release_pack()
         _READER = store  # held, never closed: the resident reader
     except Exception as exc:
-        READY["error"] = str(exc)[:200]
+        READY["error"] = str(exc)[:MAX_TEXT_FIELD_CHARS]
     finally:
         READY["stage"] = "ready"
         READY["warm_ms"] = round((time.perf_counter() - started) * 1000.0, 1)

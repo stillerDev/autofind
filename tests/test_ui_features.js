@@ -100,3 +100,10 @@ check("card tag-new click is exempt from annotate auto-close",
   source.includes("#annotate, [data-tag-add], [data-tag-new]"));
 check("content click keeps annotate ids for tag-new",
   source.includes('!event.target.closest("#annotate, [data-tag-new]")'));
+check("language radios expose their checked state to screen readers",
+  /function paintLang\(\)[\s\S]*?aria-checked/.test(source) &&
+  /function paintOnboarding\(\)[\s\S]*?aria-checked/.test(source));
+const classicHtml = fs.readFileSync(path.join(root, "web", "index.html"), "utf8");
+check("dialogs have accessible names",
+  ["confirm", "settings", "wall-editor", "preview", "modal"].every((id) =>
+    new RegExp(`id="${id}"[^>]*aria-label=`).test(classicHtml)));

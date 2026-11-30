@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from fnmatch import fnmatchcase
 
+from .config import MAX_TEXT_FIELD_CHARS
+
 # ---------------------------------------------------------------- vocabularies
 
 # Extension -> kind is decided at scan time and stored per file. These groups
@@ -660,7 +662,7 @@ def _apply_key(query: ParsedQuery, token: Token, now: float | None) -> None:
     if key in ("from", "sender"):
         # Mail headers are part of the indexed text, so the answer lives in
         # the email corpus: `from:anna` narrows to files whose From: matches.
-        clean = value.strip()[:200]
+        clean = value.strip()[:MAX_TEXT_FIELD_CHARS]
         if clean:
             query.email_from.append(clean.lower())
             query.chips.append(Chip("from", clean, literal, literal))
@@ -669,7 +671,7 @@ def _apply_key(query: ParsedQuery, token: Token, now: float | None) -> None:
         return
 
     if key in ("subject", "subj"):
-        clean = value.strip()[:200]
+        clean = value.strip()[:MAX_TEXT_FIELD_CHARS]
         if clean:
             query.email_subject.append(clean.lower())
             query.chips.append(Chip("subject", clean, literal, literal))

@@ -530,7 +530,7 @@ warning 3</textarea></label>
     </div>
   </header>
 
-  <main>
+  <main tabindex="0">
     <!-- Parsed filters, live tools and removable chips sit above the results. -->
     <div class="query-bar" id="query-chips" hidden></div>
     <div id="content"></div>
@@ -872,7 +872,8 @@ warning 3</textarea></label>
   <div class="dups-body" id="dups-body"></div>
 </aside>
 
-<div class="modal" id="confirm" role="dialog" aria-modal="true">
+<div class="modal" id="confirm" role="dialog" aria-modal="true"
+     aria-label="Подтверждение" data-i18n-aria="dialog.confirm">
   <div class="modal-card confirm-card">
     <div class="modal-head">
       <h3 data-i18n="confirm.deleteTitle">Are you sure?</h3>
@@ -911,7 +912,8 @@ warning 3</textarea></label>
      blocks the pointer and disappears the moment the card is left. -->
 <div class="hover-preview" id="hover-preview" hidden></div>
 
-<div class="modal" id="preview">
+<div class="modal" id="preview" role="dialog" aria-modal="true"
+     aria-label="Предпросмотр" data-i18n-aria="dialog.preview">
   <div class="modal-card preview-card">
     <div class="modal-head">
       <h3 data-i18n="preview.title">Preview</h3>
@@ -928,7 +930,8 @@ warning 3</textarea></label>
   </div>
 </div>
 
-<div class="modal" id="modal">
+<div class="modal" id="modal" role="dialog" aria-modal="true"
+     aria-label="Похожие изображения" data-i18n-aria="dialog.images">
   <div class="modal-card">
     <div class="modal-head">
       <h3 id="modal-title" data-i18n="results.similarImages">Similar images</h3>
@@ -938,7 +941,8 @@ warning 3</textarea></label>
   </div>
 </div>
 
-<div class="modal" id="settings" role="dialog" aria-modal="true">
+<div class="modal" id="settings" role="dialog" aria-modal="true"
+     aria-label="Настройки" data-i18n-aria="dialog.settings">
   <div class="modal-card settings-card" tabindex="-1">
     <div class="modal-head">
       <h3 data-i18n="settings.title">Settings</h3>
@@ -1027,7 +1031,8 @@ warning 3</textarea></label>
 
 <!-- The wallpaper editor: a preview painted with the exact same variables the
      real layer uses, so what is framed here is what the window will show. -->
-<div class="modal" id="wall-editor" role="dialog" aria-modal="true">
+<div class="modal" id="wall-editor" role="dialog" aria-modal="true"
+     aria-label="Редактор обоев" data-i18n-aria="dialog.wall">
   <div class="modal-card wall-editor-card" tabindex="-1">
     <div class="modal-head">
       <h3 data-i18n="settings.wallEditor">Framing</h3>

@@ -9,6 +9,21 @@
 
 /* ------------------------------------------------------------------ helpers */
 
+// Tuning values that appear in more than one flow. Naming them keeps the search
+// box, the job poller and the preview surfaces from drifting apart.
+const TOAST_MS = 3200;              // long enough to read a one-line notice
+const SEARCH_DEBOUNCE_MS = 150;     // typing settles before a query goes out
+const RESULT_PAGE_SIZE = 12;        // search, export and similar hits share one page
+const JOB_POLL_MS = 450;            // two pollers watch the same index job
+const FRESHNESS_POLL_MS = 30000;    // file timestamps change far slower than this
+const DEFAULT_HUE = 205;            // fallback when wallpaper hue cannot be measured
+const HISTORY_LIMIT = 40;           // keeps the local query log from growing forever
+const EXPORT_LIMIT = 5000;          // bounds a download to a browser-friendly size
+const RECENT_IMAGES_LIMIT = 6;      // request and displayed card count must match
+const HOVER_DELAY_MS = 380;         // skip cards the pointer only crosses
+const HOVER_PREVIEW_CHARS = 500;    // hover stays cheap; details show the rest
+const QUICKLOOK_PREVIEW_CHARS = 1600; // enough context for the details panel
+
 const $ = (id) => document.getElementById(id);
 
 function esc(value) {
@@ -37,7 +52,7 @@ function toast(message) {
   el.textContent = message;
   el.classList.add("show");
   clearTimeout(el._timer);
-  el._timer = setTimeout(() => el.classList.remove("show"), 3200);
+  el._timer = setTimeout(() => el.classList.remove("show"), TOAST_MS);
 }
 
 function downloadUrl(url, name) {
@@ -528,7 +543,7 @@ const LOOK_KEY = "autofind.look";
 
 const DEFAULT_LOOK = {
   tintAuto: true,   // hue/sat follow the wallpaper's palette
-  hue: 205,         // custom tint hue, degrees
+  hue: DEFAULT_HUE, // custom tint hue, degrees
   sat: 9,           // custom tint strength, %
   dim: 0,           // wallpaper darkening, 0..0.7
   blur: 11,         // glass blur, px (0 = sharp)
@@ -786,11 +801,11 @@ async function useWallFile(file) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ data }),
     });
-    let hue = 205;
+    let hue = DEFAULT_HUE;
     try {
-      hue = hueOfImage(await loadImage(saved.url)) ?? 205;
+      hue = hueOfImage(await loadImage(saved.url)) ?? DEFAULT_HUE;
     } catch (error) {
-      hue = 205; // the picture is fine, only the measuring failed
+      hue = DEFAULT_HUE; // the picture is fine, only the measuring failed
     }
     const next = { id: "custom", wall: `url("${saved.url}")`, hue, sat: 9, fx: 0.5, fy: 0.5, scale: 1 };
     applyTheme(next);
@@ -892,11 +907,13 @@ function rememberQuery(query) {
 
 function scheduleSearch() {
   clearTimeout(state.timer);
-  state.timer = setTimeout(runSearch, 150);
+  state.timer = setTimeout(runSearch, SEARCH_DEBOUNCE_MS);
 }
 
 function searchParams(offset) {
-  const params = new URLSearchParams({ q: state.query, limit: "12", offset: String(offset) });
+  const params = new URLSearchParams({
+    q: state.query, limit: String(RESULT_PAGE_SIZE), offset: String(offset),
+  });
   if (state.kind) params.set("kind", state.kind);
   if (state.folder) params.set("folder", state.folder);
   if (state.since) params.set("since", state.since);
@@ -1260,8 +1277,8 @@ async function loadRecent() {
   if (!host) return;
   if (recentImages) { paintRecent(host); return; }
   try {
-    const data = await api("/api/images?limit=6");
-    recentImages = (data.images || []).slice(0, 6);
+    const data = await api(`/api/images?limit=${RECENT_IMAGES_LIMIT}`);
+    recentImages = (data.images || []).slice(0, RECENT_IMAGES_LIMIT);
     if ($("recent")) paintRecent($("recent"));
   } catch (error) {
     recentImages = null;
@@ -1437,7 +1454,7 @@ function pollJob() {
     paintJob(job);
     // A failed run paints the bar red, never the success color.
     if (job.error) $("bar").style.background = "var(--red)";
-    if (job.running) setTimeout(pollJob, 450);
+    if (job.running) setTimeout(pollJob, JOB_POLL_MS);
     else {
       $("index-btn").disabled = false;
       loadStats();
@@ -2078,7 +2095,7 @@ async function openPreview(fileId) {
   const body = $("preview-body");
   body.innerHTML = `<p class="settings-note">${esc(t("status.checking"))}</p>`;
   try {
-    const data = await api(`/api/preview?id=${fileId}&chars=1600`);
+    const data = await api(`/api/preview?id=${fileId}&chars=${QUICKLOOK_PREVIEW_CHARS}`);
     if (seq !== state.previewSeq) return;  // a newer preview already won
     const meta = `<p class="pv-meta"><b>${esc(data.name)}</b><br>${esc(data.path)}<br>
       ${fmtSize(data.size)} · ${fmtDate(data.mtime)} · ${esc(t("preview.opened", { n: data.opens }))}</p>`;
@@ -2144,7 +2161,7 @@ async function openSimilar(fileId) {
     // screenshots use the visual route (/api/similar). Both are read-only.
     let files = [];
     try {
-      const data = await api(`/api/similar-files?id=${fileId}&limit=12`);
+      const data = await api(`/api/similar-files?id=${fileId}&limit=${RESULT_PAGE_SIZE}`);
       files = data.files || [];
     } catch (error) {
       /* older servers only have the visual route */
@@ -2398,7 +2415,7 @@ function openExport(open) {
 function exportCurrent(format) {
   if (!state.query) { toast(t("export.empty")); return; }
   const url = `/api/export?${new URLSearchParams({
-    format, ...Object.fromEntries(searchParams(0).entries()), limit: "5000",
+    format, ...Object.fromEntries(searchParams(0).entries()), limit: String(EXPORT_LIMIT),
   })}`;
   downloadUrl(url, `autofind-export.${format}`);
   toast(t("export.started"));
@@ -2474,7 +2491,10 @@ async function loadAbout() {
 
 function paintLang() {
   document.querySelectorAll("[data-lang]").forEach((button) => {
-    button.classList.toggle("on", button.dataset.lang === LANG);
+    const active = button.dataset.lang === LANG;
+    button.classList.toggle("on", active);
+    // These buttons carry role=radio, so the checked state must be exposed too.
+    button.setAttribute("aria-checked", String(active));
   });
 }
 
@@ -2694,7 +2714,9 @@ function paintOnboarding() {
   const data = ONBOARD.data;
   if (!data) return;
   document.querySelectorAll("#onboard-lang [data-lang]").forEach((button) => {
-    button.classList.toggle("on", button.dataset.lang === LANG);
+    const active = button.dataset.lang === LANG;
+    button.classList.toggle("on", active);
+    button.setAttribute("aria-checked", String(active));
   });
   const toggle = $("ob-autostart");
   const auto = data.autostart || {};
@@ -2875,7 +2897,7 @@ function pollOnboardingJob() {
     ONBOARD.job = job;
     paintIndexState();
     if (job.running) {
-      setTimeout(pollOnboardingJob, 450);
+      setTimeout(pollOnboardingJob, JOB_POLL_MS);
     } else {
       const button = $("ob-index");
       if (button) button.disabled = false;
@@ -3291,7 +3313,7 @@ function wire() {
   bindLook("look-panel", (v) => ({ panelAlpha: clamp(Number(v) / 100, 0.3, 0.98, 0.72) }));
   bindLook("look-card", (v) => ({ cardAlpha: clamp(Number(v) / 100, 0.4, 1, 0.82) }));
   bindLook("look-radius", (v) => ({ radius: clamp(Number(v), 0, 24, 12) }));
-  bindLook("tint-hue", (v) => ({ hue: clamp(Number(v), 0, 360, 205), tintAuto: false }));
+  bindLook("tint-hue", (v) => ({ hue: clamp(Number(v), 0, 360, DEFAULT_HUE), tintAuto: false }));
   bindLook("tint-sat", (v) => ({ sat: clamp(Number(v), 0, 20, 9), tintAuto: false }));
   $("tint-auto").addEventListener("change", () => {
     setLook({ tintAuto: $("tint-auto").checked });
@@ -3779,7 +3801,7 @@ function recordHistory(query, count) {
   } else {
     list.unshift({ query, time: Date.now(), count: count || 0, opened: "" });
   }
-  state.queryLog = list.slice(0, 40);
+  state.queryLog = list.slice(0, HISTORY_LIMIT);
   storageSet(HISTORY_KEY, state.queryLog);
   renderHistory();
 }
@@ -3837,7 +3859,7 @@ async function loadServerHistory() {
     for (const item of local) {
       if (!merged.some((entry) => entry.query === item.query)) merged.push(item);
     }
-    state.queryLog = merged.slice(0, 40);
+    state.queryLog = merged.slice(0, HISTORY_LIMIT);
     renderHistory();
   } catch (error) {
     /* the local log is still a complete history */
@@ -3876,7 +3898,7 @@ function wireHover() {
     if (!id) return;
     clearTimeout(state.hoverTimer);
     state.hoverId = id;
-    state.hoverTimer = setTimeout(() => showHover(id, cardNode), 380);
+    state.hoverTimer = setTimeout(() => showHover(id, cardNode), HOVER_DELAY_MS);
   });
   content.addEventListener("mouseout", (event) => {
     const cardNode = event.target.closest(".gcard");
@@ -3891,7 +3913,7 @@ async function showHover(id, cardNode) {
   const host = $("hover-preview");
   if (!host || id !== state.hoverId || !cardNode.isConnected) return;
   try {
-    const data = await api(`/api/preview?id=${id}&chars=500`);
+    const data = await api(`/api/preview?id=${id}&chars=${HOVER_PREVIEW_CHARS}`);
     if (id !== state.hoverId) return;
     const body = data.image
       ? `${data.image.thumb ? `<img class="hv-thumb" src="${data.image.thumb}" alt="">` : ""}
@@ -4434,7 +4456,7 @@ loadServerHistory();
 renderSmartCollections();
 renderCollectionTargets();
 refreshFreshness();
-setInterval(refreshFreshness, 30000);
+setInterval(refreshFreshness, FRESHNESS_POLL_MS);
 wireFeatures();
 api("/api/progress").then((job) => {
   // A run that died on this boot must not greet the user with a green bar.

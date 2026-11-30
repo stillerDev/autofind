@@ -27,7 +27,8 @@ check("no inline script tag", !/<script(?![^>]*\bsrc=)/.test(html));
 check("script is same-origin", html.includes('<script src="/minimal.js">'));
 
 // Behaviour.
-check("recent feed", js.includes('"/api/recent?limit=48"'));
+check("recent feed", js.includes("/api/recent?limit=${MINIMAL_PAGE_SIZE}") &&
+  js.includes("const MINIMAL_PAGE_SIZE = 48"));
 check("search feed", js.includes("/api/search?q="));
 check("open and reveal", js.includes("/api/${reveal ? \"reveal\" : \"open\"}"));
 check("details from preview", js.includes("/api/preview?id="));

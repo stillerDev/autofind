@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from ..config import MAX_FILE_BYTES
+
 ENCODINGS = ("utf-8-sig", "utf-8", "cp1251", "koi8-r", "latin-1")
 BINARY_MARKERS = (b"\x00", b"\xff\xd8\xff", b"PK\x03\x04", b"%PDF")
 
 
-def extract_plain(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
+def extract_plain(path: str | Path, max_bytes: int = MAX_FILE_BYTES) -> str:
     """Read a text file, guessing the encoding. Returns '' for binaries."""
     with open(path, "rb") as handle:
         data = handle.read(max_bytes)

@@ -19,6 +19,13 @@ from .privacy import DEFAULT_CATEGORIES
 APP_NAME = "autofind"
 _LOGGER = logging.getLogger(__name__)
 
+# Bounds shared by the index, the API and the extractors. Keeping them here
+# makes a limit change a one-line edit instead of a hunt through seven modules.
+MAX_FILE_BYTES = 20 * 1024 * 1024   # one cap for every extractor; bigger files are skipped
+MAX_FILE_MB_CEILING = 1024          # a higher root override would hide real scans
+MAX_PATH_CHARS = 1024              # longer paths break the rules file round-trip
+MAX_TEXT_FIELD_CHARS = 200         # bounds snippets stored in logs and result rows
+
 # Speed-first default. The hashing embedder needs neither a 96 MB model mmap
 # nor a 17 MB tokenizer parse: a warm server stays around 65 MB RSS instead of
 # 335 MB, and a one-shot CLI starts in ~280 ms instead of ~930 ms. The
@@ -98,7 +105,7 @@ class IndexConfig:
     home: Path = field(default_factory=default_home)
     chunk_chars: int = 1200
     chunk_overlap: int = 200
-    max_file_bytes: int = 20 * 1024 * 1024
+    max_file_bytes: int = MAX_FILE_BYTES
     # Files above this size contribute no full text: their name,
     # hash and visual vector still index. 0 disables the rule.
     content_skip_over_mb: int = 0
@@ -282,7 +289,7 @@ def read_index_rules(home: Path) -> dict:
                 "enabled": rule.get("enabled") is not False,
                 "exclusions": exclusions,
                 "excluded_dirs": dirs,
-                "max_file_mb": _safe_int(rule.get("max_file_mb"), 0, 0, 1024),
+                "max_file_mb": _safe_int(rule.get("max_file_mb"), 0, 0, MAX_FILE_MB_CEILING),
             }
     try:
         exclusions = normalise_patterns(data.get("exclusions") or [])
@@ -310,18 +317,18 @@ def save_index_rules(home: Path, payload) -> dict:
         if not isinstance(raw_path, str) or not isinstance(rule, dict):
             raise ValueError("each root must map to a rule object")
         path = str(Path(raw_path.strip()).expanduser())
-        if not path or len(path) > 1024:
+        if not path or len(path) > MAX_PATH_CHARS:
             raise ValueError("invalid root path")
         raw_mb = rule.get("max_file_mb", 0)
         if isinstance(raw_mb, bool) or not isinstance(raw_mb, (int, str)):
-            raise ValueError("max_file_mb must be an integer between 0 and 1024")
-        max_mb = _safe_int(raw_mb, 0, 0, 1024)
+            raise ValueError(f"max_file_mb must be an integer between 0 and {MAX_FILE_MB_CEILING}")
+        max_mb = _safe_int(raw_mb, 0, 0, MAX_FILE_MB_CEILING)
         try:
             parsed_mb = int(raw_mb)
         except (TypeError, ValueError):
-            raise ValueError("max_file_mb must be an integer between 0 and 1024") from None
+            raise ValueError(f"max_file_mb must be an integer between 0 and {MAX_FILE_MB_CEILING}") from None
         if parsed_mb != max_mb:
-            raise ValueError("max_file_mb must be an integer between 0 and 1024")
+            raise ValueError(f"max_file_mb must be an integer between 0 and {MAX_FILE_MB_CEILING}")
         roots[path] = {
             "enabled": bool(rule.get("enabled", True)),
             "exclusions": normalise_patterns(rule.get("exclusions") or [],

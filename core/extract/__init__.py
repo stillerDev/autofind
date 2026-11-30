@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
+from ..config import MAX_FILE_BYTES
 from .archive import extract_archive
 from .docx import extract_docx
 from .email import extract_email
@@ -52,7 +53,7 @@ BUDGET_KINDS = ("archive", "email", "msg")
 def extract_text(
     path: str | Path,
     kind: str,
-    max_bytes: int = 20 * 1024 * 1024,
+    max_bytes: int = MAX_FILE_BYTES,
     ocr: bool = True,
 ) -> str:
     extractor = EXTRACTORS.get(kind)

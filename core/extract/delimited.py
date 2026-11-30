@@ -18,6 +18,8 @@ import io
 import os
 from pathlib import Path
 
+from ..config import MAX_FILE_BYTES
+
 # Only the start of the file is used to choose the delimiter.
 SNIFF_BYTES = 8 * 1024
 # How many records are compared when choosing the delimiter.
@@ -127,7 +129,7 @@ def _label(kind: str) -> str:
 
 
 def extract_delimited(
-    path: str | Path, max_bytes: int = 20 * 1024 * 1024, head_rows: int = HEAD_ROWS
+    path: str | Path, max_bytes: int = MAX_FILE_BYTES, head_rows: int = HEAD_ROWS
 ) -> str:
     """Column summary and the first `head_rows` rows as `column = "value"`."""
     try:

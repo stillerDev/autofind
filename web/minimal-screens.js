@@ -6,6 +6,11 @@
 let capturingHotkey = false;
 let progressTimer = 0;
 
+// Progress is sampled often enough to look live without hammering the API,
+// and the finished panel stays long enough to read the final count.
+const JOB_POLL_MS = 400;      // frequent enough to look live, rare enough to stay cheap
+const PROGRESS_HIDE_MS = 3000; // long enough to read the final file count
+
 function anyScreenOpen() {
   return !$("settings-screen").hidden || !$("launcher-screen").hidden;
 }
@@ -413,7 +418,7 @@ $("scr-purge").addEventListener("click", async (event) => {
     setTimeout(() => {
       button.textContent = t("minimal.purge");
       button.classList.remove("confirm");
-    }, 4000);
+    }, PURGE_CONFIRM_MS);
     return;
   }
   button.disabled = true;
@@ -426,7 +431,7 @@ $("scr-purge").addEventListener("click", async (event) => {
   } finally {
     button.disabled = false;
     button.classList.remove("confirm");
-    setTimeout(() => { button.textContent = t("minimal.purge"); }, 2000);
+    setTimeout(() => { button.textContent = t("minimal.purge"); }, PURGE_RESET_MS);
   }
 });
 
@@ -463,9 +468,9 @@ $("scr-replay").addEventListener("click", async () => {
 
 function fmtEta(seconds) {
   if (!Number.isFinite(seconds) || seconds <= 1) return t("minimal.eta.now");
-  if (seconds < 60) return t("minimal.eta.seconds", { n: Math.ceil(seconds) });
-  if (seconds < 3600) return t("minimal.eta.minutes", { n: Math.ceil(seconds / 60) });
-  return t("minimal.eta.hours", { n: (seconds / 3600).toFixed(1) });
+  if (seconds < SECONDS_PER_MINUTE) return t("minimal.eta.seconds", { n: Math.ceil(seconds) });
+  if (seconds < SECONDS_PER_HOUR) return t("minimal.eta.minutes", { n: Math.ceil(seconds / SECONDS_PER_MINUTE) });
+  return t("minimal.eta.hours", { n: (seconds / SECONDS_PER_HOUR).toFixed(1) });
 }
 
 /* Server status tokens stay stable; only their labels follow the language. */
@@ -491,7 +496,7 @@ let hideProgressTimer = 0;
 
 function hideProgressSoon() {
   clearTimeout(hideProgressTimer);
-  hideProgressTimer = setTimeout(() => { $("idx-progress").hidden = true; }, 3000);
+  hideProgressTimer = setTimeout(() => { $("idx-progress").hidden = true; }, PROGRESS_HIDE_MS);
 }
 
 function setProgress(position, total, elapsed, status, running) {
@@ -553,7 +558,7 @@ async function startIndex() {
       clearInterval(progressTimer);
       $("idx-status").textContent = error.message;
     }
-  }, 400);
+  }, JOB_POLL_MS);
 }
 
 $("launcher-start").addEventListener("click", () => {

@@ -31,6 +31,7 @@ from typing import Sequence
 
 from . import nameindex
 from . import cjk
+from .config import MAX_TEXT_FIELD_CHARS
 from .cjk import cjk_query_phrase
 from .group import group_hits, hamming
 from .lazynp import np
@@ -1084,7 +1085,7 @@ def similar_images(store: Store, visual, file_id: int, limit: int = 12) -> list[
                 score=round(float(scores[index]), 4),
                 width=int(row["width"] or 0),
                 height=int(row["height"] or 0),
-                ocr_text=store._unseal_text(row["ocr_text"] or "")[:200],
+                ocr_text=store._unseal_text(row["ocr_text"] or "")[:MAX_TEXT_FIELD_CHARS],
             )
         )
     return hits
@@ -1119,7 +1120,7 @@ def visual_text_search(store: Store, visual, query: str, limit: int = 12) -> lis
                 score=round(score, 4),
                 width=int(row["width"] or 0),
                 height=int(row["height"] or 0),
-                ocr_text=store._unseal_text(row["ocr_text"] or "")[:200],
+                ocr_text=store._unseal_text(row["ocr_text"] or "")[:MAX_TEXT_FIELD_CHARS],
             )
         )
     return hits

@@ -8,6 +8,29 @@ const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (ch) => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
 })[ch]);
 
+// One number per concept keeps the quick panel and the fullscreen screens
+// from drifting apart.
+const MINIMAL_PAGE_SIZE = 48;       // fills the flat grid without endless scrolling
+const EXT_MAX_CHARS = 12;           // a longer suffix would overflow the tile
+const SECONDS_PER_MINUTE = 60;      // calendar units behind the relative-time labels
+const SECONDS_PER_HOUR = 60 * SECONDS_PER_MINUTE; // derived, never re-typed
+const SECONDS_PER_DAY = 24 * SECONDS_PER_HOUR;    // derived from the hour
+const SECONDS_PER_WEEK = 7 * SECONDS_PER_DAY;     // older files show a date instead
+// Binary units: the UI keeps the old KB label for KiB-sized values.
+const BYTES_PER_KB = 1024;          // extraction and display share this unit
+const BYTES_PER_MB = BYTES_PER_KB * 1024; // derived from the KB unit
+const PREVIEW_CHARS = 1400;         // enough text to find the matched line in details
+const HOVER_PREVIEW_CHARS = 500;    // hover stays cheap; details show the rest
+const HOVER_OCR_CHARS = 300;        // OCR boxes make text denser than plain files
+const HOVER_TEXT_CHARS = 600;       // twice the OCR window for plain text
+const HOVER_DELAY_MS = 380;         // skip cards the pointer only crosses
+const SEARCH_DEBOUNCE_MS = 140;     // typing settles before a request goes out
+const FRESHNESS_POLL_MS = 30000;    // file timestamps change far slower than this
+const PURGE_CONFIRM_MS = 4000;      // long enough to notice the destructive confirm
+const PURGE_RESET_MS = 2000;        // short enough to restore the normal label
+const PREVIEW_PCT = 100;            // OCR boxes come back as percentages
+const HOVER_EDGE_PX = 10;           // keep the preview inside the viewport
+
 const state = {
   items: [],
   selected: -1,
@@ -38,7 +61,7 @@ async function api(path) {
 function extension(name) {
   const text = String(name || "");
   const dot = text.lastIndexOf(".");
-  return dot > 0 ? text.slice(dot).toLowerCase().slice(0, 12) : "";
+  return dot > 0 ? text.slice(dot).toLowerCase().slice(0, EXT_MAX_CHARS) : "";
 }
 
 const DATE_LOCALE = { ru: "ru-RU", en: "en-US", zh: "zh-CN" };
@@ -49,18 +72,18 @@ function dateLocale() {
 
 function ago(seconds) {
   const age = Math.max(0, Date.now() / 1000 - Number(seconds || 0));
-  if (!Number.isFinite(age) || age < 60) return t("minimal.time.just");
-  if (age < 3600) return t("minimal.time.min", { n: Math.floor(age / 60) });
-  if (age < 86400) return t("minimal.time.hour", { n: Math.floor(age / 3600) });
-  if (age < 604800) return t("minimal.time.day", { n: Math.floor(age / 86400) });
+  if (!Number.isFinite(age) || age < SECONDS_PER_MINUTE) return t("minimal.time.just");
+  if (age < SECONDS_PER_HOUR) return t("minimal.time.min", { n: Math.floor(age / SECONDS_PER_MINUTE) });
+  if (age < SECONDS_PER_DAY) return t("minimal.time.hour", { n: Math.floor(age / SECONDS_PER_HOUR) });
+  if (age < SECONDS_PER_WEEK) return t("minimal.time.day", { n: Math.floor(age / SECONDS_PER_DAY) });
   return new Date(Number(seconds) * 1000).toLocaleDateString(dateLocale());
 }
 
 function size(bytes) {
   const value = Number(bytes || 0);
-  if (value < 1024) return t("minimal.size.b", { n: value });
-  if (value < 1024 * 1024) return t("minimal.size.kb", { n: (value / 1024).toFixed(1) });
-  return t("minimal.size.mb", { n: (value / 1048576).toFixed(1) });
+  if (value < BYTES_PER_KB) return t("minimal.size.b", { n: value });
+  if (value < BYTES_PER_MB) return t("minimal.size.kb", { n: (value / BYTES_PER_KB).toFixed(1) });
+  return t("minimal.size.mb", { n: (value / BYTES_PER_MB).toFixed(1) });
 }
 
 function highlight(text, query, minLength = 3) {
@@ -151,8 +174,8 @@ async function load() {
   const seq = ++state.seq;
   const query = state.query.trim();
   const path = query
-    ? `/api/search?q=${encodeURIComponent(query)}&limit=48&sort=newest`
-    : "/api/recent?limit=48";
+    ? `/api/search?q=${encodeURIComponent(query)}&limit=${MINIMAL_PAGE_SIZE}&sort=newest`
+    : `/api/recent?limit=${MINIMAL_PAGE_SIZE}`;
   try {
     const data = await api(path);
     if (seq !== state.seq || searchSuspended()) return;
@@ -195,7 +218,7 @@ async function loadStats() {
   }
 }
 
-setInterval(renderLastUpdate, 30000);
+setInterval(renderLastUpdate, FRESHNESS_POLL_MS);
 
 async function openFile(id, reveal) {
   if (!id) return;
@@ -222,7 +245,7 @@ async function showDetails() {
   body.innerHTML = `<h2>${esc(item.name)}</h2><p class="path">${esc(item.path)}</p>
     <p>${esc(t("minimal.details.loading"))}</p>`;
   try {
-    const data = await api(`/api/preview?id=${item.file_id}&chars=1400`);
+    const data = await api(`/api/preview?id=${item.file_id}&chars=${PREVIEW_CHARS}`);
     if (seq !== state.detailsSeq) return;
     const shot = (data.image?.thumb || item.kind === "image")
       ? ocrShotMarkup(item.file_id, state.query,
@@ -237,7 +260,7 @@ async function showDetails() {
         <dt>${esc(t("minimal.details.modified"))}</dt><dd>${esc(new Date(Number(data.mtime || item.mtime) * 1000).toLocaleString(dateLocale()))}</dd>
         <dt>${esc(t("minimal.details.opens"))}</dt><dd>${esc(data.opens ?? 0)}</dd>
       </dl>
-      <pre>${esc(String(data.text || data.image?.ocr || "").slice(0, 1400) || t("minimal.details.noText"))}</pre>`;
+      <pre>${esc(String(data.text || data.image?.ocr || "").slice(0, PREVIEW_CHARS) || t("minimal.details.noText"))}</pre>`;
     paintOcrBoxes(body, () => seq === state.detailsSeq);
   } catch (error) {
     body.innerHTML = `<h2>${esc(item.name)}</h2><p class="path">${esc(item.path)}</p>
@@ -471,7 +494,7 @@ $("set-purge").addEventListener("click", async (event) => {
     setTimeout(() => {
       button.textContent = t("minimal.purge");
       button.classList.remove("confirm");
-    }, 4000);
+    }, PURGE_CONFIRM_MS);
     return;
   }
   button.disabled = true;
@@ -484,7 +507,7 @@ $("set-purge").addEventListener("click", async (event) => {
   } finally {
     button.disabled = false;
     button.classList.remove("confirm");
-    setTimeout(() => { button.textContent = t("minimal.purge"); }, 2000);
+    setTimeout(() => { button.textContent = t("minimal.purge"); }, PURGE_RESET_MS);
   }
 });
 
@@ -495,7 +518,7 @@ $("q").addEventListener("input", (event) => {
   $("clear").hidden = !state.query;
   clearTimeout(state.timer);
   if (searchSuspended()) { state.pending = true; return; }
-  state.timer = setTimeout(load, 140);
+  state.timer = setTimeout(load, SEARCH_DEBOUNCE_MS);
 });
 
 $("q").addEventListener("keydown", (event) => {
@@ -566,10 +589,10 @@ async function paintOcrBoxes(root, isCurrent) {
       if (!isCurrent()) return;
       if (!data.boxes?.length || !data.width || !data.height) continue;
       shot.insertAdjacentHTML("beforeend", data.boxes.map((box) => {
-        const left = (Number(box.x) / data.width) * 100;
-        const top = (Number(box.y) / data.height) * 100;
-        const width = (Number(box.w) / data.width) * 100;
-        const height = (Number(box.h) / data.height) * 100;
+        const left = (Number(box.x) / data.width) * PREVIEW_PCT;
+        const top = (Number(box.y) / data.height) * PREVIEW_PCT;
+        const width = (Number(box.w) / data.width) * PREVIEW_PCT;
+        const height = (Number(box.h) / data.height) * PREVIEW_PCT;
         return `<span class="hv-box" style="left:${left}%;top:${top}%;width:${width}%;height:${height}%"></span>`;
       }).join(""));
     } catch (error) {
@@ -588,7 +611,7 @@ function wireHover() {
     if (!id) return;
     clearTimeout(state.hoverTimer);
     state.hoverId = id;
-    state.hoverTimer = setTimeout(() => showHover(id, cardNode), 380);
+    state.hoverTimer = setTimeout(() => showHover(id, cardNode), HOVER_DELAY_MS);
   });
   $("grid").addEventListener("mouseout", (event) => {
     const cardNode = event.target.closest(".card");
@@ -601,21 +624,21 @@ async function showHover(id, cardNode) {
   const host = $("hover-preview");
   if (!host || id !== state.hoverId || !cardNode.isConnected) return;
   try {
-    const data = await api(`/api/preview?id=${id}&chars=500`);
+    const data = await api(`/api/preview?id=${id}&chars=${HOVER_PREVIEW_CHARS}`);
     if (id !== state.hoverId || !cardNode.isConnected) return;
     const body = data.image
       ? `${data.image.thumb ? ocrShotMarkup(id, state.query, data.image.thumb) : ""}
-         ${data.image.ocr ? `<div class="hv-text">${highlight(String(data.image.ocr).slice(0, 300), state.query, 2)}</div>` : ""}`
-      : `<div class="hv-text">${highlight(String(data.text || "").slice(0, 600), state.query, 2)}</div>`;
+         ${data.image.ocr ? `<div class="hv-text">${highlight(String(data.image.ocr).slice(0, HOVER_OCR_CHARS), state.query, 2)}</div>` : ""}`
+      : `<div class="hv-text">${highlight(String(data.text || "").slice(0, HOVER_TEXT_CHARS), state.query, 2)}</div>`;
     host.innerHTML = `<div class="hv-head">${highlight(String(data.name || ""), state.query, 2)}</div>
       <div class="hv-path">${esc(data.path || "")}</div>${body}`;
     paintOcrBoxes(host, () => id === state.hoverId && cardNode.isConnected);
     const rect = cardNode.getBoundingClientRect();
     host.hidden = false;
-    const left = Math.min(rect.right + 10, window.innerWidth - host.offsetWidth - 10);
-    const top = Math.min(Math.max(rect.top, 10), window.innerHeight - host.offsetHeight - 10);
-    host.style.left = `${Math.max(10, left)}px`;
-    host.style.top = `${Math.max(10, top)}px`;
+    const left = Math.min(rect.right + HOVER_EDGE_PX, window.innerWidth - host.offsetWidth - HOVER_EDGE_PX);
+    const top = Math.min(Math.max(rect.top, HOVER_EDGE_PX), window.innerHeight - host.offsetHeight - HOVER_EDGE_PX);
+    host.style.left = `${Math.max(HOVER_EDGE_PX, left)}px`;
+    host.style.top = `${Math.max(HOVER_EDGE_PX, top)}px`;
   } catch (error) {
     /* A hover preview is best-effort: a failed request must never flash. */
   }
