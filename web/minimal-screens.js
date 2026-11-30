@@ -468,7 +468,12 @@ $("scr-selftest").addEventListener("click", async (event) => {
 
 $("scr-replay").addEventListener("click", async () => {
   try { await postJSON("/api/onboarding/reset", {}); } catch (error) { /* show it anyway */ }
-  showScreen("launcher");
+  // The minimal theme has its own first-run screen. showScreen() marks the
+  // flag as seen on its way in, so the reset must happen after it - then a
+  // reload keeps walking through the setup until it is finished or skipped.
+  showScreen("setup");
+  try { localStorage.removeItem("autofind.minimal.onboarded"); } catch (error) { /* keep going */ }
+  onboarded = false;
 });
 
 /* ---------------------------------------------------------------- indexing */
@@ -533,7 +538,7 @@ function setProgress(position, total, elapsed, status, running) {
   $("idx-status").textContent = label;
 }
 
-async function startIndex() {
+async function startIndex(advance = false) {
   remember("autofind.minimal.onboarded", "1");
   clearTimeout(hideProgressTimer);
   $("idx-progress").hidden = false;
@@ -559,6 +564,9 @@ async function startIndex() {
         } else {
           $("idx-status").textContent = t("minimal.progress.done");
           hideProgressSoon();
+          // The first-run flow ends at the launcher: indexing is done, now
+          // choose how the window opens. Started from the setup screen only.
+          if (advance) showScreen("launcher");
         }
       }
     } catch (error) {
@@ -702,7 +710,7 @@ $("setup-start").addEventListener("click", async () => {
     return;
   }
   setupNote(t("setup.progress"));
-  startIndex();
+  startIndex(true);
 });
 
 $("setup-next").addEventListener("click", () => showScreen("launcher"));

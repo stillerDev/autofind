@@ -37,6 +37,12 @@ check("setup starts indexing with selected roots",
 check("setup leads into the launcher",
   js.includes('showScreen("launcher")') && js.includes("setup-next"));
 check("setup can be skipped", js.includes("setup-skip"));
+check("welcome replay reopens the setup screen",
+  js.includes("autofind.minimal.onboarded") &&
+  /scr-replay[\s\S]{0,600}showScreen\("setup"\)/.test(js));
+check("indexing from setup continues to the launcher when the job is done",
+  js.includes("startIndex(true)") &&
+  /advance[\s\S]{0,600}showScreen\("launcher"\)/.test(js));
 
 check("setup uses the shared tokens", css.includes("#setup-screen") &&
   css.includes("var(--surface)") && css.includes("var(--muted)"));
