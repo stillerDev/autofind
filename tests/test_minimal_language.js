@@ -54,3 +54,18 @@ i18n.setLang("ru");
 check("Russian recent title", i18n.t("minimal.recent") === "Недавние");
 check("Russian search placeholder", i18n.t("minimal.search.placeholder") === "Искать везде");
 check("every language has the same keys", i18n.checkTranslations().length === 0);
+
+// Regression: the selector offered 中文 but zh was assigned the English table,
+// so choosing Chinese left the whole interface in English.
+i18n.setLang("zh");
+check("Chinese recent title", i18n.t("minimal.recent") === "最近");
+check("Chinese language label", i18n.t("minimal.lang") === "语言");
+check("Chinese settings navigation", i18n.t("minimal.side.general") === "常规" &&
+  i18n.t("minimal.side.appearance") === "外观" && i18n.t("minimal.side.about") === "关于");
+check("Chinese save button", i18n.t("minimal.save") === "保存");
+const enTable = Object.fromEntries(Object.keys(i18n.I18N.en)
+  .filter((key) => key.startsWith("minimal."))
+  .map((key) => [key, i18n.I18N.en[key]]));
+const unchanged = Object.keys(enTable).filter((key) => i18n.I18N.zh[key] === enTable[key]);
+check("Chinese minimal table is not an English fallback",
+  unchanged.length <= 6);  // brand names and bare units stay identical
