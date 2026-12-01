@@ -194,28 +194,51 @@ langSelect.addEventListener("change", () => {
   applyMinimalLanguage();
 });
 
+/* The launcher asks for each key in turn: press Alt, then Space. No chord has
+   to be held while a timer runs, and the displayed keys always match the
+   stored combination. */
+function hotkeyLabel(event) {
+  const key = String(event.key || "");
+  if (key === "Control" || key === "Alt" || key === "Shift") return key;
+  if (key === "Meta") return "Win";
+  if (key === " ") return "Space";
+  return key.length === 1 ? key.toUpperCase() : key;
+}
+
 $("hotkey-change").addEventListener("click", (event) => {
   event.stopImmediatePropagation();
   capturingHotkey = true;
   const button = event.currentTarget;
-  button.textContent = t("minimal.capture");
-  const capture = (keyEvent) => {
-    keyEvent.preventDefault();
-    keyEvent.stopImmediatePropagation();
-    const parts = [];
-    if (keyEvent.ctrlKey) parts.push("Ctrl");
-    if (keyEvent.altKey) parts.push("Alt");
-    if (keyEvent.shiftKey) parts.push("Shift");
-    const key = String(keyEvent.key || "");
-    if (!["Control", "Alt", "Shift"].includes(key)) parts.push(key.toUpperCase());
-    if (parts.length) {
-      const keys = document.querySelectorAll(".hotkey-row kbd");
-      keys.forEach((node, index) => { node.textContent = parts[index] || ""; });
-      remember("autofind.minimal.hotkey", parts.join(" + "));
-    }
+  const keys = [...document.querySelectorAll(".hotkey-row kbd")];
+  const original = keys.map((node) => node.textContent);
+  const captured = [];
+  keys.forEach((node) => { node.textContent = "…"; });
+  button.textContent = t("minimal.capture.first");
+
+  function finish() {
     button.textContent = t("minimal.change");
     capturingHotkey = false;
     document.removeEventListener("keydown", capture, true);
+  }
+
+  const capture = (keyEvent) => {
+    keyEvent.preventDefault();
+    keyEvent.stopImmediatePropagation();
+    if (keyEvent.key === "Escape") {
+      keys.forEach((node, index) => { node.textContent = original[index]; });
+      finish();
+      return;
+    }
+    const label = hotkeyLabel(keyEvent);
+    if (!label || captured.includes(label)) return;
+    captured.push(label);
+    keys.forEach((node, index) => { node.textContent = captured[index] || "…"; });
+    if (captured.length < keys.length) {
+      button.textContent = t("minimal.capture.second");
+      return;
+    }
+    remember("autofind.minimal.hotkey", captured.join(" + "));
+    finish();
   };
   document.addEventListener("keydown", capture, true);
 });
