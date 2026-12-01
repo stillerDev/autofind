@@ -9,6 +9,7 @@ const html = fs.readFileSync(path.join(root, "web/minimal.html"), "utf8");
 const css = fs.readFileSync(path.join(root, "web/minimal-screens.css"), "utf8");
 const js = fs.readFileSync(path.join(root, "web/minimal-screens.js"), "utf8");
 const mjs = fs.readFileSync(path.join(root, "web/minimal.js"), "utf8");
+const i18n = fs.readFileSync(path.join(root, "web/i18n.js"), "utf8");
 
 function check(name, condition) {
   if (!condition) throw new Error(`${name} failed`);
@@ -102,6 +103,24 @@ check("mockups are styled in both themes",
 check("menu previews show the actual difference",
   html.includes('class="m-tile"') && html.includes('class="d-card"') &&
   html.includes("C:\\Docs\\app.js") && html.includes("code · 12 КБ"));
+check("menu previews mirror the real card anatomy",
+  html.includes('class="p-thumb"') && html.includes('class="p-name"') &&
+  html.includes('class="p-time"') && html.includes('class="p-meta"'));
+check("minimal preview tiles carry extension, name and time",
+  (html.match(/class="m-tile"/g) || []).length === 3 &&
+  (html.match(/class="p-thumb"/g) || []).length === 5);
+check("detailed preview is the same card with real metadata",
+  (html.match(/class="d-card"/g) || []).length === 2 &&
+  html.includes('class="p-meta"') &&
+  html.includes("code · 12 КБ") && html.includes("C:\\Docs\\app.js"));
+check("menu previews are styled as real cards",
+  css.includes(".preview .p-thumb") && css.includes(".minimal-preview .p-file") &&
+  css.includes(".detailed-preview .p-meta"));
+check("detailed kind names the card, not a row",
+  i18n.includes("Everything at once · card") &&
+  i18n.includes("Всё сразу · карточка") &&
+  !i18n.includes("Everything at once · row") &&
+  !i18n.includes("Всё сразу · строка"));
 check("buttons use SVG arrows, not text glyphs",
   (html.match(/class="arrow-icon"/g) || []).length === 2 &&
   !html.includes("←") && !html.includes("→"));

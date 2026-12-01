@@ -540,9 +540,18 @@
       <div class="menu-style-cards" role="group" aria-label="Вид меню" data-i18n-aria="minimal.group.menuStyle">
         <button type="button" class="menu-style-card choice-card on" data-menu-style="minimal">
           <span class="preview minimal-preview">
-            <span class="m-tile"><b>.js</b><i>app.js</i></span>
-            <span class="m-tile"><b>.py</b><i>api.py</i></span>
-            <span class="m-tile"><b>.json</b><i>config</i></span>
+            <span class="m-tile">
+              <span class="p-thumb"><b>.js</b></span>
+              <span class="p-file"><span class="p-name">app.js</span><span class="p-time">2 ч. назад</span></span>
+            </span>
+            <span class="m-tile">
+              <span class="p-thumb"><b>.py</b></span>
+              <span class="p-file"><span class="p-name">api.py</span><span class="p-time">3 ч. назад</span></span>
+            </span>
+            <span class="m-tile">
+              <span class="p-thumb"><b>.json</b></span>
+              <span class="p-file"><span class="p-name">config.json</span><span class="p-time">вчера</span></span>
+            </span>
           </span>
           <span class="mode-kind" data-i18n="minimal.menuStyle.minimal.kind">Без лишнего · плитка</span>
           <b data-i18n="minimal.menuStyle.minimal">Минималист меню</b>
@@ -552,14 +561,20 @@
         <button type="button" class="menu-style-card choice-card" data-menu-style="detailed">
           <span class="preview detailed-preview">
             <span class="d-card">
-              <b>app.js</b>
-              <i>C:\Docs\app.js</i>
-              <i>code · 12 КБ · 2 ч. назад</i>
+              <span class="p-thumb"><b>.js</b></span>
+              <span class="p-file">
+                <span class="p-name">app.js</span>
+                <span class="p-time">2 ч. назад</span>
+                <span class="p-meta">code · 12 КБ<br>C:\Docs\app.js</span>
+              </span>
             </span>
             <span class="d-card">
-              <b>api.py</b>
-              <i>C:\Docs\api.py</i>
-              <i>code · 4 КБ · 3 ч. назад</i>
+              <span class="p-thumb"><b>.py</b></span>
+              <span class="p-file">
+                <span class="p-name">api.py</span>
+                <span class="p-time">3 ч. назад</span>
+                <span class="p-meta">code · 4 КБ<br>C:\Docs\api.py</span>
+              </span>
             </span>
           </span>
           <span class="mode-kind" data-i18n="minimal.menuStyle.detailed.kind">Всё сразу · строка</span>

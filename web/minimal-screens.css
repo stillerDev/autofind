@@ -444,61 +444,60 @@ kbd {
 
 .menu-style-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
 
+/* These previews are miniatures of the real result cards: the same thumb with
+   a large extension, the same name and time, and — for detailed — the same
+   type/size/path line. Never a separate schematic language. */
 .preview {
   display: grid;
-  gap: 5px;
-  height: 78px;
+  gap: 6px;
+  height: 128px;
   padding: 8px;
   border-radius: 7px;
   background: var(--surface-hover);
   overflow: hidden;
 }
-
-/* Minimal: flat tiles, one big extension and one short name. */
 .minimal-preview { grid-template-columns: repeat(3, 1fr); }
-.m-tile {
+.detailed-preview { grid-template-columns: repeat(2, 1fr); }
+.m-tile, .d-card {
   display: flex;
   flex-direction: column;
-  justify-content: flex-end;
-  padding: 6px;
+  gap: 4px;
+  min-width: 0;
+  overflow: hidden;
+}
+.preview .p-thumb {
+  display: flex;
+  align-items: flex-end;
+  flex: 0 0 auto;
+  padding: 4px 5px;
   border: 1px solid var(--border);
   border-radius: 5px;
   background: var(--surface);
   overflow: hidden;
 }
-.m-tile b { margin: 0; color: var(--text); font-size: 12px; font-weight: 700; line-height: 1; }
-.m-tile i {
-  margin-top: 4px;
-  color: var(--muted);
-  font-size: 6px;
-  font-style: normal;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* Detailed: each row carries name, path and metadata. */
-.detailed-preview { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
-.d-card {
+.preview .p-thumb b { color: var(--text); font-size: 11px; font-weight: 700; line-height: 1; }
+.minimal-preview .p-thumb { height: 64px; }
+.detailed-preview .p-thumb { height: 44px; }
+.minimal-preview .p-file, .detailed-preview .p-file {
   display: grid;
   gap: 2px;
-  align-content: center;
-  padding: 5px 8px;
-  border: 1px solid var(--border);
-  border-radius: 5px;
-  background: var(--surface);
-  overflow: hidden;
+  min-width: 0;
 }
-.d-card b { margin: 0; color: var(--text); font-size: 8px; font-weight: 650; line-height: 1.1; }
-.d-card i {
-  color: var(--muted);
-  font-size: 6px;
-  font-style: normal;
-  white-space: nowrap;
+.p-name, .p-time {
+  display: block;
   overflow: hidden;
+  white-space: nowrap;
   text-overflow: ellipsis;
 }
-.d-card i:last-child { color: var(--muted-dim); }
+.p-name { color: var(--text); font-size: 9px; font-weight: 650; line-height: 1.2; }
+.p-time { color: var(--muted); font-size: 8px; line-height: 1.2; }
+.detailed-preview .p-meta {
+  display: block;
+  color: var(--muted);
+  font-size: 7px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
 
 #launcher-start:disabled { opacity: .5; cursor: default; }
 
