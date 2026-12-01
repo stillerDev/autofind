@@ -636,18 +636,28 @@ kbd {
   inset: -48px;
   z-index: -1;
   background: url("/fon.jpg") center / cover no-repeat;
-  filter: blur(14px) brightness(.8);
+  filter: blur(10px) brightness(.95);
   transform: scale(1.06);
 }
 body.detailed .detailed-bg { display: block; }
-body.detailed .app { background: rgba(14, 14, 16, .55); }
-[data-theme="light"] body.detailed .app { background: rgba(240, 240, 242, .62); }
-[data-theme="light"] body.detailed .detailed-bg { filter: blur(14px) brightness(1.05); }
+body.detailed .app { background: rgba(14, 14, 16, .38); }
+[data-theme="light"] body.detailed .app { background: rgba(240, 240, 242, .45); }
+[data-theme="light"] body.detailed .detailed-bg { filter: blur(10px) brightness(1.05); }
 
 body.detailed #gear,
 body.detailed #theme-btn { display: none; }
 .detailed-actions { display: none; }
 body.detailed .detailed-actions { display: flex; align-items: center; gap: 4px; }
+/* Glass thumbs let the same blurred forest read through the grid, like the
+   detailed reference; the flat minimal theme keeps its opaque surfaces. */
+body.detailed .grid .thumb {
+  border-color: rgba(244, 244, 246, .16);
+  background: rgba(27, 27, 30, .72);
+}
+[data-theme="light"] body.detailed .grid .thumb {
+  border-color: rgba(20, 20, 24, .14);
+  background: rgba(248, 248, 250, .7);
+}
 .detailed-actions .icon-sun { display: none; }
 [data-theme="dark"] .detailed-actions .icon-sun { display: none; }
 [data-theme="light"] .detailed-actions .icon-sun { display: block; }

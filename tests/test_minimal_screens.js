@@ -10,6 +10,7 @@ const css = fs.readFileSync(path.join(root, "web/minimal-screens.css"), "utf8");
 const js = fs.readFileSync(path.join(root, "web/minimal-screens.js"), "utf8");
 const mjs = fs.readFileSync(path.join(root, "web/minimal.js"), "utf8");
 const i18n = fs.readFileSync(path.join(root, "web/i18n.js"), "utf8");
+const mcss = fs.readFileSync(path.join(root, "web/minimal.css"), "utf8");
 
 function check(name, condition) {
   if (!condition) throw new Error(`${name} failed`);
@@ -121,6 +122,18 @@ check("detailed kind names the card, not a row",
   i18n.includes("Всё сразу · карточка") &&
   !i18n.includes("Everything at once · row") &&
   !i18n.includes("Всё сразу · строка"));
+check("detailed preview carries the blurred wallpaper",
+  html.includes('class="p-wall"') &&
+  /\.detailed-preview \.p-wall\s*\{[^}]*url\("\/fon\.jpg"\)[^}]*blur\(/s.test(css));
+check("minimal preview stays flat without wallpaper",
+  !(html.match(/class="p-wall"/g) || []).length ||
+  !/minimal-preview[\s\S]{0,600}class="p-wall"/.test(html));
+check("previews carry the real filter row and toolbar",
+  (html.match(/class="p-filters"/g) || []).length === 2 &&
+  html.includes('class="p-toolbar"'));
+check("real detailed mode keeps its blurred fon.jpg",
+  /\.detailed-bg\s*\{[^}]*url\("\/fon\.jpg"\)[^}]*blur\(/s.test(mcss) &&
+  mcss.includes("body.detailed .detailed-bg { display: block; }"));
 check("buttons use SVG arrows, not text glyphs",
   (html.match(/class="arrow-icon"/g) || []).length === 2 &&
   !html.includes("←") && !html.includes("→"));
