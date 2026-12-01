@@ -98,3 +98,41 @@ check("detailed applies on the body, not only the grid",
   js.includes('document.body.classList.toggle("detailed"'));
 check("gear is the smooth cog in both styles",
   (html.match(/M19\.4 15a1\.65/g) || []).length >= 1);
+
+/* ------------------------------------------------- quick filters over the grid */
+
+const i18nSource = fs.readFileSync(path.join(root, "web/i18n.js"), "utf8");
+
+check("quick filter chips sit above the grid",
+  /id="grid-filters"[\s\S]{0,900}id="grid"/.test(html));
+check("filter chips cover docs, images and screenshots",
+  ["docs", "image", "screenshot"]
+    .every((kind) => html.includes(`data-filter="${kind}"`)));
+check("one chip starts active (all files)",
+  /data-filter="" class="chip on"|class="chip on" data-filter=""/.test(html));
+check("date sort chip starts on newest",
+  html.includes('id="sort-order"') &&
+  /id="sort-order"[\s\S]{0,200}minimal\.sort\.new/.test(html));
+check("filter labels are translated",
+  ["minimal.filter.all", "minimal.filter.docs", "minimal.filter.image",
+   "minimal.filter.screenshot", "minimal.sort.new"]
+    .every((key) => html.includes(`data-i18n="${key}"`)));
+for (const lang of ["en", "ru", "zh"]) {
+  const table = i18nSource.split(`I18N.${lang} = {`)[1] || i18nSource;
+  check(`${lang} carries the filter labels`,
+    ["minimal.filter.docs", "minimal.filter.image", "minimal.filter.screenshot",
+     "minimal.sort.new", "minimal.sort.old"]
+      .every((key) => new RegExp(`"${key.replace(".", "\\.")}":`).test(table)));
+}
+check("chips drive both endpoints",
+  /state\.filter[\s\S]{0,200}state\.order[\s\S]{0,600}\/api\/search/.test(js) &&
+  js.includes("state.filter") && js.includes("state.order"));
+check("search keeps the chosen date direction",
+  /state\.order === "asc" \? "oldest" : "newest"/.test(js));
+check("recent flips with the order chip",
+  js.includes("&order=asc"));
+check("chip clicks reload the grid",
+  js.includes('$("grid-filters").addEventListener("click"') &&
+  /data-filter[\s\S]{0,300}load\(\)/.test(js));
+check("sort label follows the language switch",
+  js.includes("syncSortChip") && /refreshMinimalText[\s\S]{0,300}syncSortChip|syncSortChip\(\);/.test(js));

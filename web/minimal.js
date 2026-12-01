@@ -42,6 +42,8 @@ const state = {
   hoverTimer: 0,
   hoverId: 0,
   detailsSeq: 0,
+  filter: "",   // "" = all, or docs / image / screenshot
+  order: "desc", // date direction for the recents feed and search sort
 };
 
 // While the settings pane is open (or under the pointer) the result grid must
@@ -173,9 +175,12 @@ async function load() {
   state.pending = false;
   const seq = ++state.seq;
   const query = state.query.trim();
+  const kind = state.filter ? `&kind=${state.filter}` : "";
+  const order = state.order === "asc" ? "&order=asc" : "";
+  const sort = state.order === "asc" ? "oldest" : "newest";
   const path = query
-    ? `/api/search?q=${encodeURIComponent(query)}&limit=${MINIMAL_PAGE_SIZE}&sort=newest`
-    : `/api/recent?limit=${MINIMAL_PAGE_SIZE}`;
+    ? `/api/search?q=${encodeURIComponent(query)}&limit=${MINIMAL_PAGE_SIZE}&sort=${sort}${kind}`
+    : `/api/recent?limit=${MINIMAL_PAGE_SIZE}${kind}${order}`;
   try {
     const data = await api(path);
     if (seq !== state.seq || searchSuspended()) return;
@@ -720,6 +725,35 @@ document.addEventListener("keydown", (event) => {
   event.preventDefault();
 });
 
+/* The chips above the grid narrow the feed (docs / images / screenshots) and
+   flip the date direction. Both endpoints understand the filter, so the chips
+   survive a switch between recents and search. */
+function syncFilterChips() {
+  document.querySelectorAll("#grid-filters [data-filter]").forEach((chip) => {
+    chip.classList.toggle("on", chip.dataset.filter === state.filter);
+  });
+}
+
+function syncSortChip() {
+  const chip = $("sort-order");
+  if (chip) chip.textContent = t(state.order === "asc" ? "minimal.sort.old" : "minimal.sort.new");
+}
+
+$("grid-filters").addEventListener("click", (event) => {
+  const filterChip = event.target.closest("[data-filter]");
+  if (filterChip) {
+    state.filter = filterChip.dataset.filter;
+    syncFilterChips();
+    load();
+    return;
+  }
+  if (event.target.closest("#sort-order")) {
+    state.order = state.order === "asc" ? "desc" : "asc";
+    syncSortChip();
+    load();
+  }
+});
+
 /* A language switch changes relative times, sizes and status text as well as
    the static markup. Called from minimal-screens.js after applyStaticText(). */
 function refreshMinimalText() {
@@ -728,6 +762,7 @@ function refreshMinimalText() {
   render();
   renderLastUpdate();
   loadStats();
+  syncSortChip();
   if (!$("details").hidden) showDetails();
 }
 

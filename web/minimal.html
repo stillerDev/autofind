@@ -122,6 +122,14 @@
       <span id="section-title" data-i18n="minimal.recent">Недавние</span>
       <span class="count" id="count"></span>
     </div>
+    <div class="filters" id="grid-filters" role="group"
+         aria-label="Быстрые фильтры" data-i18n-aria="minimal.filters.aria">
+      <button type="button" class="chip on" data-filter="" data-i18n="minimal.filter.all">Все</button>
+      <button type="button" class="chip" data-filter="docs" data-i18n="minimal.filter.docs">Документы</button>
+      <button type="button" class="chip" data-filter="image" data-i18n="minimal.filter.image">Картинки</button>
+      <button type="button" class="chip" data-filter="screenshot" data-i18n="minimal.filter.screenshot">Скриншоты</button>
+      <button type="button" class="chip sort" id="sort-order" data-i18n="minimal.sort.new">Сначала новые</button>
+    </div>
     <div class="grid" id="grid" role="listbox" aria-label="Файлы"
          data-i18n-aria="minimal.files.aria"></div>
     <p class="empty" id="empty" hidden data-i18n="minimal.empty">Ничего не найдено</p>

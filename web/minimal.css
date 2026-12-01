@@ -211,6 +211,30 @@ svg { display: block; }
   font-size: 12px;
   letter-spacing: .2px;
 }
+
+/* Quick filters: quiet pills that share the token palette; the active chip
+   gets the card surface instead of a second accent. */
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: -6px 2px 12px;
+}
+.filters .chip {
+  padding: 4px 11px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.filters .chip:hover { color: var(--text); background: var(--surface); }
+.filters .chip.on {
+  border-color: var(--surface-active);
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.filters .chip.sort { margin-left: auto; }
+.filters .chip:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
 .count { color: var(--muted); }
 
 .grid {

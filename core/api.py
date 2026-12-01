@@ -13,6 +13,7 @@ raw path, so a page cannot ask us to open something we never scanned.
 from __future__ import annotations
 
 import base64
+import fnmatch
 import sqlite3
 import csv
 import io
@@ -115,6 +116,19 @@ KIND_MAP = {
     "epub": ("epub",),
     "rtf": ("rtf",),
 }
+
+# Screenshots have no dedicated kind in the index: they are images whose name
+# follows the patterns Windows and macOS produce (and the Russian localised
+# ones). Matched case-insensitively on the basename, in Python - SQLite's
+# lower() and LIKE are ASCII-only, so 'Снимок' would never match 'снимок'.
+SCREENSHOT_MASKS = (
+    "*screenshot*", "*screen shot*", "*snip*", "*снимок*", "*скрин*",
+)
+
+
+def _looks_like_screenshot(name: str) -> bool:
+    base = name.replace("_", " ").lower()
+    return any(fnmatch.fnmatchcase(base, mask) for mask in SCREENSHOT_MASKS)
 
 # A wallpaper is a picture, not a photo library: 12 MB covers a 4K JPEG and
 # stops a 200 MB TIFF from being pasted into the window and into the config dir.
@@ -1334,9 +1348,13 @@ class Handler(BaseHTTPRequestHandler):
 
         parsed = understand(text)
         kinds = KIND_MAP.get(kind_key)
+        masks = self._custom_masks(kind_key)
+        if not kinds and kind_key == "screenshot":
+            # Screenshots are images with telling names (see SCREENSHOT_MASKS).
+            kinds = ("image",)
+            masks = list(SCREENSHOT_MASKS)
         if kinds:
             parsed.kinds |= set(kinds)
-        masks = self._custom_masks(kind_key)
         if masks:
             parsed.masks = list(masks)
         if folder:
@@ -2473,22 +2491,43 @@ class Handler(BaseHTTPRequestHandler):
 
         A real open is the strongest recency signal; a file that was never
         opened still has its index timestamp. Both live in the index already,
-        so this stays read-only and needs no second store.
+        so this stays read-only and needs no second store. The quick filter
+        chips narrow the feed (`kind`) and can flip the direction (`order`).
         """
         limit = _int_param(query, "limit", 20, 1, 60)
+        kind_key = (query.get("kind") or [""])[0]
+        ascending = (query.get("order") or [""])[0] == "asc"
+        kinds = KIND_MAP.get(kind_key)
+        want_screenshots = not kinds and kind_key == "screenshot"
         store = self._store()
         try:
+            where = ""
+            params: list = []
+            if kinds:
+                marks = ",".join("?" for _ in kinds)
+                where = f" WHERE f.kind IN ({marks})"
+                params = list(kinds)
+            elif want_screenshots:
+                where = " WHERE f.kind = 'image'"
+            # Screenshots are name-matched in Python (see SCREENSHOT_MASKS), so
+            # a wider page is fetched and trimmed after the filter.
+            fetch = max(limit * 4, 60) if want_screenshots else limit
             rows = store.conn.execute(
                 "SELECT f.id AS file_id, f.path, f.name, f.kind, f.size, f.mtime, "
                 "COALESCE(NULLIF(u.last_open, 0), f.indexed_at, 0) AS seen_at "
                 "FROM files f LEFT JOIN usage u ON u.file_id = f.id "
-                "ORDER BY seen_at DESC, f.id DESC LIMIT ?", (limit,)
+                f"{where} "
+                f"ORDER BY seen_at {'ASC' if ascending else 'DESC'}, "
+                f"f.id {'ASC' if ascending else 'DESC'} LIMIT ?",
+                (*params, fetch),
             ).fetchall()
         finally:
             store.close()
         recent = []
         for row in rows:
             name = row["name"] or ""
+            if want_screenshots and not _looks_like_screenshot(name):
+                continue
             suffix = name.rsplit(".", 1)[-1].lower() if "." in name else ""
             recent.append({
                 "file_id": int(row["file_id"]),
@@ -2501,6 +2540,8 @@ class Handler(BaseHTTPRequestHandler):
                 "ext": suffix[:12],
                 "thumb": f"/api/thumb?id={row['file_id']}" if row["kind"] == "image" else None,
             })
+            if len(recent) >= limit:
+                break
         self._json({"recent": recent})
 
     def _rules(self) -> None:
