@@ -351,6 +351,23 @@ svg { display: block; }
   border-radius: 50%;
   background: var(--green);
   box-shadow: 0 0 8px rgba(62, 207, 142, .5);
+  animation: watch-pulse 2.4s ease-in-out infinite;
+}
+
+/* Watching is off: the dot keeps its place but stops promising anything. */
+.dot.off {
+  background: var(--muted-dim);
+  box-shadow: none;
+  animation: none;
+}
+
+@keyframes watch-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .45; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dot { animation: none; }
 }
 
 .text-btn {

@@ -136,3 +136,34 @@ check("chip clicks reload the grid",
   /data-filter[\s\S]{0,300}load\(\)/.test(js));
 check("sort label follows the language switch",
   js.includes("syncSortChip") && /refreshMinimalText[\s\S]{0,300}syncSortChip|syncSortChip\(\);/.test(js));
+
+/* --------------------------------------------------- watch-mode status dot */
+
+check("status dot is the watch indicator",
+  /class="dot" id="watch-dot"|id="watch-dot"[\s\S]{0,200}class="dot"/.test(html) ||
+  /id="watch-dot"[\s\S]{0,100}class="dot"|class="dot[\s\S]{0,100}id="watch-dot"/.test(html));
+check("watch dot is announced to assistive tech",
+  /watch-dot[\s\S]{0,300}minimal\.watch\.aria/.test(html));
+check("dot mirrors the real watch state",
+  js.includes("function syncWatchDot") && /syncWatchDot[\s\S]{0,300}prefs\.watch/.test(js));
+check("watch state is fetched on startup",
+  /loadWatchState[\s\S]{0,200}loadStats\(\)|loadStats\(\);[\s\S]{0,100}loadWatchState\(\)/.test(js) &&
+  js.includes('api("/api/watch")'));
+check("toggles keep the dot in step",
+  /loadSettings[\s\S]{0,900}syncWatchDot\(\)/.test(js) &&
+  /applyWatch[\s\S]{0,700}syncWatchDot\(\)/.test(js));
+check("an idle dot looks idle",
+  css.includes(".dot.off") && !/\.dot\.off\s*{[^}]*background:\s*var\(--green\)/.test(css));
+check("the live dot breathes, unless reduced motion wins",
+  css.includes("@keyframes") && css.includes("watch-pulse") &&
+  css.split("@media (prefers-reduced-motion").length >= 2);
+check("watch dot labels are translated",
+  html.includes('data-i18n-aria="minimal.watch.aria"') &&
+  html.includes('data-i18n-title="minimal.watch.on"') &&
+  js.includes("minimal.watch.off"));
+for (const lang of ["en", "ru", "zh"]) {
+  const table = i18nSource.split(`I18N_EXTRA_MINIMAL_${lang.toUpperCase()} = {`)[1] || i18nSource;
+  check(`${lang} carries the watch labels`,
+    ["minimal.watch.aria", "minimal.watch.on", "minimal.watch.off"]
+      .every((key) => new RegExp(`"${key.replace(".", "\\.")}":`).test(table)));
+}

@@ -210,6 +210,26 @@ function renderLastUpdate() {
   });
 }
 
+/* The status dot is the watch indicator: it breathes while new files are
+   picked up automatically and goes dim when watching is off. */
+function syncWatchDot() {
+  const dot = $("watch-dot");
+  if (!dot) return;
+  dot.classList.toggle("off", !prefs.watch);
+  dot.title = t(prefs.watch ? "minimal.watch.on" : "minimal.watch.off");
+}
+
+async function loadWatchState() {
+  try {
+    const watch = await api("/api/watch");
+    prefs.watch = Boolean(watch && watch.running);
+    if (watch && watch.roots && watch.roots.length) prefs.roots = watch.roots;
+  } catch (error) {
+    prefs.watch = false;
+  }
+  syncWatchDot();
+}
+
 async function loadStats() {
   try {
     const data = await api("/api/stats");
@@ -419,6 +439,7 @@ async function loadSettings() {
 
   $("set-watch").checked = prefs.watch;
   $("set-idle").checked = prefs.idle;
+  syncWatchDot();
   $("set-autostart").checked = Boolean(autostart && autostart.enabled);
   $("set-autostart").disabled = !autostart || !autostart.supported;
   $("set-autostart").title = !autostart || !autostart.supported
@@ -445,7 +466,9 @@ async function applyWatch() {
       allow_remote: false,
     });
     if (data.roots && data.roots.length) prefs.roots = data.roots;
-    $("set-watch").checked = Boolean(data.running);
+    prefs.watch = Boolean(data.running);
+    $("set-watch").checked = prefs.watch;
+    syncWatchDot();
   } catch (error) {
     $("set-watch").checked = !prefs.watch;
     $("status").textContent = t("minimal.status.error", { error: error.message });
@@ -768,3 +791,4 @@ function refreshMinimalText() {
 
 load();
 loadStats();
+loadWatchState();
