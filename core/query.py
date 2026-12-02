@@ -295,18 +295,25 @@ class ParsedQuery:
         self, path: str, kind: str, size: int, mtime: float,
         skip_modified: bool = False,
     ) -> bool:
-        lowered = path.lower()
         if self.kinds and kind not in self.kinds:
             return False
         if self.not_kinds and kind in self.not_kinds:
             return False
-        dot = lowered.rfind(".")
-        slash = max(lowered.rfind("\\"), lowered.rfind("/"))
-        ext = lowered[dot:] if dot > slash else ""
-        if self.exts and ext not in self.exts:
-            return False
-        if self.not_exts and ext in self.not_exts:
-            return False
+        # Lowercasing the path was unconditional, but a kind/size/date-only
+        # filter never reads it. A full-corpus listing calls this 52k times.
+        needs_path = bool(
+            self.exts or self.not_exts or self.masks or self.in_paths
+            or self.not_in_paths or self.not_paths or self.not_names or self.names
+        )
+        lowered = path.lower() if needs_path else None
+        if self.exts or self.not_exts:
+            dot = lowered.rfind(".")
+            slash = max(lowered.rfind("\\"), lowered.rfind("/"))
+            ext = lowered[dot:] if dot > slash else ""
+            if self.exts and ext not in self.exts:
+                return False
+            if self.not_exts and ext in self.not_exts:
+                return False
         if self.masks:
             base = _basename(lowered)
             if not any(fnmatchcase(base, mask) for mask in self.masks):

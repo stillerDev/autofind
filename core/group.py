@@ -63,6 +63,7 @@ def stem(name: str) -> str:
     return base.rsplit(".", 1)[0] if "." in base else base
 
 
+@lru_cache(maxsize=65536)
 def version_key(name: str) -> str:
     """Normalised stem: two names with the same key are versions of one file.
 
@@ -79,7 +80,12 @@ def version_key(name: str) -> str:
             break
         cleaned = stripped
     cleaned = _GENERIC.sub(" ", cleaned)
-    cleaned = re.sub(r"[\s._-]+", " ", cleaned).strip()
+    # str.split() collapses runs of whitespace and strips the ends, which is
+    # exactly what the old `re.sub(r"[\s._-]+", " ", ...).strip()` did. It runs
+    # in C and removed 52k regex calls from a full-corpus listing.
+    cleaned = " ".join(
+        cleaned.replace("_", " ").replace(".", " ").replace("-", " ").split()
+    )
     return cleaned or base
 
 

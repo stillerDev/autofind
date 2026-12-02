@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import fnmatch
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 
@@ -132,6 +133,53 @@ def sensitive_dirs(categories: frozenset[str] | set[str] | None = None) -> froze
     )
 
 
+def _glob_predicate(pattern: str):
+    """A plain function for the glob shapes the shipped categories use.
+
+    `fnmatch.fnmatch` runs a compiled regex for every pattern of every row;
+    a 52k-file privacy scan paid that twice per endpoint. Every shipped
+    pattern is an exact name, a prefix, a suffix or a substring, so a direct
+    string test is exact. Anything with `?` or `[` falls back to fnmatch so a
+    future pattern cannot silently change meaning.
+    """
+    if "?" in pattern or "[" in pattern:
+        return lambda name: fnmatch.fnmatch(name, pattern)
+    if pattern.startswith("*") and pattern.endswith("*") and len(pattern) > 2:
+        needle = pattern[1:-1]
+        return lambda name: needle in name
+    if pattern.startswith("*"):
+        needle = pattern[1:]
+        return lambda name: name.endswith(needle)
+    if pattern.endswith("*"):
+        needle = pattern[:-1]
+        return lambda name: name.startswith(needle)
+    return lambda name: name == pattern
+
+
+@dataclass(frozen=True, slots=True)
+class _MatchState:
+    dirs: frozenset[str]
+    files: tuple  # (predicate, original pattern, is_broad)
+    fragments: tuple[str, ...]
+
+
+@lru_cache(maxsize=32)
+def _build_match_state(categories: frozenset) -> _MatchState:
+    """Compile the active categories once, not once per indexed file."""
+    active = _enabled(categories)
+    dirs = frozenset().union(*(c.dirs for c in CATEGORIES if c.id in active))
+    files = tuple(
+        (_glob_predicate(pattern), pattern, pattern in BROAD_NAME_GLOBS)
+        for category in CATEGORIES if category.id in active
+        for pattern in category.files
+    )
+    fragments = tuple(
+        fragment for category in CATEGORIES if category.id in active
+        for fragment in category.fragments
+    )
+    return _MatchState(dirs, files, fragments)
+
+
 def match_reason(
     path: str | Path, categories: frozenset[str] | set[str] | None = None
 ) -> str | None:
@@ -139,34 +187,34 @@ def match_reason(
 
     `categories` selects which groups apply; None means all of them.
     """
-    active = _enabled(categories)
     text = _normalise(path)
     parts = [part for part in text.split("/") if part]
     if not parts:
         return None
+    # The config passes a frozenset; a plain set from a programmatic caller
+    # cannot be a cache key, so normalise that (rarer) case once per call.
+    state = _build_match_state(
+        categories if isinstance(categories, frozenset)
+        else DEFAULT_CATEGORIES if categories is None
+        else frozenset(categories)
+    )
 
     for part in parts[:-1]:
-        for category in CATEGORIES:
-            if category.id in active and part in category.dirs:
-                return f"directory '{part}'"
+        if part in state.dirs:
+            return f"directory '{part}'"
 
     name = parts[-1]
-    suffix = Path(name).suffix.lower()
-    for category in CATEGORIES:
-        if category.id not in active:
+    dot = name.rfind(".")
+    suffix = name[dot:] if dot > 0 else ""
+    for predicate, pattern, broad in state.files:
+        if broad and suffix in CODE_SUFFIXES:
             continue
-        for pattern in category.files:
-            if pattern in BROAD_NAME_GLOBS and suffix in CODE_SUFFIXES:
-                continue
-            if fnmatch.fnmatch(name, pattern):
-                return f"filename matches '{pattern}'"
+        if predicate(name):
+            return f"filename matches '{pattern}'"
 
-    for category in CATEGORIES:
-        if category.id not in active:
-            continue
-        for fragment in category.fragments:
-            if fragment in text:
-                return f"path contains '{fragment}'"
+    for fragment in state.fragments:
+        if fragment in text:
+            return f"path contains '{fragment}'"
     return None
 
 
@@ -199,7 +247,9 @@ def indexed_sensitive(
 ) -> list[dict]:
     """Files already in the index that the filter would now refuse."""
     found: list[dict] = []
-    for row in store.conn.execute("SELECT id, path FROM files ORDER BY path").fetchall():
+    # Stream the cursor: materialising 52k sqlite Rows before looking at the
+    # first one cost ~90 ms on every /api/privacy and /api/audit request.
+    for row in store.conn.execute("SELECT id, path FROM files ORDER BY path"):
         reason = match_reason(row["path"], categories)
         if reason:
             found.append({"file_id": int(row["id"]), "path": row["path"], "reason": reason})

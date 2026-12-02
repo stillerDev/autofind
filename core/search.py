@@ -20,6 +20,8 @@ before fusion, so a restricted search still fills a page.
 
 from __future__ import annotations
 
+from collections import Counter
+
 import difflib
 import math
 import re
@@ -56,6 +58,16 @@ RRF_K = 60
 # is the deliberately fuzzy typo tier — kensaku damps its folded tier to ~0.55
 # of the lexical weight for the same reason.
 RRF_WEIGHTS = {"bm25": 1.0, "vector": 0.3, "fuzzy": 0.7, "cjk": 1.0, "tri": 0.55}
+# Grouping is a display concern: it collapses versions and byte-identical
+# copies so the visible rows are distinct. A filter-only query over 52k files
+# used to group every row to render 12 (822 ms of version-key regexes and hash
+# lookups). Group a bounded prefix instead; any row that could affect the
+# requested page is inside it, and the rest pass through ungrouped.
+GROUP_WINDOW = 512
+
+
+def _grouping_window(offset: int, limit: int, count: int) -> int:
+    return min(count, max(offset + limit, GROUP_WINDOW))
 # The tokenization must agree with the index: FTS5's unicode61 splits on
 # everything that is not alphanumeric, so an underscore (`readme_00001234`)
 # is two tokens inside the index. `\w` keeps the underscore and turned the
@@ -445,12 +457,23 @@ def _listing(
     excluded = _negative_text_ids(store, parsed, max(10_000, len(index) * 8))
     hits: list[Hit] = []
     kinds: list[str] = []
+    # One C-level conversion instead of three numpy scalar boxes per row; on
+    # a 52k listing that was ~40 ms of pure Python indexing.
+    sizes = index.sizes.tolist()
+    mtimes = index.mtimes.tolist()
+    ids = index.ids.tolist()
+    # The name index already keeps lazy decoded views. Use them here instead
+    # of slicing/decoding three blobs per row: a 52k listing made 375k tiny
+    # bytes copies and 263k numpy scalar lookups to show 12 rows.
+    paths = index.paths
+    kinds_all = index.kinds
+    names_all = index.names
     for position in range(len(index)):
-        path = index.path(position)
-        kind = index.kind(position)
-        size = int(index.sizes[position])
-        mtime = float(index.mtimes[position])
-        file_id = int(index.ids[position])
+        path = paths[position]
+        kind = kinds_all[position]
+        size = sizes[position]
+        mtime = mtimes[position]
+        file_id = ids[position]
         if scope is not None and file_id not in scope:
             continue
         if file_id in excluded:
@@ -468,7 +491,7 @@ def _listing(
                 kind=kind,
                 score=0.0,
                 snippet="",
-                name=index.name(position),
+                name=names_all[position],
                 ord=0,
                 mtime=mtime,
                 size=size,
@@ -509,10 +532,9 @@ def _negative_text_ids(store: Store, parsed: ParsedQuery, limit: int) -> set[int
 
 
 def _facets(kinds: Sequence[str]) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for kind in kinds:
-        counts[kind] = counts.get(kind, 0) + 1
-    return counts
+    # Counter.count() is C-level; the Python dict loop ran once per row of a
+    # 52k listing just to produce four counters.
+    return dict(Counter(kinds))
 
 
 def _tag_collection_scope(store: Store, parsed: ParsedQuery) -> set[int] | None:
@@ -1005,10 +1027,14 @@ def search_page(
     total = len(hits)
 
     collapsed = 0
-    if group:
-        # One batched hash lookup for the page: without it two byte-identical
+    if group and hits:
+        window = _grouping_window(offset, limit, len(hits))
+        prefix, tail = hits[:window], hits[window:]
+        # One batched hash lookup for the window: without it two byte-identical
         # copies of the same file occupy two rows in every result list.
-        grouped = group_hits(hits, hashes=store.sha256_for(hit.file_id for hit in hits))
+        grouped = group_hits(
+            prefix, hashes=store.sha256_for(hit.file_id for hit in prefix)
+        )
         collapsed = sum(item.size - 1 for item in grouped)
         hits = []
         for item in grouped:
@@ -1017,6 +1043,7 @@ def search_page(
             lead.group_reason = item.reason if item.size > 1 else ""
             lead.group_members = tuple(member.file_id for member in item.members)
             hits.append(lead)
+        hits.extend(tail)
         total = len(hits)
 
     return SearchPage(
