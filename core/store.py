@@ -40,7 +40,7 @@ from . import bm25 as bm25mod
 from . import filevec
 from .chunker import chunk_spans, normalize
 
-_BM25: dict = {"key": None, "index": None, "building": None}
+_BM25: dict = {"key": None, "index": None, "building_fp": None}
 # Reentrant: the sealed fallback rebuild runs while inram_bm25 still holds
 # this lock, and _build publishes its result under the same lock.
 _BM25_LOCK = threading.RLock()
@@ -146,6 +146,11 @@ _RAM_BM25_ENABLED = os.environ.get("AUTOFIND_RAM_BM25", "1").strip().lower() not
 # would write sidecars it cannot outlive (a fixture's temp dir is removed while
 # the build thread still holds a mmap). The RAM index is for real corpora.
 INRAM_BM25_MIN_CHUNKS = 1_000
+# How long a search may wait for a rebuild that is already running. Small
+# corpora finish inside this and get a complete answer; large ones answer
+# degraded instead of pinning the request thread for the ~85 s a 763k-chunk
+# tokenization takes.
+BM25_QUERY_WAIT_S = 1.0
 from .cjk import cjk_bigrams
 
 SCHEMA = """
@@ -2156,7 +2161,7 @@ class Store:
 
     _bm25_key: tuple | None = None
 
-    def inram_bm25(self) -> "bm25mod.InRamBM25 | None":
+    def inram_bm25(self, wait: float | None = None) -> "bm25mod.InRamBM25 | None":
         """The in-RAM BM25 index for this database, or None until ready.
 
         Off for one-shot CLI searches (`ram_bm25=False`): at 298k chunks the
@@ -2169,7 +2174,13 @@ class Store:
         caller falls back to the FTS5 path, so nothing pays the build in the
         foreground. The cache is module-level: the API server opens a
         short-lived Store per request, and the index must outlive any single
-        one of them."""
+        one of them.
+
+        `wait` is how long this call may block for an in-flight build. A
+        query uses the short default: sealing drops FTS, so a rebuild on the
+        request thread is the only alternative, and at 763k chunks that turned
+        the first search after any index change into a 60+ second hang. The
+        boot warm-up passes wait=0 and only starts the build."""
         sealed = self.sealed
         # The sidecar works in BOTH modes: sealed (encrypted) and normal
         # (plaintext). The CLI used to pass ram_bm25=False and silently lose
@@ -2277,41 +2288,70 @@ class Store:
                         _BM25["key"] = build_key
                         _BM25["fp"] = build_fp
                     if was_sealed:
-                        self._write_sealed_bm25(index)
+                        self._write_sealed_bm25(index, build_fp)
+                        # Record what the sidecar now holds. Without this the
+                        # next index run compared against an older fp and
+                        # rebuilt a sidecar that was already current.
+                        self._remember_sealed_fp(build_fp)
                 except Exception:
                     # The database went away mid-build; FTS5 stays the
                     # path. Clear the in-flight marker or this corpus
-                    # state never retries — the guard below compares
-                    # `building` against the key on every call.
+                    # state never retries — the guard compares
+                    # `building_fp` against the fingerprint on every call.
                     with _BM25_LOCK:
-                        if _BM25.get("building") == build_key:
-                            _BM25["building"] = None
+                        if _BM25.get("building_fp") == build_fp:
+                            _BM25["building_fp"] = None
 
             if sealed:
                 # Paranoid mode: the sealed sidecar decrypts in ~100 ms, so
                 # load it on the calling thread instead of falling back to a
                 # path that no longer exists (FTS is dropped under seal).
-                index = self._load_sealed_bm25(fp)
-                if index is not None:
-                    _BM25["index"] = index
-                    _BM25["key"] = key
-                    _BM25["fp"] = fp
-                    return index
-                # A legacy or torn sidecar leaves no FTS5 fallback at all.
-                # Rebuild on this thread and hand the index to the caller;
-                # returning here produced `no such table: chunks_fts` on every
-                # query while the background build was still running.
-                _BM25["building"] = key
-                try:
-                    _build()
-                finally:
-                    if _BM25.get("building") == key:
-                        _BM25["building"] = None
-                index = _BM25.get("index")
-                if index is not None and _BM25.get("fp") == fp:
-                    _BM25["key"] = key
-                    return index
-                return None
+                # A sidecar already known to be stale for this corpus is not
+                # re-opened: decrypting its header cost ~320 ms, and paying
+                # that on every keystroke while the rebuild ran was worse
+                # than the rebuild itself.
+                if _BM25.get("stale_fp") != fp:
+                    index = self._load_sealed_bm25(fp)
+                    if index is not None:
+                        _BM25["index"] = index
+                        _BM25["key"] = key
+                        _BM25["fp"] = fp
+                        return index
+                    _BM25["stale_fp"] = fp
+                # No usable sidecar: it is missing, torn, or written for an
+                # older corpus (any watched file moving invalidates it). A
+                # sealed index has no FTS to fall back on, so this rebuild is
+                # the content channel - but it tokenizes every chunk, which is
+                # ~85 s at 763k. Running that on the request thread is what
+                # made the first search after an index change hang, so the
+                # build always runs in the background and the caller waits at
+                # most `budget` for it.
+                #
+                # The in-flight marker is the FINGERPRINT, not `key`: `key`
+                # carries the file stamps, and every search writes a
+                # recent-searches row, so a key-keyed guard saw a new value on
+                # every query and started a fresh full rebuild each time.
+                budget = BM25_QUERY_WAIT_S if wait is None else max(0.0, wait)
+                with _BM25_LOCK:
+                    if _BM25.get("building_fp") != fp:
+                        _BM25["building_fp"] = fp
+                        threading.Thread(
+                            target=_build, daemon=True, name="af-bm25-build"
+                        ).start()
+                # Bounded wait: a small corpus finishes inside it and the query
+                # is answered in full; a big one answers degraded while the
+                # build keeps going, and the next query gets the index.
+                deadline = time.monotonic() + budget
+                while True:
+                    with _BM25_LOCK:
+                        if _BM25.get("fp") == fp and _BM25["index"] is not None:
+                            _BM25["key"] = key
+                            return _BM25["index"]
+                        if _BM25.get("building_fp") != fp:
+                            return None  # the builder gave up
+                    if time.monotonic() >= deadline:
+                        return None
+                    time.sleep(0.02)
             # Rebuild only when the corpus actually changed. The key carries
             # the file stamps, and any commit moves them - including a
             # recent-searches write, which has nothing to do with chunks.
@@ -2325,10 +2365,10 @@ class Store:
                 _BM25["key"] = key
                 _BM25["fp"] = fp
                 return side
-            if _BM25["building"] != key and (
+            if _BM25.get("building_fp") != fp and (
                 _BM25["index"] is None or _BM25.get("fp") != fp
             ):
-                _BM25["building"] = key
+                _BM25["building_fp"] = fp
                 threading.Thread(
                     target=_build, daemon=True, name="af-bm25-build"
                 ).start()
@@ -2495,11 +2535,30 @@ class Store:
             return False
 
     def _remember_sealed_fp(self, fp) -> None:
+        payload = json.dumps([int(fp[0]), int(fp[1])])
+        if _meta(self.conn, "bm25_sealed_fp") == payload:
+            return
         try:
-            _set_meta(self.conn, "bm25_sealed_fp", json.dumps([int(fp[0]), int(fp[1])]))
+            _set_meta(self.conn, "bm25_sealed_fp", payload)
             self.conn.commit()
+            return
         except sqlite3.Error:
-            pass  # a readonly store still served its searches from RAM
+            pass  # a readonly store: fall through to a short writable handle
+        # The server only ever opens readers, and a read-only connection made
+        # this a silent no-op. The sidecar the server had just rebuilt was
+        # therefore still "stale" to the next index run, which re-tokenized
+        # the whole corpus (~85 s at 763k chunks) to rewrite an identical
+        # file. One short UPDATE is cheap and WAL keeps it safe next to the
+        # writers.
+        try:
+            writer = sqlite3.connect(str(self.path), timeout=5.0)
+            try:
+                _set_meta(writer, "bm25_sealed_fp", payload)
+                writer.commit()
+            finally:
+                writer.close()
+        except sqlite3.Error:
+            pass  # a truly read-only disk: the sidecar is still valid on disk
 
     def reseal_bm25(self) -> bool:
         """Rebuild the in-RAM BM25 and save the sidecar. Under seal the

@@ -10,6 +10,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -161,34 +162,202 @@ class SealedBm25CompatibilityTests(unittest.TestCase):
 
 
 class SealedBm25RebuildTests(unittest.TestCase):
-    def test_failed_sealed_sidecar_rebuilds_synchronously(self):
-        # A sealed index has no FTS table to fall back on. Returning None here
-        # made every query raise `no such table: chunks_fts` while the daemon
-        # thread rebuilt; the foreground request must get the rebuilt index.
-        from unittest.mock import MagicMock
+    def test_boot_preparation_starts_the_build_without_blocking(self):
+        # A sealed index has no FTS table to fall back on, so the boot warm-up
+        # exists to have the content index ready before the first keystroke.
+        # It must start the build and return: holding the boot thread for the
+        # ~85 s a 763k-chunk tokenization takes kept the UI on "warming up".
+        import threading
 
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_build(_texts):
+            started.set()
+            release.wait(10)
+            index = Mock()
+            index.fingerprint = None
+            return index
+
+        cache = {"key": None, "index": None, "building_fp": None, "fp": None}
         store = Store.__new__(Store)
         store.path = Path("C:\\tmp\\index.db")
         store._ram_bm25 = True
+        store.conn = Mock()
+        began = time.perf_counter()
+        try:
+            with patch.object(Store, "sealed", new_callable=PropertyMock, return_value=True), \
+                    patch.object(store, "_stamps", return_value=(1, 2, 3, 4)), \
+                    patch.object(store, "_chunks_fingerprint", return_value=(7, 9)), \
+                    patch.object(store, "_load_sealed_bm25", return_value=None), \
+                    patch.object(store, "_write_sealed_bm25"), \
+                    patch.object(store_mod.sqlite3, "connect", return_value=Mock()), \
+                    patch.object(store_mod, "_iter_chunk_texts", return_value=[]), \
+                    patch.object(store_mod.bm25mod.InRamBM25, "build", side_effect=slow_build), \
+                    patch.object(store_mod, "_BM25", cache):
+                result = store.inram_bm25(wait=0)
+                elapsed = time.perf_counter() - began
+                self.assertIsNone(result, "boot does not wait for the build")
+                self.assertLess(elapsed, 0.5, "boot blocked on the build")
+                self.assertTrue(started.wait(3), "the build really started")
+        finally:
+            release.set()
+
+    def test_query_does_not_wait_for_a_full_rebuild(self):
+        # 763k chunks take ~85 s to tokenize. The sealed branch used to run
+        # that on the request thread, so the first search after any index
+        # change hung for over a minute (the probe timed out at 60 s). A
+        # query must answer degraded instead, and the build continues.
+        import threading
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_build(_texts):
+            started.set()
+            release.wait(10)
+            index = Mock()
+            index.fingerprint = None
+            return index
+
+        cache = {"key": None, "index": None, "building_fp": None, "fp": None}
+        store = Store.__new__(Store)
+        store.path = Path("C:\\tmp\\index.db")
+        store._ram_bm25 = True
+        began = time.perf_counter()
+        try:
+            with patch.object(Store, "sealed", new_callable=PropertyMock, return_value=True), \
+                    patch.object(store, "_stamps", return_value=(1, 2, 3, 4)), \
+                    patch.object(store, "_chunks_fingerprint", return_value=(7, 9)), \
+                    patch.object(store, "_load_sealed_bm25", return_value=None), \
+                    patch.object(store, "_write_sealed_bm25"), \
+                    patch.object(store_mod.sqlite3, "connect", return_value=Mock()), \
+                    patch.object(store_mod, "_iter_chunk_texts", return_value=[]), \
+                    patch.object(store_mod.bm25mod.InRamBM25, "build", side_effect=slow_build), \
+                    patch.object(store_mod, "_BM25", cache), \
+                    patch.object(store_mod, "BM25_QUERY_WAIT_S", 0.2):
+                result = store.inram_bm25()
+                elapsed = time.perf_counter() - began
+                self.assertIsNone(result, "a query answers degraded, not blocked")
+                self.assertLess(elapsed, 3.0, "the request thread waited for the build")
+                self.assertTrue(started.wait(3), "the build really started")
+        finally:
+            release.set()
+
+    def test_one_build_per_corpus_not_one_per_query(self):
+        # The in-flight guard was keyed on `key`, which carries the file
+        # stamps - and every search writes a recent-searches row, so every
+        # query saw a new key, decided nothing was building, and started
+        # another full 85 s rebuild. On the real sealed index that pinned
+        # every core and starved the request threads.
+        import threading
+
+        started = threading.Event()
+        release = threading.Event()
+        builds = []
+
+        def slow_build(_texts):
+            builds.append(1)
+            started.set()
+            release.wait(10)
+            index = Mock()
+            index.fingerprint = None
+            return index
+
+        cache = {"key": None, "index": None, "building_fp": None, "fp": None}
+        store = Store.__new__(Store)
+        store.path = Path("C:\\tmp\\index.db")
+        store._ram_bm25 = True
+        store.conn = Mock()
+        stamps = [(1, 2, 3, 4), (1, 2, 3, 5), (1, 2, 3, 6), (1, 2, 3, 7)]
+        try:
+            with patch.object(Store, "sealed", new_callable=PropertyMock, return_value=True), \
+                    patch.object(store, "_stamps", side_effect=stamps), \
+                    patch.object(store, "_chunks_fingerprint", return_value=(7, 9)), \
+                    patch.object(store, "_load_sealed_bm25", return_value=None), \
+                    patch.object(store, "_write_sealed_bm25"), \
+                    patch.object(store_mod.sqlite3, "connect", return_value=Mock()), \
+                    patch.object(store_mod, "_iter_chunk_texts", return_value=[]), \
+                    patch.object(store_mod.bm25mod.InRamBM25, "build", side_effect=slow_build), \
+                    patch.object(store_mod, "_BM25", cache), \
+                    patch.object(store_mod, "BM25_QUERY_WAIT_S", 0.05):
+                for _ in range(4):
+                    store.inram_bm25()
+                self.assertTrue(started.wait(3))
+                time.sleep(0.3)
+                self.assertEqual(len(builds), 1, "four queries started four rebuilds")
+        finally:
+            release.set()
+
+    def test_a_write_does_not_reopen_the_sidecar(self):
+        # `key` carries the file stamps, so any commit - a reclassify pass, a
+        # recent-searches row - missed the fast path and decrypted the sealed
+        # header again (~320 ms). The fingerprint is what decides whether the
+        # installed index still describes this corpus.
         index = Mock()
-        index.fingerprint = None
-        cache = {"key": None, "index": None, "building": None, "fp": None}
-        with tempfile.TemporaryDirectory() as tmp, \
-                patch.object(Store, "sealed", new_callable=PropertyMock,
-                             return_value=True), \
-                patch.object(store, "_stamps", return_value=(1, 2, 3, 4)), \
+        cache = {"key": ("old", 1, 2, 3, 4), "index": index,
+                 "building_fp": (7, 9), "fp": (7, 9)}
+        store = Store.__new__(Store)
+        store.path = Path("C:////tmp////index.db")
+        store._ram_bm25 = True
+        with patch.object(Store, "sealed", new_callable=PropertyMock, return_value=True), \
+                patch.object(store, "_stamps", return_value=(9, 9, 9, 9)), \
                 patch.object(store, "_chunks_fingerprint", return_value=(7, 9)), \
-                patch.object(store, "_load_sealed_bm25", return_value=None), \
-                patch.object(store, "_write_sealed_bm25") as write, \
-                patch.object(store_mod.sqlite3, "connect",
-                             return_value=MagicMock()), \
-                patch.object(store_mod, "_iter_chunk_texts", return_value=[]), \
-                patch.object(store_mod.bm25mod.InRamBM25, "build",
-                             return_value=index), \
+                patch.object(store, "_load_sealed_bm25") as load, \
                 patch.object(store_mod, "_BM25", cache):
             result = store.inram_bm25()
         self.assertIs(result, index)
-        write.assert_called_once_with(index)
+        load.assert_not_called()
+        self.assertEqual(cache["key"], (str(store.path), 9, 9, 9, 9))
+
+    def test_a_later_query_gets_the_finished_index(self):
+        # The degraded answer is not permanent: once the background build
+        # installs the index, the next query uses it without rebuilding.
+        index = Mock()
+        index.fingerprint = None
+        cache = {"key": None, "index": None, "building_fp": None, "fp": None}
+        store = Store.__new__(Store)
+        store.path = Path("C:\\tmp\\index.db")
+        store._ram_bm25 = True
+        with patch.object(Store, "sealed", new_callable=PropertyMock, return_value=True), \
+                patch.object(store, "_stamps", return_value=(1, 2, 3, 4)), \
+                patch.object(store, "_chunks_fingerprint", return_value=(7, 9)), \
+                patch.object(store, "_load_sealed_bm25", return_value=None), \
+                patch.object(store, "_write_sealed_bm25"), \
+                patch.object(store_mod.sqlite3, "connect", return_value=Mock()), \
+                patch.object(store_mod, "_iter_chunk_texts", return_value=[]), \
+                patch.object(store_mod.bm25mod.InRamBM25, "build", return_value=index), \
+                patch.object(store_mod, "_BM25", cache), \
+                patch.object(store_mod, "BM25_QUERY_WAIT_S", 0.05):
+            store.inram_bm25()
+            for _ in range(200):
+                if cache.get("index") is not None:
+                    break
+                time.sleep(0.01)
+            self.assertIs(cache.get("index"), index, "the background build installed it")
+            cache["key"] = None  # pretend the stamps moved on a commit
+            self.assertIs(store.inram_bm25(), index, "served from the installed index")
+
+
+class SidecarFingerprintTests(unittest.TestCase):
+    def test_a_readonly_store_still_records_the_sidecar_fingerprint(self):
+        # The server opens readers only. `_remember_sealed_fp` swallowed the
+        # read-only error, so a sidecar the server had just rebuilt was still
+        # considered stale by the next index run - which then re-tokenized
+        # the whole corpus for 85 s to rewrite an identical file.
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "index.db"
+            Store(db, "hashing-384", 384, readonly=False).close()
+            reader = Store(db, "hashing-384", 384, readonly=True)
+            try:
+                reader._remember_sealed_fp((11, 22))
+            finally:
+                reader.close()
+            check = Store(db, "hashing-384", 384, readonly=True)
+            try:
+                self.assertEqual(store_mod._meta(check.conn, "bm25_sealed_fp"), "[11, 22]")
+            finally:
+                check.close()
 
 
 class StoreCacheBudgetTests(unittest.TestCase):
@@ -280,6 +449,27 @@ class MultiWordNameTests(unittest.TestCase):
         )
         self.assertGreater(exact, folder)
         self.assertGreater(folder, unrelated)
+
+
+class ServerBootOrderTests(unittest.TestCase):
+    def test_nothing_heavy_runs_before_the_port_is_open(self):
+        # serve() reclassified every extension on 52k files before binding
+        # the socket: boot measured 14.1 s to /api/ready, of which the actual
+        # warm-up was 0.4 s. The window cannot open until the port is up, so
+        # the migration belongs behind it.
+        with patch.object(api.vault_mod, "try_autoload"), \
+                patch.object(api, "start_server", side_effect=RuntimeError("bound")), \
+                patch("core.store.reclassify_kinds") as reclassify, \
+                self.assertRaises(RuntimeError):
+            api.serve(Path("C:\\tmp\\index.db"), SimpleNamespace(home=Path("C:\\tmp")))
+        reclassify.assert_not_called()
+
+    def test_the_reclassify_migration_still_runs(self):
+        # Deferring it must not drop it: an index built before a new extractor
+        # existed would keep the old kind until the next manual re-index.
+        with patch("core.store.reclassify_kinds", return_value=3) as reclassify:
+            api._reclassify_kinds_quietly(Path("C:\\tmp\\index.db"))
+        reclassify.assert_called_once()
 
 
 if __name__ == "__main__":

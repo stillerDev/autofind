@@ -3288,6 +3288,23 @@ def _prewarm_query_cache(port: int) -> None:
         pass
 
 
+def _reclassify_kinds_quietly(db_path: Path) -> None:
+    """Apply new extension rules to files indexed last week.
+
+    Runs behind the boot screen: on 52k files it took ~13 s, and the window
+    cannot open until the socket is bound, so doing it first made every start
+    feel like a hang. A locked or read-only database must not stop the server.
+    """
+    try:
+        from .store import reclassify_kinds
+
+        changed = reclassify_kinds(db_path)
+        if changed:
+            LOG.write(f"reclassified {changed} file(s) with current extractors")
+    except Exception:
+        pass
+
+
 def serve(
     db_path: Path,
     config: IndexConfig,
@@ -3300,14 +3317,6 @@ def serve(
         vault_mod.try_autoload(config.home)
     except vault_mod.VaultError:
         pass  # not sealed, or the key is gone - search surfaces it on demand
-    # New extension rules must also apply to files indexed last week.
-    try:
-        from .store import reclassify_kinds
-        changed = reclassify_kinds(db_path)
-        if changed:
-            LOG.write(f"reclassified {changed} file(s) with current extractors")
-    except Exception:
-        pass  # a locked/read-only database must not stop the server
     server, url = start_server(db_path, config, host=host, port=port)
     bound_port = server.server_address[1]
     # flush: when stdout is a log file or a pipe, block buffering would hide
@@ -3321,6 +3330,10 @@ def serve(
         flush=True,
     )
     prewarm(db_path, config)
+    threading.Thread(
+        target=_reclassify_kinds_quietly, args=(db_path,),
+        name="autofind-reclassify", daemon=True,
+    ).start()
     threading.Thread(
         target=_prewarm_query_cache, args=(bound_port,),
         name="autofind-query-cache", daemon=True,
@@ -3402,7 +3415,10 @@ def _prewarm(db_path: Path, config: IndexConfig) -> None:
         except Exception:
             pass
         try:
-            store.inram_bm25()
+            # wait=0: start the build, do not join it. Under seal this is a
+            # full re-tokenization (~85 s at 763k chunks) and joining it kept
+            # the boot screen up for the whole time.
+            store.inram_bm25(wait=0)
         except Exception:
             pass
         # Warm pages faulted in; the checkout goes back so a future rebuild can
