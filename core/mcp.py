@@ -13,6 +13,7 @@ size-budgeted so a tool call can never flood a model's context.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import threading
@@ -33,8 +34,106 @@ PROTOCOL_VERSION = "2024-11-05"
 # listed here; anything else falls back to PROTOCOL_VERSION.
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({PROTOCOL_VERSION, "2025-03-26", "2025-06-18"})
 SERVER_NAME = "autofind"
-DEFAULT_PAGE = 10
+# Five good hits beat ten mediocre ones, and the cursor costs 40 ms. The
+# default page is also the single biggest lever on what a call costs.
+DEFAULT_PAGE = 5
 MAX_PAGE = 50
+# A snippet exists to show *where* the query matched. Ninety characters is the
+# sentence around the hit; the rest of the file is one `read_snippet` away.
+SNIPPET_CHARS = 90
+# Default window for `read_snippet`: ~20 lines, the size of one function. The
+# whole file is thousands of tokens; this is a third of that and answers the
+# question that made the agent open the file.
+SNIPPET_BUDGET = 1200
+# Channels that mean "the query matched inside this file". A file that matched
+# only by name has nothing to centre a snippet on, so it gets no snippet at all.
+CONTENT_CHANNELS = frozenset({"bm25", "vector", "fuzzy", "cjk", "tri"})
+_WHITESPACE = re.compile(r"\s+")
+
+
+def _snippet(text: str, budget: int = SNIPPET_CHARS) -> str:
+    """One line, one space between words, cut at a word boundary."""
+    collapsed = _WHITESPACE.sub(" ", text or "").strip()
+    if len(collapsed) <= budget:
+        return collapsed
+    cut = collapsed[:budget]
+    space = cut.rfind(" ")
+    if space >= budget // 2:
+        cut = cut[:space]
+    return cut.rstrip() + "…"
+
+
+def _line_offset(text: str, line: int) -> int:
+    """Character offset of a 1-based line number."""
+    if line <= 1:
+        return 0
+    offset = 0
+    for _ in range(line - 1):
+        found = text.find("\n", offset)
+        if found == -1:
+            return len(text)
+        offset = found + 1
+    return offset
+
+
+_ENTRY_NAMES = frozenset({
+    "readme.md", "readme.rst", "readme.txt", "main.py", "app.py", "index.js",
+    "index.ts", "main.rs", "main.go", "cargo.toml", "package.json",
+    "pyproject.toml", "makefile", "dockerfile", "setup.py",
+})
+
+
+def _symbol_body(text: str, line: int, budget: int) -> str:
+    """The definition and its body, stopping where the block ends.
+
+    A fixed window is wrong in both directions: five lines of function padded
+    to 1200 characters bills the model for the next function, and a long one
+    gets cut mid-statement. The block ends at the first line that dedents back
+    to the definition's own level — which is exactly how Python, C, Go and the
+    rest are laid out.
+    """
+    start = _line_offset(text, line)
+    chunk = text[start:start + budget * 3]
+    if not chunk:
+        return ""
+    lines = chunk.splitlines(keepends=True)
+    head = lines[0]
+    indent = len(head) - len(head.lstrip())
+    kept = [head]
+    size = len(head)
+    for raw in lines[1:]:
+        stripped = raw.strip()
+        if stripped:
+            level = len(raw) - len(raw.lstrip())
+            if level <= indent and not stripped.startswith(("#", "//", "*", "/*", "*/")):
+                break
+        kept.append(raw)
+        size += len(raw)
+        if size >= budget:
+            break
+    body = "".join(kept)
+    return body[:budget - 1] + "…" if len(body) > budget else body
+
+
+def _looks_like_entry(name: str) -> bool:
+    return name.lower() in _ENTRY_NAMES
+
+
+def _path_arg(value) -> str:
+    """A path in the form the index stores: native separators, no trailing slash.
+
+    Clients hand over paths from JSON, from URLs and from their own path
+    joining, and on Windows that often means forward slashes. The index keys
+    files by the string the scanner saw, so `C:/x/y.py` used to answer "not in
+    the index" for a file that is right there.
+    """
+    path = str(value or "").strip()
+    if not path:
+        return ""
+    if os.sep == "\\":
+        path = path.replace("/", "\\")
+    stripped = path.rstrip("\\/")
+    return stripped if len(stripped) > 2 else path
 
 
 def _text(payload) -> dict:
@@ -77,8 +176,10 @@ TOOLS = [
             "Understands the autofind query grammar: type:, ext:, in:, path:, name:, "
             "content:, modified:<7d, size:>2mb, re:\"...\", sym:parse_query, -exclude, "
             "mode:exhaustive, sort:newest. Plain Russian or English phrasing also works "
-            "(\"скриншоты за прошлую неделю\"). Returns ranked hits with a snippet and "
-            "a cursor for the next page."
+            "(\"скриншоты за прошлую неделю\"). Returns up to 5 hits per page as "
+            "{path, modified, snippet}: a snippet appears only when the query matched "
+            "inside the file, and it is one line — call read_snippet for more. "
+            "Pass next_cursor for the next page."
         ),
         "inputSchema": {
             "type": "object",
@@ -110,7 +211,7 @@ TOOLS = [
                 "path": {"type": "string", "description": "Absolute path of an indexed file."},
                 "query": {"type": "string", "description": "Text to centre the snippet on."},
                 "max_chars": {
-                    "type": "integer", "minimum": 200, "maximum": 8000, "default": 1600,
+                    "type": "integer", "minimum": 200, "maximum": 8000, "default": SNIPPET_BUDGET,
                     "description": "Approximate character budget.",
                 },
             },
@@ -230,6 +331,46 @@ TOOLS = [
         },
     },
     {
+        "name": "read_symbol",
+        "description": (
+            "Read a function, class or method body from an indexed file, bounded to "
+            "max_chars. Use it instead of reading the whole file after `find_symbol`: "
+            "one definition is ~300 tokens, the file around it is thousands."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Symbol name, or a prefix of it."},
+                "max_chars": {
+                    "type": "integer", "minimum": 200, "maximum": 8000, "default": 1200,
+                    "description": "Approximate character budget.",
+                },
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "project_map",
+        "description": (
+            "A cheap map of a project folder: subdirectories with file counts, size and "
+            "dominant kinds, plus entry-point files at the root. Answers \"what is this "
+            "project\" without listing thousands of paths or reading any file."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Folder to map (absolute, indexed)."},
+                "depth": {"type": "integer", "minimum": 1, "maximum": 3, "default": 1},
+                "max_entries": {
+                    "type": "integer", "minimum": 5, "maximum": 100, "default": 30,
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "similar_images",
         "description": (
             "Find screenshots that look like a given indexed image (layout and colour). "
@@ -302,10 +443,12 @@ class McpServer:
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": _version()},
                 "instructions": (
-                    "Local file search. `search`, `read_snippet`, `index_state`, "
-                    "`find_symbol`, `similar_images` and `summarize_recent` only read. "
-                    "`open` launches a file and `tag` writes a tag — both operate "
-                    "only on paths already in the index. Call tools/list to discover them."
+                    "Local file search and reading. `search`, `read_snippet`, `read_symbol`, "
+                    "`project_map`, `index_state`, `find_symbol`, `similar_images` and "
+                    "`summarize_recent` only read. `open` launches a file and `tag` writes a "
+                    "tag — both operate only on paths already in the index. Every answer is "
+                    "bounded on purpose: a page is five hits, a snippet one line, a symbol "
+                    "body one budget. Call tools/list to discover them."
                 ),
             })
         if method in ("notifications/initialized", "initialized"):
@@ -340,6 +483,8 @@ class McpServer:
             "regex_search": self._regex_search,
             "similar_images": self._similar_images,
             "find_symbol": self._find_symbol,
+            "read_symbol": self._read_symbol,
+            "project_map": self._project_map,
             "open": self._open_file,
             "tag": self._tag_file,
             "index_status": self._index_state,
@@ -372,6 +517,20 @@ class McpServer:
             parsed=understand(query), usage=store.usage_map(), applied=applied,
         )
         next_offset = page.next_offset
+        hits = []
+        for hit in page.hits:
+            row = {
+                "path": hit.path,
+                "modified": time.strftime("%Y-%m-%d", time.localtime(hit.mtime)),
+            }
+            # Name, kind, size and score are all derivable from the path or
+            # from the order; charging the model for them cost ~17% of every
+            # response. The snippet stays because it is the answer, not metadata.
+            if CONTENT_CHANNELS.intersection(hit.channels):
+                snippet = _snippet(hit.snippet)
+                if snippet:
+                    row["snippet"] = snippet
+            hits.append(row)
         return _text({
             "query": query,
             # The label, not the raw token: for a dictionary hit the raw token is
@@ -380,25 +539,13 @@ class McpServer:
             "total": page.total,
             "total_is_approximate": page.approx,
             "next_cursor": _encode_cursor(next_offset) if next_offset is not None else None,
-            "hits": [
-                {
-                    "path": hit.path,
-                    "name": hit.name,
-                    "kind": hit.kind,
-                    "score": hit.score,
-                    "modified": time.strftime("%Y-%m-%d", time.localtime(hit.mtime)),
-                    "size": hit.size,
-                    "matched_by": list(hit.channels),
-                    "snippet": hit.snippet,
-                }
-                for hit in page.hits
-            ],
+            "hits": hits,
         })
 
     def _read_snippet(self, arguments: dict) -> dict:
-        path = str(arguments.get("path") or "")
+        path = _path_arg(arguments.get("path"))
         query = str(arguments.get("query") or "")
-        budget = min(int(arguments.get("max_chars") or 1600), 8000)
+        budget = min(int(arguments.get("max_chars") or SNIPPET_BUDGET), 8000)
         if not path:
             return _error("path is required")
         store = self._open()
@@ -462,10 +609,95 @@ class McpServer:
                     "kind": row["kind"],
                     "line": int(row["line"]),
                     "path": row["path"],
-                    "source": row["text"],
+                    "source": _snippet(row["text"], 110),
                 }
                 for row in window
             ],
+        })
+
+    def _read_symbol(self, arguments: dict) -> dict:
+        """The body of one definition, not the file it lives in.
+
+        After `find_symbol` an agent knows file and line; the cheap next step is
+        this, because the file is often 10-30 KB and the definition 1 KB.
+        """
+        name = str(arguments.get("name") or "").strip()
+        if not name:
+            return _error("name is required")
+        budget = max(200, min(int(arguments.get("max_chars") or 1200), 8000))
+        store = self._open()
+        rows = store.find_symbols(name, 5)
+        if not rows:
+            return _error(f"no definition of {name} in the index")
+        row = rows[0]
+        body = store.file_text(int(row["file_id"]))
+        text = _symbol_body(body, int(row["line"]), budget)
+        return _text({
+            "symbol": row["name"],
+            "kind": row["kind"],
+            "line": int(row["line"]),
+            "path": row["path"],
+            "text": text,
+            "truncated": text.endswith("…"),
+        })
+
+    def _project_map(self, arguments: dict) -> dict:
+        """Directories with counts, not a listing of every path.
+
+        `ls -R` on a real project is thousands of lines; the shape of it —
+        which folders carry the code, which are vendor or assets, where the
+        entry points are — is about forty. This reads the index, not the disk.
+        """
+        root = _path_arg(arguments.get("path"))
+        if not root:
+            return _error("path is required")
+        depth = max(1, min(int(arguments.get("depth") or 1), 3))
+        limit = max(5, min(int(arguments.get("max_entries") or 30), 100))
+        store = self._open()
+
+        prefix = root + os.sep
+        rows = store.conn.execute(
+            "SELECT d.path AS dir, f.kind AS kind, COUNT(*) AS n, SUM(f.size) AS bytes "
+            "FROM files f JOIN dirs d ON d.dir_id = f.dir_id "
+            "WHERE d.path = ? OR d.path LIKE ? GROUP BY d.dir_id, f.kind",
+            (root, prefix.replace("_", "\\_").replace("%", "\\%") + "%"),
+        ).fetchall()
+
+        buckets: dict[str, dict] = {}
+        for row in rows:
+            relative = str(row["dir"])[len(root):].strip("\\/")
+            parts = [part for part in re.split(r"[\\/]", relative) if part]
+            key = "\\".join(parts[:depth]) if parts else "."
+            bucket = buckets.setdefault(key, {"path": key, "files": 0, "bytes": 0, "kinds": {}})
+            bucket["files"] += int(row["n"])
+            bucket["bytes"] += int(row["bytes"] or 0)
+            bucket["kinds"][row["kind"]] = bucket["kinds"].get(row["kind"], 0) + int(row["n"])
+
+        dirs = []
+        for bucket in sorted(buckets.values(), key=lambda b: (-b["files"], b["path"])):
+            kinds = sorted(bucket["kinds"].items(), key=lambda item: -item[1])[:3]
+            dirs.append({
+                "path": bucket["path"],
+                "files": bucket["files"],
+                "kb": int(bucket["bytes"] / 1024),
+                "kinds": [kind for kind, _ in kinds],
+            })
+
+        entries = store.conn.execute(
+            "SELECT name, kind, size FROM files WHERE dir_id = "
+            "(SELECT dir_id FROM dirs WHERE path = ?)",
+            (root,),
+        ).fetchall()
+        entry_points = [
+            {"name": row["name"], "kb": int((row["size"] or 0) / 1024)}
+            for row in entries
+            if _looks_like_entry(str(row["name"]))
+        ][:8]
+        return _text({
+            "root": root,
+            "dirs": dirs[:limit],
+            "truncated": len(dirs) > limit,
+            "entry_points": entry_points,
         })
 
     def _regex_search(self, arguments: dict) -> dict:
@@ -488,8 +720,7 @@ class McpServer:
             "hits": [
                 {
                     "path": row["path"],
-                    "kind": row["kind"],
-                    "snippet": (row["text"] or "")[:400],
+                    "snippet": _snippet(row["text"] or "", 120),
                 }
                 for row in window
             ],
@@ -498,7 +729,7 @@ class McpServer:
     def _similar_images(self, arguments: dict) -> dict:
         from .search import similar_images
 
-        path = str(arguments.get("path") or "")
+        path = _path_arg(arguments.get("path"))
         size = max(1, min(int(arguments.get("page_size") or 10), 30))
         offset = _decode_cursor(arguments.get("cursor"))
         if not path:
@@ -516,7 +747,7 @@ class McpServer:
             "path": path,
             "next_cursor": _encode_cursor(next_offset) if next_offset is not None else None,
             "hits": [
-                {"path": hit.path, "score": hit.score, "width": hit.width, "height": hit.height}
+                {"path": hit.path, "width": hit.width, "height": hit.height}
                 for hit in window
             ],
         })
@@ -525,7 +756,7 @@ class McpServer:
         """Acting tool: only on a path that is actually in the index."""
         from .launcher import open_target
 
-        path = str(arguments.get("path") or "")
+        path = _path_arg(arguments.get("path"))
         if not path:
             return _error("path is required")
         store = self._open()
@@ -535,7 +766,7 @@ class McpServer:
 
     def _tag_file(self, arguments: dict) -> dict:
         """Write a tag through the same store the UI writes through."""
-        path = str(arguments.get("path") or "")
+        path = _path_arg(arguments.get("path"))
         tag = str(arguments.get("tag") or "").strip()
         if not path or not tag:
             return _error("path and tag are required")
@@ -572,7 +803,7 @@ class McpServer:
             (cutoff, limit),
         ).fetchall()
         files = [
-            {"path": row["path"], "name": row["name"],
+            {"path": row["path"],
              "modified": time.strftime("%Y-%m-%d", time.localtime(float(row["mtime"])))}
             for row in rows
         ]

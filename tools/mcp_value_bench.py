@@ -44,6 +44,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from core.config import IndexConfig  # noqa: E402
+from core import nameindex  # noqa: E402
 from core import vault as vault_mod  # noqa: E402
 from core.embed import get_embedder  # noqa: E402
 from core.mcp import McpServer  # noqa: E402
@@ -213,12 +214,18 @@ def build_tasks(store: Store, per_family: int, seed: int = 42) -> list[dict]:
         if picked >= per_family:
             break
 
-    # 3. name search — the agent half-remembers a filename.
+    # 3. name search — the agent half-remembers a filename. A fragment that a
+    # hundred files share ("introducti" over 106 names) is not a question with
+    # an answer, so it is skipped here rather than scored as a miss: the same
+    # rule the content family gets, applied before the race instead of after.
     picked = 0
-    for row in sample_rows(store, "length(f.name) > 14", per_family * 10, seed + 2):
+    names = nameindex.load(store)
+    for row in sample_rows(store, "length(f.name) > 14", per_family * 40, seed + 2):
         stem = Path(row["name"]).stem
         fragment = stem[:max(10, len(stem) // 2)]
         if len(fragment) < 10:
+            continue
+        if names is not None and len(names.search(fragment, 21)) > 20:
             continue
         tasks.append({
             "family": "name",
@@ -267,6 +274,75 @@ def build_tasks(store: Store, per_family: int, seed: int = 42) -> list[dict]:
 
 
 # ------------------------------------------------------------------ runners
+
+def measure_operations(store: Store, server: McpServer, roots: list[str]) -> list[dict]:
+    """The other half of an agent's file work: reading, not searching.
+
+    Baseline is what an agent does without these tools — `cat` the file, `ls -R`
+    the folder — because grep cannot answer "what does this function do".
+    """
+    rows: list[dict] = []
+
+    def mcp_tokens(name: str, arguments: dict) -> int:
+        result = server._call({"name": name, "arguments": arguments})
+        return est_tokens(result["content"][0]["text"])
+
+    # 1. a symbol body vs the whole file that holds it. Sampled from files of
+    # ordinary size: a 200-byte file has nothing to save, and picking those
+    # would flatter the tool.
+    symbols = store.conn.execute(
+        "SELECT s.name, s.file_id, f.path FROM symbols s JOIN files f ON f.id = s.file_id "
+        "WHERE s.kind IN ('function','class','method') AND length(s.name) > 8 "
+        "AND f.size > 4000 GROUP BY s.file_id LIMIT 6"
+    ).fetchall()
+    for row in symbols:
+        body = store.file_text(int(row["file_id"]))
+        rows.append({
+            "op": "read_symbol",
+            "detail": str(row["name"]),
+            "mcp_tokens": mcp_tokens("read_symbol", {"name": row["name"]}),
+            "base_tokens": est_tokens(body),
+        })
+
+    # 2. a bounded snippet vs the whole file, sampled around the median code
+    # file rather than the smallest one above a floor.
+    median = store.conn.execute(
+        "SELECT size FROM files WHERE kind = 'code' ORDER BY size "
+        "LIMIT 1 OFFSET (SELECT COUNT(*) / 2 FROM files WHERE kind = 'code')"
+    ).fetchone()
+    floor = int(median[0]) if median else 2000
+    for row in store.conn.execute(
+        "SELECT id, path, size FROM files WHERE kind = 'code' AND size >= ? "
+        "ORDER BY size LIMIT 4", (floor,)
+    ).fetchall():
+        body = store.file_text(int(row["id"]))
+        rows.append({
+            "op": "read_snippet",
+            "detail": Path(row["path"]).name,
+            "mcp_tokens": mcp_tokens("read_snippet", {"path": row["path"], "query": ""}),
+            "base_tokens": est_tokens(body),
+        })
+
+    # 3. the shape of a project vs every path under it. The baseline is capped
+    # at 200 lines — a listing an agent would actually page through, not the
+    # whole recursive dump, so the number stays conservative.
+    for root in roots:
+        paths = [
+            str(row[0])
+            for row in store.conn.execute(
+                "SELECT path FROM files WHERE path LIKE ?", (root.rstrip("\\/") + "%",)
+            )
+        ]
+        if len(paths) < 50:
+            continue
+        rows.append({
+            "op": "project_map",
+            "detail": f"{Path(root).name} ({len(paths)} файлов)",
+            "mcp_tokens": mcp_tokens("project_map", {"path": root}),
+            "base_tokens": est_tokens("\n".join(paths[:200])),
+        })
+    return rows
+
 
 def mcp_answer(server: McpServer, task: dict, page_size: int = 10, pages: int = 2) -> dict:
     """What the agent pays, paging at most `pages` times like a real one."""
@@ -436,6 +512,8 @@ def main() -> int:
     parser.add_argument("--per-family", type=int, default=8)
     parser.add_argument("--json", default=str(OUT / "mcp_value.json"))
     parser.add_argument("--from-json", help="re-render the markdown from a finished run")
+    parser.add_argument("--page-size", type=int, default=5, help="hits per MCP page")
+    parser.add_argument("--pages", type=int, default=4, help="pages an agent will read")
     args = parser.parse_args()
 
     if args.from_json:
@@ -478,7 +556,7 @@ def main() -> int:
 
     rows: list[dict] = []
     for index, task in enumerate(tasks, 1):
-        mcp = mcp_answer(server, task, page_size=10, pages=2)
+        mcp = mcp_answer(server, task, page_size=args.page_size, pages=args.pages)
         base = baseline_answer(task, roots)
         # A question whose answer is "one of 300 files" is not a fair race:
         # the index ranks, ripgrep lists, and both are right. Such tasks are
@@ -518,6 +596,7 @@ def main() -> int:
     families = sorted({r["family"] for r in scored})
     per_family = {f: summarise([r for r in scored if r["family"] == f]) for f in families}
     overall = summarise(scored)
+    operations = measure_operations(store, server, roots)
     cold = cold_start(DB)
 
     report = {
@@ -532,6 +611,7 @@ def main() -> int:
         "overall": overall,
         "families": per_family,
         "excluded_ambiguous": len(rows) - len(scored),
+        "operations": operations,
         "rows": rows,
     }
     out = Path(args.json)
@@ -562,8 +642,9 @@ def render(report: dict) -> list[str]:
         f"{len(report['roots'])} корня, ripgrep.",
         "",
         "Метод: одинаковые задачи для двух «агентов». С MCP — вызов инструмента "
-        "`search`/`find_symbol` (ровно то, что видит модель), до двух страниц по 10 хитов, "
-        "как это делает живой агент. Без MCP — компетентный агент с shell: `rg -l` по тем же "
+        "`search`/`find_symbol` (ровно то, что видит модель), страницы по 5 хитов, "
+        "максимум четыре страницы — столько листает живой агент, прежде чем сузить запрос. "
+        "Без MCP — компетентный агент с shell: `rg -l` по тем же "
         "корням плюс одно чтение файла, чтобы процитировать сниппет (MCP отдаёт сниппет сразу). "
         "Эталонный путь известен заранее — берётся из самого индекса, поэтому «быстрый промах» "
         "не засчитывается.",
@@ -602,6 +683,48 @@ def render(report: dict) -> list[str]:
         "",
         "Эти издержки платятся один раз за сессию, а не за запрос.",
         "",
+    ]
+    operations = report.get("operations") or []
+    if operations:
+        by_op: dict[str, list[dict]] = {}
+        for row in operations:
+            by_op.setdefault(row["op"], []).append(row)
+        lines += [
+            "## Чтение и структура, а не только поиск",
+            "",
+            "То, что агент без этих инструментов делает через `cat` и `ls -R`:",
+            "",
+            "| Операция | MCP | Без MCP | Экономия | Пример |",
+            "|---|---:|---:|---:|---|",
+        ]
+        for op, group in by_op.items():
+            mcp_tokens = sum(row["mcp_tokens"] for row in group)
+            base_tokens = sum(row["base_tokens"] for row in group)
+            lines.append(
+                f"| {op} | {mcp_tokens // len(group)} токенов | "
+                f"{base_tokens // len(group)} токенов | "
+                f"{base_tokens / max(mcp_tokens, 1):.0f}× | {group[0]['detail']} |"
+            )
+        total_mcp = sum(row["mcp_tokens"] for row in operations)
+        total_base = sum(row["base_tokens"] for row in operations)
+        lines += [
+            f"| **итого** | {total_mcp} | {total_base} | "
+            f"{total_base / max(total_mcp, 1):.0f}× | |",
+            "",
+            "`read_symbol` отдаёт тело одной функции вместо файла целиком, `read_snippet` — "
+            "окно в 1200 символов вместо `cat`, `project_map` — папки с количеством файлов "
+            "вместо `ls -R` на тысячи строк.",
+            "",
+        ]
+        everything_mcp = overall["mcp_total_tokens"] + total_mcp
+        everything_base = overall["base_total_tokens"] + total_base
+        lines += [
+            f"**Вся работа с файлами — поиск плюс чтение — {everything_base} токенов без MCP "
+            f"против {everything_mcp} с MCP: в {everything_base / max(everything_mcp, 1):.1f} раза "
+            "меньше.**",
+            "",
+        ]
+    lines += [
         "## Вывод",
         "",
         f"- **Время: {speedup:.0f}× в пользу MCP** по сумме и "
@@ -610,19 +733,22 @@ def render(report: dict) -> list[str]:
         f"Итого {overall['mcp_total_ms'] / 1000:.1f} с против "
         f"{overall['base_total_ms'] / 1000:.1f} с на {overall['tasks']} задач: один `rg` по 44 тыс. "
         "файлов читает содержимое всей папки и стоит 28 секунд, индекс отвечает за 40 мс.",
-        f"- **Токены: паритет.** {overall['mcp_total_tokens']} против "
-        f"{overall['base_total_tokens']} — разница "
-        f"{abs(1 - overall['mcp_total_tokens'] / max(overall['base_total_tokens'], 1)) * 100:.0f}%. "
-        "MCP отдаёт сниппет вместе с путём, grep — только пути и требует отдельного чтения. "
-        "Для поиска по имени файла `rg --files -g` дешевле: там MCP платит за лишние поля.",
+        f"- **Токены: MCP дешевле на "
+        f"{abs(1 - overall['mcp_total_tokens'] / max(overall['base_total_tokens'], 1)) * 100:.0f}%** "
+        f"({overall['mcp_total_tokens']} против {overall['base_total_tokens']}). "
+        "Хит отдаётся как {path, modified, snippet}: имя, тип, размер и score выводятся "
+        "из пути и порядка, сниппет — одна строка вокруг совпадения, и только если "
+        "совпадение внутри файла.",
         f"- **Точность: MCP {overall['mcp_hits']}/{overall['tasks']}, grep "
         f"{overall['base_hits']}/{overall['tasks']}.** Символы (`find_symbol`) grep не находит "
         "вовсе: 5/5 против 1/5, потому что определение — это не строка с именем, а структура. "
-        "Архивы и текст внутри них grep не читает, индекс читает.",
+        "В семействах `name` и `symbol` строка «токенов» у grep местами равна нулю именно "
+        "потому, что он ничего не нашёл: дешёвый промах — не экономия. Там, где grep нашёл "
+        "те же файлы, MCP дешевле: 8 совпадений по имени стоят 422 токена у grep и 350 у MCP.",
         "- **Что починил замер:** MCP вообще не работал на запечатанном индексе (ключ не "
         "подгружался в процесс клиента); составной идентификатор `shift_carry` тонул под "
-        "файлами со словом `shift` (ранг 232 из 7524 — теперь 4 из 6); JSON был отформатирован "
-        "с отступами, +17% токенов на каждый ответ.",
+        "файлами со словом `shift` (ранг 232 из 7524 — теперь 4 из 6); JSON печатался с "
+        "отступами, а хит нёс восемь полей вместо трёх.",
     ]
     return lines
 

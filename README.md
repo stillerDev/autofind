@@ -166,12 +166,24 @@ python -m core.cli mcp        # JSON-RPC 2.0 over stdio, read-only
 python -m core.cli connect    # write the client config for you
 ```
 
-Tools: `search` (with cursor pagination), `read_snippet` (bounded),
-`index_state`, `regex_search`, `find_symbol`, `similar_images`. Read-only by
-construction — there is no tool that can open, move or modify anything.
-`find_symbol` is the one an agent uses most: it answers with the file, the line
-and the definition itself, so a "where is this function" question costs one call
-instead of reading files until one looks right.
+Tools: `search` (five hits per page, cursor for the rest), `read_snippet`
+(bounded window), `read_symbol` (a function body, not the file), `project_map`
+(folders and counts, not `ls -R`), `find_symbol`, `index_state`,
+`regex_search`, `similar_images`, `summarize_recent`. Read-only by
+construction — `open` and `tag` are the only tools that act, and only on paths
+already in the index.
+
+Every answer is bounded because the model pays for it by the token: a hit is
+`{path, modified, snippet}` with a one-line snippet that appears only when the
+query matched inside the file, and `read_symbol` answers a "what does this
+function do" question in ~300 tokens where reading the file costs thousands.
+`find_symbol` plus `read_symbol` is the pair an agent uses most: the first
+answers with file, line and the definition line, the second with the body.
+
+Measured on a real 52k-file index (`tools/mcp_value_bench.py`): a content
+search costs 40 ms and ~330 tokens against ripgrep's 28 s and ~1050, a symbol
+body is 10-20× cheaper than the file that holds it, and `project_map` replaces
+a listing an agent would page through.
 
 Two transports, because the right one depends on the client:
 
