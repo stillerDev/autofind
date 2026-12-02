@@ -358,5 +358,18 @@ class AppTests(unittest.TestCase):
         self.assertEqual(run.launcher_parser().parse_args([]).port, DEFAULT_PORT)
 
 
+class CliEntryPointTests(unittest.TestCase):
+    def test_module_entry_point_sees_late_command_handlers(self):
+        # `seal` and `vault` handlers are defined after the old entry-point
+        # guard, so `python -m core.cli seal status` died with NameError before
+        # dispatch. The guard must be the last statement in the module.
+        source = (ROOT / "core" / "cli.py").read_text(encoding="utf-8")
+        guard = source.index('if __name__ == "__main__":')
+        seal_handler = source.index("def _cmd_seal(")
+        vault_handler = source.index("def _cmd_vault(")
+        self.assertGreater(guard, seal_handler)
+        self.assertGreater(guard, vault_handler)
+
+
 if __name__ == "__main__":
     unittest.main()

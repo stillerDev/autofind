@@ -6,6 +6,9 @@ pillow>=10.0
 # argon2-cffi upgrades the portable passphrase vault from scrypt to Argon2id.
 cryptography>=42
 argon2-cffi>=23
+# Sealed BM25 headers are zstd-compressed. Without the decoder a sealed
+# sidecar cannot be opened and the server rebuilds the whole index in RAM.
+zstandard>=0.22
 
 # OCR fallback engine (Windows OCR is tier 1 and needs no extra weight).
 # rapidocr declares opencv-python; the headless build below is installed

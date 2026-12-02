@@ -75,6 +75,12 @@ python run.py                 # opens the app window
 python run.py --browser       # the same UI in a browser tab, if you prefer
 ```
 
+Per-user packaging lives in `packaging/`: `install-user.ps1` /
+`uninstall-user.ps1` install to `%LOCALAPPDATA%\Programs\AutoFind` without admin
+rights, and `packaging/scoop/autofind.json` is the Scoop manifest template for
+the `tools/make_release.py` archives (fill `hash` from `SHA256SUMS` when
+publishing).
+
 `run.py` opens a real window: its own icon, its own title bar, and it stays in
 the tray when you close it. `Ctrl+Alt+Space` brings it back from anywhere, and
 launching it a second time raises the window that is already running instead of

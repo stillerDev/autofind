@@ -249,10 +249,13 @@ DUP_CACHE_SIZE = 16
 # clears it, so a pin/tag/index change is visible on the next request.
 # The cache holds the serialized JSON bytes, not dicts: a cached hit skips
 # re-serialization, and the byte total — snippets are the fat part — is what
-# actually bounds RSS. 48 entries alone meant up to ~15 MB of rendered text.
+# actually bounds RSS. 48 entries alone meant up to ~15 MB of rendered text,
+# but it also evicted a query after 48 *distinct* later queries, turning a
+# 0.43 ms repeat into a 391 ms cold search. The byte cap still bounds RSS;
+# the larger count keeps a short refinement session alive.
 SEARCH_CACHE: dict[str, bytes] = {}
 SEARCH_LOCK = threading.Lock()
-SEARCH_CACHE_LIMIT = 48
+SEARCH_CACHE_LIMIT = 256
 SEARCH_CACHE_MAX_BYTES = 4 * 1024 * 1024
 
 
@@ -1916,7 +1919,7 @@ class Handler(BaseHTTPRequestHandler):
                     vector_backend=self.config.vector_backend, ram_bm25=False,
                     # Serving recent searches and pins never touches the hot
                     # vocabulary; the indexer keeps its own big-cache store.
-                    cache_kb=-4000,
+                    cache_kb=-1000,
                 )
             result = action(_WRITE_STORE)
             _WRITE_STORE.commit()
@@ -3389,12 +3392,13 @@ def _prewarm(db_path: Path, config: IndexConfig) -> None:
                 pack.search(np.zeros(store.dim, dtype=np.float32), 1)
         else:
             store.packed_index()
-        # The first query otherwise pays for the lowercase name view (~21k
-        # rows) and the sealed BM25 header. Build both behind the boot screen
-        # so the first keystroke is as warm as the second.
+        # The first query otherwise pays for the name index and the sealed
+        # BM25 header. Build both behind the boot screen, but do not materialise
+        # every lowered name: that view cost ~50-80 MiB at 1M files. A one-hit
+        # literal probe warms the blob and offsets without the Python strings.
         try:
             from .nameindex import load as load_nameindex
-            load_nameindex(store).lowered()
+            load_nameindex(store).search("a", 1)
         except Exception:
             pass
         try:

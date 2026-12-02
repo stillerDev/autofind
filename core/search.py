@@ -41,6 +41,11 @@ from .personal import expand_aliases
 from .query import Hint, ParsedQuery, understand
 from .store import Store, _regex_is_unsafe, basename
 
+# Two channel workers for the life of the process. Building and tearing down a
+# pool on every keystroke cost ~2 ms of a 16 ms warm 10k query and left threads
+# dying; the futures below still join before the ranking continues.
+_CHANNEL_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="af-chan")
+
 RRF_K = 60
 # Channel weights for the fusion. Equal weights are the textbook default, but
 # they assume both channels are equally good. The vector weight is taken from
@@ -696,18 +701,17 @@ def _rank(
     # see the lexical result before paying for the matvec. The vector pass runs
     # on this thread, which still overlaps the fuzzy scan — the pool only had
     # three slots, and one of them was wasted submitting a gated no-op.
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="af-chan") as chan:
-        fuzzy_future = chan.submit(_fuzzy_channel)
-        lexical = _lexical_channel()
-        # The typo tier runs *before* the vector gate: it only fires when the
-        # exact channel came back nearly empty, and its corrected term is real
-        # lexical evidence the gate has to see — otherwise a typo query pays
-        # the hashed matvec and still ranks on the corrected lexical hit.
-        tri = []
-        if use_bm25 and len(lexical) < 3 and bm25_text:
-            tri = store.bm25_typo(bm25_text, min(pool, 25))
-        semantic = _vector_channel(lexical, tri)
-        fuzzy = fuzzy_future.result()
+    fuzzy_future = _CHANNEL_POOL.submit(_fuzzy_channel)
+    lexical = _lexical_channel()
+    # The typo tier runs *before* the vector gate: it only fires when the
+    # exact channel came back nearly empty, and its corrected term is real
+    # lexical evidence the gate has to see — otherwise a typo query pays
+    # the hashed matvec and still ranks on the corrected lexical hit.
+    tri = []
+    if use_bm25 and len(lexical) < 3 and bm25_text:
+        tri = store.bm25_typo(bm25_text, min(pool, 25))
+    semantic = _vector_channel(lexical, tri)
+    fuzzy = fuzzy_future.result()
     regex_rows = []
     if parsed.regexes:
         regex_rows = store.regex_chunks("|".join(f"(?:{r})" for r in parsed.regexes), pool * 2)

@@ -1843,10 +1843,6 @@ def _force_utf8() -> None:
                 pass
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())
-
-
 def _cmd_vault(args, config: IndexConfig) -> int:
     """Inspect the key, or enable the portable passphrase-wrapped vault."""
     from . import vault as vault_mod
@@ -2062,3 +2058,7 @@ def _cmd_uninstall(args, config: IndexConfig) -> int:
         print(f"dry run - vault key={key_status}")
         print(f"index={home / 'index.db'}")
         return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

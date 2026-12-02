@@ -41,7 +41,9 @@ from . import filevec
 from .chunker import chunk_spans, normalize
 
 _BM25: dict = {"key": None, "index": None, "building": None}
-_BM25_LOCK = threading.Lock()
+# Reentrant: the sealed fallback rebuild runs while inram_bm25 still holds
+# this lock, and _build publishes its result under the same lock.
+_BM25_LOCK = threading.RLock()
 
 # Decrypted `file_texts` blobs, keyed by their content hash. Sealed indexes
 # re-decrypt the same documents on every query — a page of results costs ~50
@@ -1352,7 +1354,10 @@ class Store:
         # The indexer's write store wants the big hot-vocabulary cache; the
         # server's write store only ever saves recent searches and pins, so
         # the caller may ask for a smaller one.
-        default_cache = -2000 if readonly else -32000
+        # Five server readers plus the write Store made the private page cache
+        # ~14 MB before a single file was searched. The OS page cache already
+        # backs the mmap, so 512 KiB per reader is enough for hot metadata.
+        default_cache = -512 if readonly else -32000
         self.conn.execute(f"PRAGMA cache_size={cache_kb or default_cache}")
         self.conn.execute("PRAGMA busy_timeout=5000")
         if not readonly:
@@ -2221,6 +2226,67 @@ class Store:
                 # index that is already in RAM.
                 _BM25["key"] = key
                 return _BM25["index"]
+            def _build(store_path=str(self.path), build_key=key, build_fp=fp,
+                       was_sealed=sealed) -> None:
+                """Rebuild the in-RAM index from chunk text.
+
+                Defined before the sealed/normal split so both modes share one
+                implementation: a sealed index has no FTS5 table, so it must
+                be able to build on the calling thread, not only in a daemon.
+                """
+                try:
+                    conn = sqlite3.connect(f"file:{store_path}?mode=ro", uri=True)
+                    conn.row_factory = sqlite3.Row
+                    try:
+                        # The generator inflates one document at a time, so
+                        # the 300 MB of text never sits in RAM as a whole.
+                        index = bm25mod.InRamBM25.build(_iter_chunk_texts(conn))
+                    finally:
+                        conn.close()
+                    index.fingerprint = build_fp
+                    if not was_sealed:
+                        # Normal mode keeps the two big arrays file-backed:
+                        # write the sidecar, then swap the RAM copies for
+                        # mmap views. Sealed mode keeps its own encrypted
+                        # sidecar and the arrays in RAM.
+                        try:
+                            prefix = self._bm25_sidecar_prefix(build_fp)
+                            index.write_memmap_sidecar(prefix)
+                            np.savez(
+                                str(prefix) + ".meta.npz",
+                                ids=bm25mod._narrow(index.ids), doc_len=index.doc_len,
+                                avgdl=np.asarray([index.avgdl]),
+                                vocab_blob=np.frombuffer(index.vocab_blob, dtype=np.uint8),
+                                vocab_offsets=bm25mod._narrow(index.vocab_offsets),
+                                indptr=bm25mod._narrow(index.indptr),
+                                build_seconds=np.asarray([index.built_in]),
+                            )
+                            for stale in self.path.parent.glob(
+                                self.path.name + ".bm25.*.npy"
+                            ):
+                                if not stale.name.startswith(prefix.name):
+                                    try:
+                                        stale.unlink()
+                                    except OSError:
+                                        pass
+                            index.attach_memmap(prefix)
+                        except OSError:
+                            pass  # a read-only disk keeps the RAM arrays
+                    with _BM25_LOCK:
+                        _BM25["index"] = index
+                        _BM25["key"] = build_key
+                        _BM25["fp"] = build_fp
+                    if was_sealed:
+                        self._write_sealed_bm25(index)
+                except Exception:
+                    # The database went away mid-build; FTS5 stays the
+                    # path. Clear the in-flight marker or this corpus
+                    # state never retries — the guard below compares
+                    # `building` against the key on every call.
+                    with _BM25_LOCK:
+                        if _BM25.get("building") == build_key:
+                            _BM25["building"] = None
+
             if sealed:
                 # Paranoid mode: the sealed sidecar decrypts in ~100 ms, so
                 # load it on the calling thread instead of falling back to a
@@ -2231,81 +2297,41 @@ class Store:
                     _BM25["key"] = key
                     _BM25["fp"] = fp
                     return index
+                # A legacy or torn sidecar leaves no FTS5 fallback at all.
+                # Rebuild on this thread and hand the index to the caller;
+                # returning here produced `no such table: chunks_fts` on every
+                # query while the background build was still running.
+                _BM25["building"] = key
+                try:
+                    _build()
+                finally:
+                    if _BM25.get("building") == key:
+                        _BM25["building"] = None
+                index = _BM25.get("index")
+                if index is not None and _BM25.get("fp") == fp:
+                    _BM25["key"] = key
+                    return index
+                return None
             # Rebuild only when the corpus actually changed. The key carries
             # the file stamps, and any commit moves them - including a
             # recent-searches write, which has nothing to do with chunks.
             # Gating on the fingerprint here is what keeps one search write
             # from superseding an in-flight build every keystroke.
-            if not sealed:
-                # The fingerprinted memmap sidecar serves a cold server in
-                # milliseconds and costs no private memory.
-                side = self._load_bm25_memmap(fp)
-                if side is not None:
-                    _BM25["index"] = side
-                    _BM25["key"] = key
-                    _BM25["fp"] = fp
-                    return side
+            # The fingerprinted memmap sidecar serves a cold server in
+            # milliseconds and costs no private memory.
+            side = self._load_bm25_memmap(fp)
+            if side is not None:
+                _BM25["index"] = side
+                _BM25["key"] = key
+                _BM25["fp"] = fp
+                return side
             if _BM25["building"] != key and (
                 _BM25["index"] is None or _BM25.get("fp") != fp
             ):
                 _BM25["building"] = key
-
-                def _build(store_path=str(self.path), build_key=key, build_fp=fp,
-                           was_sealed=sealed) -> None:
-                    try:
-                        conn = sqlite3.connect(f"file:{store_path}?mode=ro", uri=True)
-                        conn.row_factory = sqlite3.Row
-                        try:
-                            # The generator inflates one document at a time, so
-                            # the 300 MB of text never sits in RAM as a whole.
-                            index = bm25mod.InRamBM25.build(_iter_chunk_texts(conn))
-                        finally:
-                            conn.close()
-                        index.fingerprint = build_fp
-                        if not was_sealed:
-                            # Normal mode keeps the two big arrays file-backed:
-                            # write the sidecar, then swap the RAM copies for
-                            # mmap views. Sealed mode keeps its own encrypted
-                            # sidecar and the arrays in RAM.
-                            try:
-                                prefix = self._bm25_sidecar_prefix(build_fp)
-                                index.write_memmap_sidecar(prefix)
-                                np.savez(
-                                    str(prefix) + ".meta.npz",
-                                    ids=bm25mod._narrow(index.ids), doc_len=index.doc_len,
-                                    avgdl=np.asarray([index.avgdl]),
-                                    vocab_blob=np.frombuffer(index.vocab_blob, dtype=np.uint8),
-                                    vocab_offsets=bm25mod._narrow(index.vocab_offsets),
-                                    indptr=bm25mod._narrow(index.indptr),
-                                    build_seconds=np.asarray([index.built_in]),
-                                )
-                                for stale in self.path.parent.glob(
-                                    self.path.name + ".bm25.*.npy"
-                                ):
-                                    if not stale.name.startswith(prefix.name):
-                                        try:
-                                            stale.unlink()
-                                        except OSError:
-                                            pass
-                                index.attach_memmap(prefix)
-                            except OSError:
-                                pass  # a read-only disk keeps the RAM arrays
-                        with _BM25_LOCK:
-                            _BM25["index"] = index
-                            _BM25["key"] = build_key
-                            _BM25["fp"] = build_fp
-                        if was_sealed:
-                            self._write_sealed_bm25(index)
-                    except Exception:
-                        # The database went away mid-build; FTS5 stays the
-                        # path. Clear the in-flight marker or this corpus
-                        # state never retries — the guard below compares
-                        # `building` against the key on every call.
-                        with _BM25_LOCK:
-                            if _BM25.get("building") == build_key:
-                                _BM25["building"] = None
-
-                threading.Thread(target=_build, daemon=True, name="af-bm25-build").start()
+                threading.Thread(
+                    target=_build, daemon=True, name="af-bm25-build"
+                ).start()
         return None
 
     def _chunks_fingerprint(self) -> tuple[int, int]:
@@ -2358,7 +2384,7 @@ class Store:
         return _Path(str(self.path) + ".bm25seal")
 
     def _install_bm25_locked(self, index, fp=None) -> None:
-        """Caller holds _BM25_LOCK (a plain Lock: never re-enter it)."""
+        """Caller should hold _BM25_LOCK; it is reentrant for the sealed rebuild."""
         _BM25["index"] = index
         _BM25["key"] = (str(self.path), *self._stamps())
         _BM25["fp"] = fp if fp is not None else _BM25.get("fp")
@@ -2442,8 +2468,16 @@ class Store:
             if vault is None:
                 return None
             raw = vault.open_bytes(raw)
-        data = np.load(io.BytesIO(raw), allow_pickle=False)
-        index = bm25mod.InRamBM25.from_arrays({name: data[name] for name in data.files})
+        try:
+            data = np.load(io.BytesIO(raw), allow_pickle=False)
+            index = bm25mod.InRamBM25.from_arrays(
+                {name: data[name] for name in data.files}
+            )
+        except Exception:
+            # A legacy sidecar can carry object arrays, which numpy 2 refuses
+            # without allow_pickle. It is only a cache: rebuild from chunks
+            # instead of turning every query into HTTP 500.
+            return None
         if index.fingerprint is not None and tuple(index.fingerprint) != tuple(fp):
             return None  # the corpus moved since it was sealed
         return index

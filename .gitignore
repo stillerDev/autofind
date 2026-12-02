@@ -33,6 +33,10 @@ mcp_token
 # statistics in them are personal, so they stay out of the source tree.
 docs/ui-*.png
 docs/shot-*.png
+# Output of tests/verify_*.js, same reason.
+tests/real_*.png
+shell-debug-*.txt
+shell-relaunch-*.txt
 
 # Rust build output and editor/tool caches.
 shell-app/target/
@@ -43,3 +47,6 @@ native/target/
 
 # One-off audit/benchmark reports: kept locally for the operator, never pushed.
 local-reports/
+.coverage
+.coverage.*
+htmlcov/

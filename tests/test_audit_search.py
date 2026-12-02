@@ -258,5 +258,19 @@ class MiscCoreTests(unittest.TestCase):
             self.assertEqual(entries["app.ts"], "code")
 
 
+class ChannelPoolTests(unittest.TestCase):
+    def test_rank_reuses_one_process_pool(self):
+        # A ThreadPoolExecutor per search added ~2 ms of thread churn on a
+        # 10k warm query and left two threads dying on every keystroke.
+        root = Path(__file__).resolve().parents[1]
+        source = (root / "core" / "search.py").read_text(encoding="utf-8")
+        self.assertIn("_CHANNEL_POOL", source)
+        self.assertNotIn(
+            'with ThreadPoolExecutor(max_workers=2, thread_name_prefix="af-chan")',
+            source,
+        )
+        self.assertIsInstance(search._CHANNEL_POOL, ThreadPoolExecutor)
+
+
 if __name__ == "__main__":
     unittest.main()
