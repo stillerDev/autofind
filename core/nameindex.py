@@ -265,7 +265,9 @@ class NameIndex:
         parts = []
         for index, value in enumerate(stamps):
             parts.append(str(int(value)) if index < 2 else f"{float(value):.6f}")
-        return hashlib.sha1("|".join(parts).encode()).hexdigest()[:10]
+        # A file name, not a digest: `usedforsecurity=False` states that, and
+        # keeps a FIPS-mode build from refusing to name its own sidecar.
+        return hashlib.sha1("|".join(parts).encode(), usedforsecurity=False).hexdigest()[:10]
 
     def save_sidecar(self, path, stamps: tuple[int, int]) -> None:
         """Persist every build product to `<db>.nameidx` so the next process
@@ -628,11 +630,14 @@ class NameIndex:
         # Byte-level greedy is only equivalent to character-level greedy for
         # ASCII needles, so anything else goes back to the Python scorer, over
         # the capped candidate set.
-        lowered = self.lowered
+        # Decode only the capped candidate set. Materialising every lowered
+        # name here cost ~50-80 MiB at 1M files and stayed resident for the
+        # life of the server; a record is tens of bytes, so this is cheap.
+        lower = self.lower
         ids = self.ids
         scored: list[tuple[int, float]] = []
         for position in candidates.tolist():
-            score = _score(needle, lowered[position])
+            score = _score(needle, lower(position))
             if score is not None:
                 scored.append((int(ids[position]), score))
         scored.sort(key=lambda item: -item[1])

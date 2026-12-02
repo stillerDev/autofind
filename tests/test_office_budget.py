@@ -273,5 +273,57 @@ class DocxBudgetTests(unittest.TestCase):
         self.assertNotIn("line 000499", text)
 
 
+class DoctypeRejectionTests(unittest.TestCase):
+    """No office format in scope declares a DTD, so a DOCTYPE is hostile.
+
+    The byte and event budgets cap what is *read*; entity expansion happens
+    inside the parser, after the budget has already been paid. Refusing the
+    declaration is the only way to keep a hostile entity out of the index, and
+    it has to hold whichever extractor python-docx availability selects.
+    """
+
+    ENTITY = "AFENTITYPAYLOAD"
+
+    @staticmethod
+    def _docx_with_entity(path: Path) -> None:
+        document = (
+            f'<?xml version="1.0" encoding="UTF-8"?>'
+            f'<!DOCTYPE w:document [<!ENTITY boom "{DoctypeRejectionTests.ENTITY}">]>'
+            f'<w:document xmlns:w="{W}"><w:body>'
+            f"<w:p><w:r><w:t>&boom;</w:t></w:r></w:p>"
+            f"</w:body></w:document>"
+        )
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("word/document.xml", document)
+
+    def test_entity_payload_never_reaches_the_extracted_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "entity.docx"
+            self._docx_with_entity(path)
+            text = extract_text(path, "docx")
+        self.assertNotIn(self.ENTITY, text, "entity expansion leaked into the index")
+
+    def test_a_package_declaring_a_doctype_takes_the_bounded_reader(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "entity.docx"
+            self._docx_with_entity(path)
+            self.assertTrue(docx_module._needs_bounded_path(path))
+
+    def test_a_plain_package_keeps_the_fast_path(self):
+        # The guard must not send every ordinary document down the slow reader.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plain.docx"
+            document = (
+                f'<?xml version="1.0" encoding="UTF-8"?>'
+                f'<w:document xmlns:w="{W}"><w:body>'
+                f"<w:p><w:r><w:t>ordinary</w:t></w:r></w:p>"
+                f"</w:body></w:document>"
+            )
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr("word/document.xml", document)
+            self.assertFalse(docx_module._needs_bounded_path(path))
+            self.assertEqual(extract_text(path, "docx").strip(), "ordinary")
+
+
 if __name__ == "__main__":
     unittest.main()

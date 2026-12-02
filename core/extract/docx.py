@@ -17,7 +17,7 @@ import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from .office import Budget, BudgetExhausted, xml_events
+from .office import Budget, BudgetExhausted, declares_doctype, xml_events
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
@@ -34,7 +34,12 @@ MAX_DOCX_ENTRIES = 500
 
 
 def _needs_bounded_path(path: str | Path) -> bool:
-    """Cheap zip-directory check: is this package too big for python-docx?"""
+    """Cheap zip-directory check: is this package too big for python-docx?
+
+    A package that declares a DTD also comes here: python-docx parses through
+    lxml, which expands internal entities, so the bounded reader (which
+    refuses the declaration outright) is the only safe path for one.
+    """
     try:
         with zipfile.ZipFile(path) as archive:
             infos = archive.infolist()
@@ -42,7 +47,9 @@ def _needs_bounded_path(path: str | Path) -> bool:
                 return True
             for info in infos:
                 if info.filename == "word/document.xml":
-                    return info.file_size > MAX_DOCX_XML_BYTES
+                    if info.file_size > MAX_DOCX_XML_BYTES:
+                        return True
+                    return declares_doctype(archive, info.filename)
     except (zipfile.BadZipFile, OSError):
         # Not a readable OPC package: python-docx gets its chance and falls
         # through to the zip reader itself when it cannot open the file.

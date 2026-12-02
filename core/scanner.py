@@ -26,20 +26,22 @@ TEXT_EXT = {
     # Config/manifest/build files that are text but used to land in "other".
     ".bat", ".cmd", ".sln", ".vcxproj", ".filters", ".props", ".targets",
     ".recipe", ".manifest", ".editorconfig", ".gitignore", ".gitattributes",
-    ".dockerfile", ".nix", ".hcl", ".tfstate", ".lock", ".sum", ".mod",
-    ".typed", ".tex-json", ".vdf", ".usda", ".usdc", ".mtlx", ".osl", ".oso",
-    ".dat", ".f90", ".f95", ".for", ".inl", ".glslfx", ".hlsli", ".fx",
-    ".rpy", ".qss", ".tslint", ".prettierrc", ".babelrc", ".env",
+    ".dockerfile", ".nix", ".tfstate", ".lock", ".sum", ".mod",
+    ".typed", ".tex-json", ".vdf", ".usdc", ".mtlx", ".osl", ".oso",
+    ".dat", ".qss", ".tslint", ".prettierrc", ".babelrc", ".env",
     # Templates, schemas and dotfiles: all plain text despite the odd suffix.
-    ".json5", ".jsonc", ".cjs", ".mjs", ".cts", ".mts", ".hbs", ".ejs",
+    ".json5", ".cjs", ".cts", ".mts", ".hbs", ".ejs",
     ".jade", ".pug", ".haml", ".slim", ".erb", ".liquid", ".mustache",
     ".njk", ".twig", ".xsd", ".xsl", ".xslt", ".dtd", ".rdf", ".owl",
     ".n3", ".ttl", ".sparql", ".rq", ".avsc", ".avdl", ".thrift",
     ".capnp", ".tfvars", ".nomad", ".eslintrc", ".stylelintrc",
     ".flake8", ".pylintrc", ".coveragerc", ".dockerignore", ".npmignore",
     ".gitmodules", ".mailmap", ".bashrc", ".zshrc", ".profile", ".vimrc",
-    ".inputrc", ".htaccess", ".properties", ".srt", ".vtt", ".ass", ".ssa",
+    ".inputrc", ".htaccess", ".srt", ".vtt", ".ass", ".ssa",
 }
+# Every table below is disjoint: an extension is listed by exactly one of them,
+# because `KIND_BY_EXT` is built by unpacking them in order and a repeat would
+# make the kind depend on that order rather than on the data.
 CODE_EXT = {
     ".py", ".js", ".mjs", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".kt",
     ".c", ".h", ".cpp", ".hpp", ".cs", ".rb", ".php", ".sh", ".bash", ".ps1",
@@ -53,7 +55,7 @@ CODE_EXT = {
     ".tese", ".metal", ".wgsl", ".cu", ".cuh", ".cmake", ".mk", ".gradle",
     ".proto", ".graphql", ".tf", ".hcl", ".shader",
     ".f", ".f90", ".f95", ".for", ".inl", ".glslfx", ".hlsli", ".fx",
-    ".usda", ".rpy", ".qml", ".gradle", ".mk",
+    ".usda", ".rpy", ".qml",
 }
 DOC_EXT = {".pdf", ".docx", ".pptx", ".xlsx", ".epub", ".odt", ".ods", ".odp", ".rtf"}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif"}

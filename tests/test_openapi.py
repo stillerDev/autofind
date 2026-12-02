@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 import threading
 import unittest
@@ -63,6 +64,48 @@ class OpenApiTests(unittest.TestCase):
             documented, known,
             "ROUTES and the served document drifted apart",
         )
+
+
+class DispatchCoverageTests(unittest.TestCase):
+    """The table and the if/elif chain must name the same paths.
+
+    `ROUTES` is maintained by hand next to two dispatch chains, and its own
+    comment admits a route that is missing from it "is invisible to every
+    OpenAPI-driven client". Nothing enforced that, so every alias added to a
+    chain stayed undiscoverable. Reading the two chains out of the source is
+    the only way to see the set the dispatcher really serves — there is no
+    route table to ask.
+    """
+
+    @staticmethod
+    def _dispatch_paths(method: str, following: str) -> set[str]:
+        source = Path(api.__file__).read_text(encoding="utf-8")
+        start = source.index(f"def {method}(")
+        end = source.index(f"def {following}(", start)
+        return set(re.findall(r'"(/(?:api|mcp)[^"]*)"', source[start:end]))
+
+    def test_every_get_the_dispatcher_serves_is_documented(self):
+        served = self._dispatch_paths("_api_get", "_dup_groups")
+        documented = {path for verb, path, *_ in ROUTES if verb == "get"}
+        self.assertEqual(sorted(served - documented), [],
+                         "GET routes the dispatcher serves but ROUTES omits")
+
+    def test_every_post_the_dispatcher_serves_is_documented(self):
+        served = self._dispatch_paths("_do_post", "_mcp")
+        documented = {path for verb, path, *_ in ROUTES if verb == "post"}
+        self.assertEqual(sorted(served - documented), [],
+                         "POST routes the dispatcher serves but ROUTES omits")
+
+    def test_every_documented_route_is_served(self):
+        for verb, following, dispatch in (
+            ("get", "_dup_groups", "_api_get"),
+            ("post", "_mcp", "_do_post"),
+        ):
+            with self.subTest(verb=verb):
+                served = self._dispatch_paths(dispatch, following)
+                documented = {path for v, path, *_ in ROUTES if v == verb}
+                self.assertEqual(sorted(documented - served), [],
+                                 "ROUTES promises a route nothing dispatches")
 
 
 if __name__ == "__main__":

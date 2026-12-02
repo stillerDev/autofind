@@ -118,13 +118,63 @@ def bounded_read(archive: zipfile.ZipFile, name: str, budget: Budget) -> bytes:
         return _BoundedReader(raw, budget, MAX_XML_INPUT_BYTES).read(MAX_XML_INPUT_BYTES)
 
 
+_DOCTYPE = b"<!doctype"
+_ENTITY = b"<!entity"
+# Longest marker is 9 bytes; keeping that many bytes of overlap catches one
+# split across two reads.
+_MARKER_CARRY = 9
+
+
+class _NoDoctype:
+    """Refuse a DTD before the parser sees it.
+
+    OOXML, ODF and EPUB never declare one, and ElementTree cannot be told to
+    leave entities unexpanded. The byte and event budgets cap what is read,
+    but expansion happens inside the parser after the budget is paid, so a
+    single `<!ENTITY boom "....">` would smuggle arbitrary text into the
+    index for the cost of a few bytes on disk.
+    """
+
+    __slots__ = ("_stream", "_carry")
+
+    def __init__(self, stream) -> None:
+        self._stream = stream
+        self._carry = b""
+
+    def read(self, size: int = -1) -> bytes:
+        data = self._stream.read(size)
+        if data:
+            window = (self._carry + data).lower()
+            if _DOCTYPE in window or _ENTITY in window:
+                raise ET.ParseError("DOCTYPE is not allowed")
+            self._carry = window[-_MARKER_CARRY:]
+        return data
+
+    def close(self) -> None:
+        self._stream.close()
+
+
+def declares_doctype(archive: zipfile.ZipFile, name: str) -> bool:
+    """Does one member open with a DTD? Cheap enough to run per document.
+
+    `_needs_bounded_path` uses this to keep a hostile package away from
+    python-docx, which parses with lxml and would expand the entity.
+    """
+    try:
+        with archive.open(name) as raw:
+            head = raw.read(4096).lower()
+    except (KeyError, OSError, zipfile.BadZipFile):
+        return False
+    return _DOCTYPE in head or _ENTITY in head
+
+
 def xml_events(archive: zipfile.ZipFile, name: str, budget: Budget, events=("end",)):
     """(event, element) pairs from one member, under the input window and the
     per-archive event budget. The generator raises `BudgetExhausted` past the
     event cap; a truncated stream ends in `ET.ParseError`, which callers catch
     the same way."""
     with archive.open(name) as raw:
-        reader = _BoundedReader(raw, budget, MAX_XML_INPUT_BYTES)
+        reader = _NoDoctype(_BoundedReader(raw, budget, MAX_XML_INPUT_BYTES))
         for event, elem in ET.iterparse(reader, events=events):
             budget.events += 1
             if budget.events > MAX_XML_EVENTS:
