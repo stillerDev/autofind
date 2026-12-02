@@ -19,6 +19,7 @@ then extracts text — the seed just makes the name layer instantly useful.
 from __future__ import annotations
 
 import csv
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -252,10 +253,57 @@ def _read_generic(path: Path) -> ImportedRules:
     return ImportedRules("generic", roots, [])
 
 
+def _read_json_roots(path: Path, source: str) -> ImportedRules:
+    """Kensaku / Copernic / AnyTXT keep roots in JSON or INI text.
+
+    Their formats are undocumented or differ by version, so the generic
+    path-lifter does the work; the source label is kept for the report. A
+    structured JSON `roots` array is read first when present, because it is
+    unambiguous and avoids mistaking a UI setting for a folder.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        data = None
+    roots: list[str] = []
+    if isinstance(data, dict):
+        raw = data.get("roots")
+        if isinstance(raw, dict):
+            roots = [str(key) for key in raw]
+        elif isinstance(raw, list):
+            roots = [str(item) for item in raw if isinstance(item, str)]
+    if roots:
+        return ImportedRules(source, [_clean_path(root) for root in roots], [])
+    generic = _read_generic(path)
+    generic.source = source
+    return generic
+
+
+def _read_anytxt(path: Path) -> ImportedRules:
+    return _read_json_roots(path, "anytxt")
+
+
+def _read_kensaku(path: Path) -> ImportedRules:
+    return _read_json_roots(path, "kensaku")
+
+
+def _read_copernic(path: Path) -> ImportedRules:
+    return _read_json_roots(path, "copernic")
+
+
 _RULE_READERS = {
     "everything": _read_everything,
     "recoll": _read_recoll,
+    "anytxt": _read_anytxt,
+    "kensaku": _read_kensaku,
+    "copernic": _read_copernic,
+    "listary": _read_generic,
 }
+
+# Every source named in plan 2.1. `auto` is not a source, it is detection.
+SOURCES = frozenset({
+    "everything", "anytxt", "listary", "recoll", "kensaku", "copernic",
+})
 
 
 def read_rules(source: str, path: str | Path) -> ImportedRules:

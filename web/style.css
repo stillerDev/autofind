@@ -2435,3 +2435,85 @@ body.in-app .only-app { display: inline; }
   .hover-preview { display: none; }
   .regex-builder { width: min(330px, calc(100vw - 28px)); }
 }
+
+/* ---- Screen memory: one quiet surface, one memorable destructive mark ----
+   ui-ux-pro-max: 4.5:1 text, 44px targets, visible focus.
+   accessibility-engineering: native controls, aria-live, no color-only state.
+   responsive-design: container query, no fixed widths, no horizontal scroll.
+   frontend-design: spend the boldness on the erase mark only. */
+.screen-memory { container-type: inline-size; }
+.screen-memory h3 { margin-bottom: 4px; }
+.screen-memory .panel-note { color: var(--mut-strong); }
+.screen-memory .stat-row { gap: 10px; flex-wrap: wrap; }
+.screen-memory .stat-row b {
+  font-variant-numeric: tabular-nums;
+  color: var(--teal);
+}
+.screen-query {
+  display: block;
+  margin: 12px 0 6px;
+  color: var(--mut-strong);
+}
+.screen-search-row { gap: 8px; }
+.screen-search-row input {
+  flex: 1 1 12ch;
+  min-width: 0;
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: hsl(var(--hue) 6% 9% / 0.72);
+  color: var(--ink);
+}
+.screen-hits {
+  list-style: none;
+  margin: 10px 0 0;
+  max-height: 220px;
+  overflow: auto;
+  display: grid;
+  gap: 6px;
+}
+.screen-hits li {
+  padding: 8px 10px;
+  border-left: 2px solid var(--teal);
+  border-radius: 4px;
+  background: var(--chip-glass);
+  color: var(--ink-soft);
+  font-size: 13px;
+}
+.screen-hits li time {
+  display: block;
+  color: var(--mut);
+  font-size: 11px;
+}
+.screen-erase {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.btn.danger {
+  min-height: 44px;
+  border: 1px solid var(--red);
+  color: #ffd7d7;                     /* 6.4:1 on the glass panel */
+  background: hsl(0 55% 22% / 0.55);
+}
+.btn.danger:hover, .btn.danger:focus-visible {
+  background: hsl(0 62% 32% / 0.78);
+}
+.screen-erase-confirm {
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid var(--red);
+  border-radius: 10px;
+  background: hsl(0 45% 12% / 0.96);
+}
+.screen-erase-confirm p { margin-bottom: 10px; color: #ffd7d7; }
+.screen-memory .btn:focus-visible,
+.screen-memory input:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 2px;
+}
+@container (max-width: 300px) {
+  .screen-search-row { flex-direction: column; align-items: stretch; }
+  .screen-erase .btn { width: 100%; }
+}

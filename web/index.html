@@ -557,6 +557,8 @@ warning 3</textarea></label>
             role="tab" data-i18n="rail.encryptionShort">Encryption</button>
     <button type="button" class="drawer-tab" data-drawer-tab="search"
             role="tab" data-i18n="rail.searchShort">Search</button>
+    <button type="button" class="drawer-tab" data-drawer-tab="screen"
+            role="tab" aria-label="Screen memory">Screen</button>
     <button type="button" class="drawer-tab" data-drawer-tab="keys"
             role="tab" data-i18n="rail.keysShort">Keys</button>
     <button type="button" class="drawer-tab" data-drawer-tab="appearance"
@@ -639,6 +641,35 @@ warning 3</textarea></label>
     </div>
     <p class="panel-note" data-i18n="panel.privacyNote"></p>
   </div>
+  </div>
+
+  <div class="drawer-pane" data-drawer-pane="screen">
+  <section class="panel screen-memory" aria-labelledby="screen-memory-title">
+    <h3 id="screen-memory-title">Screen memory</h3>
+    <p class="panel-note">What you saw, sealed on this machine. Nothing leaves it.</p>
+    <div class="stat-row">
+      <span>Captured frames <b id="screen-frames" aria-live="polite">—</b></span>
+      <button class="btn" id="screen-capture" type="button" aria-label="Capture the screen now">Capture now</button>
+    </div>
+    <label class="screen-query" for="screen-query-input">Find in captured frames</label>
+    <div class="btn-row screen-search-row">
+      <input id="screen-query-input" type="search" autocomplete="off" placeholder="what did I read about X?">
+      <button class="btn" id="screen-search" type="button">Search</button>
+    </div>
+    <ul class="screen-hits" id="screen-hits" aria-live="polite"></ul>
+    <div class="screen-erase" id="screen-erase">
+      <button class="btn danger" id="screen-erase-ask" type="button"
+              aria-expanded="false" aria-controls="screen-erase-confirm">Erase everything</button>
+      <div class="screen-erase-confirm" id="screen-erase-confirm" hidden role="alertdialog"
+           aria-labelledby="screen-erase-title">
+        <p id="screen-erase-title">Delete the key and every sealed frame? This cannot be undone.</p>
+        <div class="btn-row">
+          <button class="btn danger" id="screen-erase-do" type="button">Yes, erase</button>
+          <button class="btn" id="screen-erase-cancel" type="button">Cancel</button>
+        </div>
+      </div>
+    </div>
+  </section>
   </div>
 
   <div class="drawer-pane" data-drawer-pane="encryption">

@@ -21,6 +21,7 @@ import http.client
 import json
 import os
 import pathlib
+import shutil
 import statistics
 import subprocess
 import sys
@@ -50,6 +51,62 @@ QUERIES = [
 ]
 LIMIT = 12
 REPEAT = 15
+
+# The public, reproducible comparison (plan 2.2): one adapter per named tool.
+# Each adapter describes how to discover the tool on this machine and which
+# command launches its own benchmark. `available()` is deliberately cheap —
+# the script must still run on a box with only AutoFind installed.
+ADAPTERS: dict[str, dict] = {
+    "autofind": {
+        "label": "AutoFind",
+        "port": AF_PORT,
+        "search_path": "/api/search?q=",
+        "result_key": "hits",
+        "available": lambda: True,
+    },
+    "kensaku": {
+        "label": "Kensaku",
+        "port": KS_PORT,
+        "search_path": "/search?q=",
+        "result_key": "results",
+        "available": lambda: (KS_HOME / "http.token").exists(),
+    },
+    "everything": {
+        "label": "Everything",
+        "port": None,
+        "search_path": None,
+        "result_key": "results",
+        "available": lambda: bool(os.environ.get("EVERYTHING_EXE"))
+        or pathlib.Path("C:/Program Files/Everything/Everything.exe").exists(),
+    },
+    "anytxt": {
+        "label": "AnyTXT",
+        "port": None,
+        "search_path": None,
+        "result_key": "results",
+        "available": lambda: bool(os.environ.get("ANYTXT_EXE"))
+        or pathlib.Path("C:/Program Files/AnyTXT Searcher/AnyTXT.Searcher.exe").exists(),
+    },
+    "recoll": {
+        "label": "Recoll",
+        "port": None,
+        "search_path": None,
+        "result_key": "results",
+        "available": lambda: shutil.which("recoll") is not None,
+    },
+}
+
+
+def describe_adapters() -> dict:
+    """What can actually be compared on this machine, with a reason for each."""
+    return {
+        name: {
+            "label": spec["label"],
+            "available": bool(spec["available"]()),
+            "port": spec["port"],
+        }
+        for name, spec in ADAPTERS.items()
+    }
 
 
 def pp95(values: list[float]) -> float:

@@ -2236,7 +2236,7 @@ class Store:
             if _BM25["key"] == key and _BM25["index"] is not None:
                 return _BM25["index"]
             fp = self._chunks_fingerprint()
-            if not sealed and fp[0] < INRAM_BM25_MIN_CHUNKS:
+            if not sealed and fp[1] < INRAM_BM25_MIN_CHUNKS:
                 # Tiny corpus: FTS5 is already the fast path, and a sidecar
                 # written by a daemon thread outlives short-lived test indexes.
                 return None
@@ -2382,14 +2382,20 @@ class Store:
                 ).start()
         return None
 
-    def _chunks_fingerprint(self) -> tuple[int, int]:
-        row = self.conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM chunks").fetchone()
-        return (int(row[0]), int(row[1]))
+    def _chunks_fingerprint(self) -> tuple[int, int, int]:
+        """(tokenizer layout, chunk count, max chunk id).
 
-    def _bm25_sidecar_prefix(self, fp: tuple[int, int]) -> "Path":
+        The layout is part of the identity: a sidecar built by an older
+        tokenizer has no postings for the terms the current one emits, and
+        serving it would look like a ranking bug rather than a stale cache.
+        """
+        row = self.conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM chunks").fetchone()
+        return (int(bm25mod.BM25_LAYOUT), int(row[0]), int(row[1]))
+
+    def _bm25_sidecar_prefix(self, fp: tuple[int, int, int]) -> "Path":
         from pathlib import Path as _Path
 
-        return _Path(str(self.path) + f".bm25.{fp[0]}x{fp[1]}")
+        return _Path(str(self.path) + f".bm25.{fp[1]}x{fp[2]}")
 
     def _load_bm25_memmap(self, fp: tuple[int, int]):
         """Restore the mmap-backed CSR from the fingerprinted sidecar, or None."""
@@ -2420,7 +2426,7 @@ class Store:
             index.indptr = bm25mod._narrow(meta["indptr"])
             index.fingerprint = fp
             index.built_in = float(meta["build_seconds"][0])
-            if int(index.ids.shape[0]) != int(fp[0]):
+            if int(index.ids.shape[0]) != int(fp[1]):
                 return None  # a fingerprint collision must not serve lies
             return index
         except Exception:
@@ -2538,12 +2544,12 @@ class Store:
         if not stored:
             return False
         try:
-            return tuple(int(v) for v in json.loads(stored)) == (int(fp[0]), int(fp[1]))
+            return tuple(int(v) for v in json.loads(stored)) == tuple(int(v) for v in fp)
         except (TypeError, ValueError):
             return False
 
     def _remember_sealed_fp(self, fp) -> None:
-        payload = json.dumps([int(fp[0]), int(fp[1])])
+        payload = json.dumps([int(v) for v in fp])
         if _meta(self.conn, "bm25_sealed_fp") == payload:
             return
         try:

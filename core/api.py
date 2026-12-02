@@ -862,6 +862,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(WATCHER.state.as_dict() if WATCHER else {"running": False})
         elif route == "/api/privacy":
             self._privacy()
+        elif route == "/api/screen":
+            self._screen(query)
         elif route == "/api/seal":
             self._seal_status()
         elif route == "/api/self-test":
@@ -2240,6 +2242,35 @@ class Handler(BaseHTTPRequestHandler):
             }
         )
 
+    def _screen(self, query: dict) -> None:
+        """Screen memory: status, search and guaranteed erase (plan 1.6).
+
+        Every answer is local. `erase` destroys the key first, then the
+        ciphertext, so a concurrent reader can never observe a usable key
+        with a partially deleted store.
+        """
+        from .screen_memory import ScreenMemory
+
+        action = (query.get("action") or ["status"])[0]
+        # A status poll must never resurrect a key that `erase` destroyed.
+        memory = ScreenMemory(self.config.home, create=action in ("search", "recent"))
+        if action == "erase" or action == "capture":
+            # Destructive and acting operations use POST only: a prefetching
+            # browser must never be able to erase the vault with a GET.
+            self._json({"error": "use POST for capture/erase"}, 405, {"Allow": "POST, GET"})
+        elif action == "search":
+            needle = (query.get("q") or [""])[0]
+            self._json({"query": needle, "hits": memory.search(needle)})
+        elif action == "recent":
+            days = _int_param(query, "days", 7, 1, 365)
+            self._json({"frames": memory.recent(days=days)})
+        else:
+            self._json({
+                "frames": memory.frame_count(),
+                "key_present": memory.key_path.exists(),
+                "home": str(self.config.home),
+            })
+
     def _set_privacy(self, payload: dict) -> None:
         """Save the master switch and the selected groups of the guard.
 
@@ -2810,6 +2841,24 @@ class Handler(BaseHTTPRequestHandler):
             self._error("invalid json")
             return
 
+        if parsed.path == "/api/screen":
+            from .screen_memory import ScreenMemory
+
+            action = str(payload.get("action") or "status")
+            memory = ScreenMemory(self.config.home)
+            if action == "erase":
+                self._json(memory.erase_all())
+            elif action == "capture":
+                self._json(memory.capture_screen(config=self.config))
+            elif action == "capture_text":
+                text = str(payload.get("text") or "")
+                if not text.strip():
+                    self._error("text required")
+                    return
+                self._json({"id": memory.capture_text("api", text), "text": text})
+            else:
+                self._error("unknown screen action")
+            return
         if parsed.path == "/api/index":
             roots = dedupe_roots(payload.get("roots") or [])
             if not roots:

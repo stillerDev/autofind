@@ -9,6 +9,7 @@ from ..config import MAX_FILE_BYTES
 from .archive import extract_archive
 from .docx import extract_docx
 from .email import extract_email
+from .fb2 import extract_fb2, extract_mobi, extract_oofd, extract_wps
 from .msgoutlook import extract_msg as extract_msgoutlook
 from .office import (
     extract_epub,
@@ -19,6 +20,7 @@ from .office import (
 )
 from .pdf import extract_pdf
 from .plain import extract_plain
+from .pst import extract_pst
 
 
 def _extract_email_dispatch(path, max_bytes=20*1024*1024):
@@ -40,9 +42,14 @@ EXTRACTORS = {
     "rtf": extract_rtf,
     "archive": extract_archive,
     "email": _extract_email_dispatch,
+    "fb2": extract_fb2,
+    "mobi": extract_mobi,
+    "ofd": extract_oofd,
+    "wps": extract_wps,
     # `kind="msg"` is part of BUDGET_KINDS: route it through the same dispatcher
     # instead of silently returning '' for a missing key.
     "msg": _extract_email_dispatch,
+    "pst": extract_pst,
 }
 
 PLAIN_KINDS = ("text", "code")
@@ -103,10 +110,15 @@ __all__ = [
     "extract_docx",
     "extract_email",
     "extract_epub",
+    "extract_fb2",
+    "extract_mobi",
+    "extract_oofd",
+    "extract_wps",
     "extract_msgoutlook",
     "extract_opendocument",
     "extract_pdf",
     "extract_plain",
+    "extract_pst",
     "extract_pptx",
     "extract_rtf",
     "extract_text",

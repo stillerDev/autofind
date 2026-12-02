@@ -57,7 +57,9 @@ CODE_EXT = {
     ".f", ".f90", ".f95", ".for", ".inl", ".glslfx", ".hlsli", ".fx",
     ".usda", ".rpy", ".qml",
 }
-DOC_EXT = {".pdf", ".docx", ".pptx", ".xlsx", ".epub", ".odt", ".ods", ".odp", ".rtf"}
+DOC_EXT = {".pdf", ".docx", ".pptx", ".xlsx", ".epub", ".odt", ".ods", ".odp", ".rtf",
+           # AnyTXT parity (plan 1.3): ebook and Chinese-office formats.
+           ".fb2", ".mobi", ".azw3", ".ofd", ".wps", ".et"}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif"}
 # Archives and mail are containers: the text lives in their entries, and the
 # extractor labels each one so a result can say where inside the file it found
@@ -65,6 +67,8 @@ IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif"}
 # is read through the optional `extract-msg` package (see core/extract/msgoutlook).
 ARCHIVE_EXT = {".zip", ".tar", ".tgz", ".tbz2", ".txz", ".gz", ".bz2", ".xz"}
 EMAIL_EXT = {".eml", ".mbox", ".msg"}
+# A PST is a MAPI database, not a single RFC-822 message: its own reader.
+PST_EXT = {".pst"}
 # Sound (and video) have no useful text body. They are the one family we do
 # NOT sniff: an mp3/wav can contain ASCII metadata, but treating that as a
 # document produces garbage results.
@@ -92,14 +96,17 @@ KIND_BY_EXT = {
     ".ods": "odt",
     ".odp": "odt",
     ".rtf": "rtf",
+    ".fb2": "fb2", ".mobi": "mobi", ".azw3": "mobi",
+    ".ofd": "ofd", ".wps": "wps", ".et": "wps",
     **{ext: "image" for ext in IMAGE_EXT},
     **{ext: "archive" for ext in ARCHIVE_EXT},
     **{ext: "email" for ext in EMAIL_EXT},
+    **{ext: "pst" for ext in PST_EXT},
 }
 
 SUPPORTED_KINDS = frozenset({
     "text", "code", "pdf", "docx", "pptx", "xlsx", "epub", "odt", "rtf",
-    "image", "archive", "email", "other",
+    "image", "archive", "email", "other", "fb2", "mobi", "ofd", "wps", "pst",
 })
 
 

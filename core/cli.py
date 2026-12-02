@@ -328,7 +328,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     import_cmd.add_argument(
         "source", nargs="?", default="kensaku",
-        choices=["kensaku", "list", "everything", "recoll", "anytxt", "auto"],
+        choices=["kensaku", "list", "everything", "recoll", "anytxt",
+                 "listary", "copernic", "auto"],
         help="kensaku: pins and searches; list: an EFU/plain file list; "
              "others: another tool's config as indexing rules",
     )
@@ -336,6 +337,17 @@ def main(argv: list[str] | None = None) -> int:
                             help="a specific config file, folder, or list file")
     import_cmd.add_argument("--write", action="store_true", help="actually copy them in")
     import_cmd.add_argument("--json", action="store_true")
+
+    screen_cmd = sub.add_parser(
+        "screen", help="screen memory: capture / search / erase, all sealed locally"
+    )
+    screen_cmd.add_argument("action", nargs="?", default="status",
+                            choices=["status", "now", "search", "erase"])
+    screen_cmd.add_argument("--text", default=None,
+                            help="`now` with --text seals that text instead of grabbing the screen")
+    screen_cmd.add_argument("query", nargs="?", default=None,
+                            help="`search` query")
+    screen_cmd.add_argument("--json", action="store_true")
 
     connect_cmd = sub.add_parser("connect", help="register the MCP server with Claude Desktop / Cursor")
     connect_cmd.add_argument(
@@ -385,6 +397,8 @@ def main(argv: list[str] | None = None) -> int:
         return serve_mcp(db_path, config)
     if args.command == "cheat":
         return _cmd_cheat()
+    if args.command == "screen":
+        return _cmd_screen(args, config)
     if args.command == "connect":
         return _cmd_connect(args, config, db_path)
     if args.command == "serve":
@@ -884,6 +898,52 @@ def _cmd_search(args, config: IndexConfig, db_path: Path) -> int:
         if hit.snippet:
             print(f"    {hit.snippet}")
         print()
+    return 0
+
+
+def _cmd_screen(args, config: IndexConfig) -> int:
+    """Screen-memory mode: capture, search, or guaranteed-erase."""
+    from .screen_memory import ScreenMemory
+
+    memory = ScreenMemory(config.home, create=args.action in ("now", "search"))
+    if args.action == "status":
+        state = {
+            "home": str(config.home),
+            "frames": memory.frame_count() if memory.db_path.exists() else 0,
+            "key": memory.key_path.exists(),
+        }
+        print(json.dumps(state, ensure_ascii=False, indent=2) if args.json else
+              f"screen memory: {state['frames']} frame(s), key {'present' if state['key'] else 'absent'}")
+        return 0
+    if args.action == "now":
+        if args.text:
+            frame_id = memory.capture_text("cli", args.text)
+            payload = {"id": frame_id, "text": args.text}
+        else:
+            payload = memory.capture_screen(config=config)
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"captured #{payload['id']}: {payload.get('text', '')[:160]}")
+        return 0
+    if args.action == "search":
+        query = args.query or ""
+        hits = memory.search(query)
+        if args.json:
+            print(json.dumps({"query": query, "hits": hits}, ensure_ascii=False, indent=2))
+        elif not hits:
+            print(f"nothing in screen memory for «{query}»")
+        else:
+            for hit in hits:
+                print(f"{hit['id']:5}. {hit['day']:<10} {hit['snippet'][:160]}")
+        return 0 if hits or args.json else 1
+    if args.action == "erase":
+        result = memory.erase_all()
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(f"erased: {', '.join(result['removed']) or 'nothing'}; key gone: {result['erasable']}")
+        return 0
     return 0
 
 

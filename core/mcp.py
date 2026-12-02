@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 from .__version__ import __version__
+from . import vault as vault_mod
 from .config import IndexConfig
 from .embed import get_embedder
 from .personal import expand_aliases
@@ -37,7 +38,9 @@ MAX_PAGE = 50
 
 
 def _text(payload) -> dict:
-    return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
+    # Compact, not indented: this text is a tool result an agent pays for by
+    # the token, and the pretty-print cost 17% of every response for nothing.
+    return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))}]}
 
 
 def _error(message: str) -> dict:
@@ -143,6 +146,68 @@ TOOLS = [
         },
     },
     {
+        "name": "open",
+        "description": (
+            "Open an indexed file in the operating system's default application. "
+            "The only tool that acts on the machine; the agent must have a path "
+            "from `search` first."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"path": {"type": "string", "description": "Absolute path of an indexed file."}},
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "tag",
+        "description": "Add or remove a tag on an indexed file (agent memory).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "tag": {"type": "string"},
+                "remove": {"type": "boolean", "default": False},
+            },
+            "required": ["path", "tag"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "index_status",
+        "description": "Alias of index_state: index size, freshness and engines.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "find_similar_image",
+        "description": "Alias of similar_images: screenshots that look like a given indexed image.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "page_size": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10},
+                "cursor": {"type": "string"},
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "summarize_recent",
+        "description": (
+            "Agent memory: recent indexed files and sealed screen-memory captures "
+            "from the last N days, newest first, with bounded snippets."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "days": {"type": "integer", "minimum": 1, "maximum": 365, "default": 7},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 10},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "find_symbol",
         "description": (
             "Find where a function, class, struct, type or method is defined in indexed "
@@ -207,6 +272,13 @@ class McpServer:
 
     def _open(self) -> Store:
         if self._store is None:
+            # A client process starts with no vault in memory, and a sealed
+            # index stores every chunk encrypted. The desktop window loads the
+            # key at boot; this process has to do the same or every text search
+            # answers with "the vault key is not loaded". Silent by design:
+            # DPAPI unwraps on its own account, a passphrase comes from the
+            # environment, and search surfaces the error when neither works.
+            vault_mod.try_autoload(self.config.home)
             embedder = get_embedder("auto", self.config.model_dir)
             self._store = Store(self.db_path, embedder.name, embedder.dim, readonly=True, vector_backend=self.config.vector_backend)
         else:
@@ -230,8 +302,10 @@ class McpServer:
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": _version()},
                 "instructions": (
-                    "Local file search. Read-only: no tool here can modify anything. "
-                    "Call tools/list to discover them."
+                    "Local file search. `search`, `read_snippet`, `index_state`, "
+                    "`find_symbol`, `similar_images` and `summarize_recent` only read. "
+                    "`open` launches a file and `tag` writes a tag — both operate "
+                    "only on paths already in the index. Call tools/list to discover them."
                 ),
             })
         if method in ("notifications/initialized", "initialized"):
@@ -266,6 +340,11 @@ class McpServer:
             "regex_search": self._regex_search,
             "similar_images": self._similar_images,
             "find_symbol": self._find_symbol,
+            "open": self._open_file,
+            "tag": self._tag_file,
+            "index_status": self._index_state,
+            "find_similar_image": self._similar_images,
+            "summarize_recent": self._summarize_recent,
         }
         handler = handlers.get(name)
         if handler is None:
@@ -441,6 +520,72 @@ class McpServer:
                 for hit in window
             ],
         })
+
+    def _open_file(self, arguments: dict) -> dict:
+        """Acting tool: only on a path that is actually in the index."""
+        from .launcher import open_target
+
+        path = str(arguments.get("path") or "")
+        if not path:
+            return _error("path is required")
+        store = self._open()
+        if store.get_file(path) is None:
+            return _error(f"not in the index: {path}")
+        return _text({"path": path, "opened": open_target(path)})
+
+    def _tag_file(self, arguments: dict) -> dict:
+        """Write a tag through the same store the UI writes through."""
+        path = str(arguments.get("path") or "")
+        tag = str(arguments.get("tag") or "").strip()
+        if not path or not tag:
+            return _error("path and tag are required")
+        store = self._open()
+        row = store.get_file(path)
+        if row is None:
+            return _error(f"not in the index: {path}")
+        # The MCP store is read-only by design; tagging reopens the same
+        # database for writing for this one bounded operation.
+        from .store import Store
+
+        embedder = get_embedder("auto", self.config.model_dir)
+        writable = Store(
+            self.db_path, embedder.name, embedder.dim,
+            vector_backend=self.config.vector_backend,
+        )
+        try:
+            removed = bool(arguments.get("remove"))
+            result = writable.set_tag(int(row["id"]), tag, on=not removed)
+            writable.commit()
+        finally:
+            writable.close()
+        return _text({"path": path, "tag": tag, "removed": removed, "result": result})
+
+    def _summarize_recent(self, arguments: dict) -> dict:
+        """Recent files + screen memory, bounded to fit an agent's context."""
+        days = max(1, min(int(arguments.get("days") or 7), 365))
+        limit = max(1, min(int(arguments.get("limit") or 10), 50))
+        store = self._open()
+        cutoff = time.time() - days * 86400
+        rows = store.conn.execute(
+            "SELECT path, name, mtime FROM files WHERE mtime >= ? "
+            "ORDER BY mtime DESC LIMIT ?",
+            (cutoff, limit),
+        ).fetchall()
+        files = [
+            {"path": row["path"], "name": row["name"],
+             "modified": time.strftime("%Y-%m-%d", time.localtime(float(row["mtime"])))}
+            for row in rows
+        ]
+        screen: list[dict] = []
+        try:
+            from .screen_memory import ScreenMemory
+
+            screen_path = self.config.home / "screen-memory.db"
+            if screen_path.exists():
+                screen = ScreenMemory(self.config.home).recent(days=days, limit=limit)
+        except Exception:
+            screen = []  # screen memory is optional; file index still answers
+        return _text({"days": days, "files": files, "screen_memory": screen})
 
     # ----------------------------------------------------------------- loop
 

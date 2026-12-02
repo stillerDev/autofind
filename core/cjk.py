@@ -56,6 +56,45 @@ def cjk_bigrams(text: str) -> str:
     return re.sub(r"  +", " ", CJK_RE.sub(run, text)).strip()
 
 
+# Russian inflection as feature #1 against AnyTXT (plan 1.3). A suffix table
+# is enough to bridge the common cases a person actually types: the document
+# says "договора", the query says "договор". Deliberately small and regular —
+# a full morphological dictionary would add tens of MB to a tool whose whole
+# selling point is a cold start under two seconds.
+_RU_SUFFIXES = (
+    "ами", "ями", "ов", "ев", "ий", "ый", "ая", "ое", "ые",
+    "ой", "ей", "ом", "ем", "у", "ю", "а", "я", "ы", "и", "е", "ь",
+)
+
+
+def morph_variants(word: str) -> list[str]:
+    """Case/inflection variants of one Russian word for query expansion.
+
+    The base form and every stripped-suffix form are returned; the caller
+    expands a query with these before FTS. English and CJK words pass through
+    unchanged (lowercased), so the helper is safe on mixed queries.
+    """
+    base = word.strip().lower()
+    if not base:
+        return []
+    if not any("\u0400" <= ch <= "\u04ff" for ch in base):
+        return [base]
+    variants = [base]
+    for suffix in _RU_SUFFIXES:
+        if len(base) > len(suffix) + 2 and base.endswith(suffix):
+            stem = base[: -len(suffix)]
+            if stem not in variants:
+                variants.append(stem)
+    # The reverse direction matters more for queries: a person typing the
+    # dictionary form ("договор") expects a document saying "договора" to hit.
+    # Inflect the base itself with the common endings, not just strip them.
+    for suffix in ("а", "ы", "у", "ом", "е", "ов", "ам", "ами"):
+        form = base + suffix
+        if form not in variants:
+            variants.append(form)
+    return variants
+
+
 def cjk_query_phrase(run: str) -> str | None:
     """Query-side phrase for one CJK run, or None for a single character.
 

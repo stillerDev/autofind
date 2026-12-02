@@ -42,9 +42,17 @@ from .cjk import cjk_bigrams
 # unicode61 splits on everything that is not alphanumeric; \w adds underscore,
 # so subtract it. Both sides of the index use this one regex.
 TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+# A whole `\w` run, underscores included: `shift_carry`, `os_path_join`.
+# Used only to recover the compound form the split above throws away.
+RUN_RE = re.compile(r"\w+", re.UNICODE)
 K1 = 1.2
 B = 0.75
 MAX_PREFIX_TERMS = 200  # safety cap on a prefix expansion
+
+# Bumped whenever the tokenizer or the CSR layout changes: the fingerprint
+# includes it, so an old sidecar rebuilds instead of serving postings that
+# the current query tokenizer can never hit.
+BM25_LAYOUT = 2
 
 # Segmented sealed sidecar (AFS2): see SealedSegmentBM25. One decrypt per
 # ~SEG_POSTINGS instead of one decrypt of the whole index.
@@ -57,7 +65,21 @@ SEG_CACHE_BYTES = 16 * 1024 * 1024
 
 
 def tokenize(text: str) -> list[str]:
-    return [t.lower() for t in TOKEN_RE.findall(text)]
+    """Terms for the index and for the query — the same function on both sides.
+
+    A compound identifier is emitted twice: split into its words, and whole.
+    `shift_carry` becomes `shift`, `carry` *and* `shift_carry`. Without the
+    whole form the query "shift_carry" is just two common words, and a file
+    that says "shift" four hundred times outranks the one file that defines
+    it — which is exactly the question an agent asks. The compound is rare,
+    so its IDF is high and it wins on its own.
+    """
+    tokens = [t.lower() for t in TOKEN_RE.findall(text)]
+    for match in RUN_RE.finditer(text):
+        run = match.group(0)
+        if "_" in run:
+            tokens.append(run.lower())
+    return tokens
 
 
 def _narrow(arr: "np.ndarray") -> "np.ndarray":
@@ -209,6 +231,20 @@ class InRamBM25:
         lo, hi = self.vocab_offsets[index], self.vocab_offsets[index + 1]
         return self.vocab_blob[lo:hi].decode("utf-8")
 
+    def _exact_positions(self, token: str) -> "np.ndarray | None":
+        """Chunk positions of the exact term, or None when it is not indexed."""
+        n_terms = len(self.vocab_offsets) - 1
+        lo, hi = 0, n_terms
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if self._term(mid) < token:
+                lo = mid + 1
+            else:
+                hi = mid
+        if lo >= n_terms or self._term(lo) != token:
+            return None
+        return self._postings(lo)[0]
+
     def _postings(self, index: int) -> tuple[np.ndarray, np.ndarray]:
         lo, hi = self.indptr[index], self.indptr[index + 1]
         return self.flat_pos[lo:hi], self.flat_tfs[lo:hi]
@@ -224,6 +260,14 @@ class InRamBM25:
             return []
         count = len(self.ids)
         scores = np.zeros(count, dtype=np.float32)
+        # One token, one score. Prefix expansion matches `shift`, `shifting`,
+        # `shifted` and `shiftless` for the query "shift"; summing them made a
+        # document that merely owns more variants outrank the document that
+        # repeats the word, and on the real index it put `encodings/aliases.py`
+        # (full of `shift_jis` names) above the file defining `shift_carry`.
+        # Taking the best expansion per token is what "this token matched"
+        # should mean; several tokens still add up.
+        token_best = np.zeros(count, dtype=np.float32)
         matched_any = False
         n_terms = len(self.vocab_offsets) - 1
         for token in tokens:
@@ -237,6 +281,7 @@ class InRamBM25:
                     lo = mid + 1
                 else:
                     hi = mid
+            token_best.fill(0.0)
             matched = 0
             index = lo
             while index < n_terms:
@@ -245,16 +290,36 @@ class InRamBM25:
                     break
                 matched += 1
                 if matched <= MAX_PREFIX_TERMS:
-                    self._score_index(index, scores)
+                    self._score_index(index, token_best)
                     matched_any = True
                 index += 1
             if matched == 0 and lo > 0 and self._term(lo - 1) == token:
                 # an exact term can sit just before the insertion point when
                 # the prefix scan started past it
-                self._score_index(lo - 1, scores)
+                self._score_index(lo - 1, token_best)
                 matched_any = True
+            scores += token_best
         if not matched_any:
             return []
+        # A compound the caller typed is a requirement, not a hint. Typing
+        # `zoom_camera_1_to_1` asks for that identifier; without this the page
+        # filled with files that merely say "zoom" and "camera" (a rig widget
+        # with a zoom control, a JSON header) and the two files that contain
+        # the identifier sat at ranks 2 and 6. Only compounds that exist in the
+        # vocabulary filter anything, so a misspelt identifier still returns
+        # the fuzzy and vector answers instead of nothing.
+        keep = None
+        for token in tokens:
+            if "_" not in token:
+                continue
+            positions = self._exact_positions(token)
+            if positions is None:
+                continue
+            mask = np.zeros(count, dtype=bool)
+            mask[positions] = True
+            keep = mask if keep is None else (keep & mask)
+        if keep is not None and keep.any():
+            scores[~keep] = 0.0
         hits = np.flatnonzero(scores)
         if not len(hits):
             return []
@@ -264,15 +329,23 @@ class InRamBM25:
         return [(int(self.ids[i]), float(scores[i])) for i in top]
 
     def _score_index(self, index: int, scores: np.ndarray) -> None:
+        """Merge this term's BM25 contribution into `scores`, keeping the best.
+
+        `positions` are unique inside one term, so the read-modify-write on a
+        fancy-indexed copy is exact.
+        """
         positions, tfs = self._postings(index)
         df = len(positions)
         if not df:
             return
         idf = math.log((len(self.ids) - df + 0.5) / (df + 0.5) + 1.0)
         dl = self.doc_len[positions]
-        scores[positions] += idf * (tfs * (K1 + 1.0)) / (
+        contribution = idf * (tfs * (K1 + 1.0)) / (
             tfs + K1 * (1.0 - B + B * dl / self.avgdl)
         )
+        current = scores[positions]
+        np.maximum(current, contribution.astype(np.float32), out=current)
+        scores[positions] = current
 
 
 # ------------------------------------------------------- segmented sidecar

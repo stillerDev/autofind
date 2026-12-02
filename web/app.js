@@ -3179,6 +3179,81 @@ function wire() {
     if (tab) setDrawerTab(tab.dataset.drawerTab);
   });
 
+  // Screen memory: sealed captures, search, guaranteed erase.
+  // Errors stay inside the pane — a failed capture must not wipe the query.
+  const screenHits = $("screen-hits");
+  const renderScreenHits = (hits) => {
+    screenHits.replaceChildren();
+    for (const hit of hits || []) {
+      const item = document.createElement("li");
+      const stamp = document.createElement("time");
+      stamp.dateTime = new Date(hit.created * 1000).toISOString();
+      stamp.textContent = hit.day;
+      const body = document.createElement("span");
+      body.textContent = hit.snippet;
+      item.append(stamp, body);
+      screenHits.append(item);
+    }
+  };
+  const refreshScreen = async () => {
+    try {
+      const state = await api("/api/screen");
+      $("screen-frames").textContent = state.frames ?? "—";
+    } catch (error) {
+      $("screen-frames").textContent = "unavailable";
+    }
+  };
+  $("screen-capture").addEventListener("click", async () => {
+    try {
+      const frame = await api("/api/screen", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "capture" }),
+      });
+      $("screen-frames").textContent = Number($("screen-frames").textContent || 0) + 1;
+      renderScreenHits([{ day: "captured", created: Date.now() / 1000,
+                          snippet: frame.text || "(no readable text)" }]);
+    } catch (error) {
+      renderScreenHits([{ day: "error", created: Date.now() / 1000, snippet: error.message }]);
+    }
+  });
+  $("screen-search").addEventListener("click", async () => {
+    const needle = $("screen-query-input").value.trim();
+    if (!needle) return;
+    try {
+      const found = await api(`/api/screen?action=search&q=${encodeURIComponent(needle)}`);
+      renderScreenHits(found.hits);
+    } catch (error) {
+      renderScreenHits([{ day: "error", created: Date.now() / 1000, snippet: error.message }]);
+    }
+  });
+  const eraseConfirm = $("screen-erase-confirm");
+  $("screen-erase-ask").addEventListener("click", () => {
+    const open = eraseConfirm.hidden;
+    eraseConfirm.hidden = !open;
+    $("screen-erase-ask").setAttribute("aria-expanded", String(open));
+    if (open) $("screen-erase-do").focus();
+  });
+  $("screen-erase-cancel").addEventListener("click", () => {
+    eraseConfirm.hidden = true;
+    $("screen-erase-ask").setAttribute("aria-expanded", "false");
+    $("screen-erase-ask").focus();
+  });
+  $("screen-erase-do").addEventListener("click", async () => {
+    try {
+      await api("/api/screen", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "erase" }),
+      });
+      eraseConfirm.hidden = true;
+      $("screen-erase-ask").setAttribute("aria-expanded", "false");
+      $("screen-frames").textContent = "0";
+      renderScreenHits([]);
+    } catch (error) {
+      renderScreenHits([{ day: "error", created: Date.now() / 1000, snippet: error.message }]);
+    }
+  });
+  refreshScreen();
+
   // index pane
   $("index-btn").addEventListener("click", indexNow);
   $("watch-btn").addEventListener("click", toggleWatch);
