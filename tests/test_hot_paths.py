@@ -6,16 +6,77 @@ measurements that motivated them live in local-reports/CODE_QUALITY_AUDIT.md.
 
 from __future__ import annotations
 
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from core import config as config_mod
 from core import group as group_mod
+from core import importers as importers_mod
 from core import privacy as privacy_mod
 from core import query as query_mod
 from core import scanner as scanner_mod
 from core import search as search_mod
 from core import store as store_mod
+
+
+class ImportRulesTests(unittest.TestCase):
+    def test_everything_ini_yields_roots_and_exclusions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "Everything.ini"
+            cfg.write_text(
+                "home_path=D:\\\n"
+                "folders=D:\\Work;D:\\Docs\n"
+                "exclusion_folders=E:\\Recycle\n"
+                "exclusions=*.tmp;~$*\n",
+                encoding="utf-8",
+            )
+            rules = importers_mod.read_rules("everything", cfg)
+        self.assertEqual(rules.roots, ["D:\\Work", "D:\\Docs"])
+        self.assertEqual(rules.exclusions, ["E:\\Recycle", "*.tmp", "~$*"])
+
+    def test_recoll_conf_yields_topdirs_and_skips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "recoll.conf"
+            conf.write_text(
+                "topdirs = /home/me/docs /data\n"
+                "skippedPaths = (//myowncache/) \\\n  (/build/)\n"
+                "skippedNames = *~ .cache\n",
+                encoding="utf-8",
+            )
+            rules = importers_mod.read_rules("recoll", conf)
+        self.assertEqual(rules.roots, ["/home/me/docs", "/data"])
+        self.assertEqual(rules.exclusions, ["//myowncache/", "/build/", "*~", ".cache"])
+
+    def test_generic_config_extracts_paths(self):
+        # AnyTXT / TextSeek / Copernic have no documented interchange format,
+        # so the generic reader pulls absolute paths out of any INI or JSON.
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "anytxt.json"
+            cfg.write_text(
+                '{"watch_dirs": ["C:\\\\Users\\\\me\\\\Docs", "D:\\\\Books"],'
+                ' "cache": "C:\\\\Users\\\\me\\\\AppData\\\\Local\\\\AnyTXT"}',
+                encoding="utf-8",
+            )
+            rules = importers_mod.read_rules("auto", cfg)
+        self.assertIn("C:\\Users\\me\\Docs", rules.roots)
+        self.assertIn("D:\\Books", rules.roots)
+        self.assertNotIn("C:\\Users\\me\\AppData\\Local\\AnyTXT", rules.roots,
+                         "a cache directory is not an indexing root")
+
+    def test_apply_rules_merges_without_losing_existing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            config_mod.save_index_rules(home, {"roots": {"D:\\Keep": {"enabled": True}},
+                                               "exclusions": ["*.log"]})
+            rules = importers_mod.ImportedRules(
+                source="recoll", roots=["/home/me/docs"], exclusions=["/build/"]
+            )
+            importers_mod.apply_rules(home, rules)
+            merged = config_mod.read_index_rules(home)
+        self.assertEqual(merged["exclusions"], ["*.log", "/build/"])
+        self.assertIn("D:\\Keep", merged["roots"])
 
 
 class GroupingWindowTests(unittest.TestCase):

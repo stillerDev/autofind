@@ -324,10 +324,16 @@ def main(argv: list[str] | None = None) -> int:
     sym_cmd.add_argument("--json", action="store_true")
 
     import_cmd = sub.add_parser(
-        "import", help="bring pins, saved searches and the dictionary over from another app"
+        "import", help="bring pins, rules or a file list over from another app"
     )
-    import_cmd.add_argument("source", nargs="?", default="kensaku", choices=["kensaku"])
-    import_cmd.add_argument("path", nargs="?", default=None, help="a specific config file or folder")
+    import_cmd.add_argument(
+        "source", nargs="?", default="kensaku",
+        choices=["kensaku", "list", "everything", "recoll", "anytxt", "auto"],
+        help="kensaku: pins and searches; list: an EFU/plain file list; "
+             "others: another tool's config as indexing rules",
+    )
+    import_cmd.add_argument("path", nargs="?", default=None,
+                            help="a specific config file, folder, or list file")
     import_cmd.add_argument("--write", action="store_true", help="actually copy them in")
     import_cmd.add_argument("--json", action="store_true")
 
@@ -1785,6 +1791,10 @@ def _cmd_sym(args, config: IndexConfig, db_path: Path) -> int:
 
 
 def _cmd_import(args, config: IndexConfig, db_path: Path) -> int:
+    if args.source in ("list", "everything", "recoll", "anytxt", "auto"):
+        if args.source == "list":
+            return _import_file_list(args, config, db_path)
+        return _import_rules(args, config)
     from .migrate import apply, find_sources
 
     if not db_path.exists():
@@ -1821,6 +1831,104 @@ def _cmd_import(args, config: IndexConfig, db_path: Path) -> int:
     if not args.write:
         print("\nnothing written; add --write to keep it")
     return 0
+
+
+def _import_file_list(args, config: IndexConfig, db_path: Path) -> int:
+    """Seed names from another tool's export: names become searchable at once,
+    content is extracted by the next normal index run."""
+    from .importers import detect_format, read_list, seed_index
+
+    if not args.path:
+        print("give the list file:  autofind import list export.efu --write", file=sys.stderr)
+        return 2
+    source = Path(args.path)
+    if not source.exists():
+        print(f"list not found: {source}", file=sys.stderr)
+        return 2
+    fmt = detect_format(source)
+    entries = read_list(source, fmt)
+    if not entries:
+        print(f"{fmt} list is empty: {source}", file=sys.stderr)
+        return 1
+    if not args.write:
+        if args.json:
+            print(json.dumps({"format": fmt, "entries": len(entries), "write": False},
+                             ensure_ascii=False))
+        else:
+            print(f"{fmt} list: {len(entries)} entries. add --write to seed the index")
+        return 0
+    if not db_path.exists():
+        print(f"no index at {db_path}; run: autofind index <folder>", file=sys.stderr)
+        return 2
+    store = _open_store(config, db_path, readonly=False)
+    try:
+        report = seed_index(store, entries)
+    finally:
+        store.close()
+    if args.json:
+        print(json.dumps({**report, "format": fmt}, ensure_ascii=False, indent=2))
+        return 0
+    print(f"seeded {report['added']} names from the {fmt} list "
+          f"({report['skipped']} already indexed); the next `autofind index` run fills their text")
+
+
+def _import_rules(args, config: IndexConfig) -> int:
+    """Turn another tool's configuration into AutoFind indexing rules."""
+    from .importers import read_rules
+
+    path = args.path
+    if not path:
+        guess = _guess_tool_config(args.source)
+        if guess is None:
+            print(f"give the config file:  autofind import {args.source} <path> [--write]",
+                  file=sys.stderr)
+            return 2
+        path = guess
+    try:
+        rules = read_rules(args.source, path)
+    except FileNotFoundError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    if not rules.roots and not rules.exclusions:
+        print(f"{args.source}: no folders recognised in {path}", file=sys.stderr)
+        return 1
+    if not args.write:
+        if args.json:
+            payload = {"source": rules.source, "roots": rules.roots,
+                       "exclusions": rules.exclusions, "write": False}
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"{rules.source} rules from {path}")
+            for root in rules.roots:
+                print(f"  + {root}")
+            for item in rules.exclusions:
+                print(f"  - {item}")
+            print("\nnothing written; add --write to keep it")
+        return 0
+    from .importers import apply_rules
+
+    saved = apply_rules(config.home, rules)
+    if args.json:
+        print(json.dumps(saved | {"write": True}, ensure_ascii=False, indent=2))
+        return 0
+    print(f"merged {len(rules.roots)} root(s) and {len(rules.exclusions)} exclusion(s) "
+          f"into index-rules.json; run `autofind index <root>` to fill them")
+
+
+def _guess_tool_config(source: str) -> str | None:
+    """Common config locations, so `autofind import recoll` works bare."""
+    appdata = os.environ.get("APPDATA", "")
+    candidates = {
+        "recoll": [Path.home() / ".recoll" / "recoll.conf",
+                   Path(os.environ.get("LOCALAPPDATA", "")) / "recoll" / "recoll.conf"],
+        "everything": [Path(appdata) / "Everything" / "Everything.ini"],
+        "anytxt": [Path(appdata) / "AnyTXT" / "anytxt.ini",
+                   Path(appdata) / "AnyTXT" / "config.ini"],
+    }
+    for candidate in candidates.get(source, []):
+        if candidate and candidate.exists():
+            return str(candidate)
+    return None
 
 
 def _progress(position: int, total: int, status: str, path: str) -> None:

@@ -139,3 +139,159 @@ def seed_index(store, entries: list[Entry]) -> dict:
         )
         added += 1
     return {"added": added, "skipped": skipped}
+
+
+# --------------------------------------------------------------------------
+# Indexing rules from other tools.
+#
+# A file list seeds names; a tool's *configuration* is what actually makes the
+# switch painless — it says which folders the person cares about and what to
+# leave alone. Three readers, all best-effort: documented formats are parsed
+# properly (Everything, Recoll); anything else goes through the generic
+# reader, which lifts absolute paths out of INI/JSON text.
+
+
+@dataclass(slots=True)
+class ImportedRules:
+    source: str
+    roots: list[str]
+    exclusions: list[str]
+
+
+def _clean_path(value: str) -> str:
+    return value.strip().strip('"').rstrip("\\/") or ""
+
+
+def _read_everything(path: Path) -> ImportedRules:
+    roots: list[str] = []
+    exclusions: list[str] = []
+    fallback = ""
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as handle:
+        for line in handle:
+            key, _, value = line.partition("=")
+            key = key.strip().lower()
+            if key not in ("folders", "exclusion_folders", "exclusions", "home_path"):
+                continue
+            parts = [p for p in (part.strip() for part in value.split(";")) if p]
+            if key == "folders":
+                roots.extend(p for p in parts if _clean_path(p))
+            elif key in ("exclusion_folders", "exclusions"):
+                exclusions.extend(p for p in parts if _clean_path(p))
+            elif key == "home_path" and _clean_path(value):
+                # A fallback: used only when the tool indexes nothing else,
+                # so it never widens an explicit folder list.
+                fallback = _clean_path(value)
+    if not roots and fallback:
+        roots.append(fallback)
+    return ImportedRules("everything", roots, exclusions)
+
+
+def _read_recoll(path: Path) -> ImportedRules:
+    """`topdirs` are the roots; `skippedPaths`/`skippedNames` the exclusions.
+
+    Recoll folds continuation lines that end in a backslash, and wraps
+    skippedPaths in parentheses, so both shapes are normalised here.
+    """
+    text = path.read_text(encoding="utf-8", errors="replace").replace("\\\n", " ")
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep:
+            continue
+        values[key.strip().lower()] = value.strip()
+    roots = [
+        part for part in (p.strip() for p in values.get("topdirs", "").split()) if part
+    ]
+    exclusions = []
+    for key in ("skippedpaths", "skippednames"):
+        raw = values.get(key, "")
+        raw = raw.replace("(", " ").replace(")", " ")
+        exclusions.extend(part for part in (p.strip() for p in raw.split()) if part)
+    return ImportedRules("recoll", roots, exclusions)
+
+
+# Paths that are machine plumbing, not what a person wants re-indexed.
+_CACHE_MARKERS = (
+    "appdata", "library/caches", "/.cache", "node_modules", "__pycache__",
+    "temp", "tmp", "recycle", "program files", "/windows/", "/system32/",
+    "site-packages", "target/debug", "target/release", ".git",
+)
+
+_PATH_RE_ANY = re.compile(
+    r"(?:[a-zA-Z]:\\[^\"',;{}\[\]\r\n]+|/[\w][^\"',;{}\[\]\r\n]*)"
+)
+
+
+def _read_generic(path: Path) -> ImportedRules:
+    """Lift absolute paths out of any INI/JSON text (AnyTXT, TextSeek, ...).
+
+    A path is a root unless it sits under a cache/system directory — an
+    indexer's own cache is the most common value in these files and is never
+    what the user meant by "index this".
+    """
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    # JSON writes backslashes doubled; undo that so C:////Docs becomes C://Docs.
+    raw = raw.replace("\\\\", "\\")
+    roots: list[str] = []
+    seen: set[str] = set()
+    for match in _PATH_RE_ANY.findall(raw):
+        candidate = _clean_path(match)
+        if len(candidate) < 4 or candidate.lower() in seen:
+            continue
+        probe = candidate.lower().replace("\\", "/")
+        if any(marker in probe for marker in _CACHE_MARKERS):
+            continue
+        # Drop obvious file names: a root has no extension in its last part.
+        tail = candidate.rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
+        if "." in tail and tail.rsplit(".", 1)[1].lower() in {
+            "db", "json", "ini", "log", "dat", "exe", "dll", "txt", "cfg",
+        }:
+            continue
+        seen.add(candidate.lower())
+        roots.append(candidate)
+    return ImportedRules("generic", roots, [])
+
+
+_RULE_READERS = {
+    "everything": _read_everything,
+    "recoll": _read_recoll,
+}
+
+
+def read_rules(source: str, path: str | Path) -> ImportedRules:
+    """Read another tool's configuration as AutoFind indexing rules.
+
+    `source="auto"` falls back to the generic reader for the tools that keep
+    their format undocumented. A missing file raises FileNotFoundError so the
+    caller can print a path the user can check.
+    """
+    cfg_path = Path(path)
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"config not found: {cfg_path}")
+    reader = _RULE_READERS.get(source)
+    if reader is None:
+        return _read_generic(cfg_path)
+    return reader(cfg_path)
+
+
+def apply_rules(home, rules: ImportedRules) -> dict:
+    """Merge imported roots/exclusions into index-rules.json, additively.
+
+    Existing entries are never dropped: a tool that knows about fewer folders
+    than AutoFind already indexes must not shrink the index.
+    """
+    from .config import read_index_rules, save_index_rules
+
+    current = read_index_rules(home)
+    exclusions = list(current["exclusions"])
+    known = {item.lower() for item in exclusions}
+    for item in rules.exclusions:
+        if item.lower() not in known:
+            exclusions.append(item)
+            known.add(item.lower())
+
+    roots = dict(current["roots"])
+    for root in rules.roots:
+        if root not in roots:
+            roots[root] = {"enabled": True}
+    return save_index_rules(home, {"roots": roots, "exclusions": exclusions})
