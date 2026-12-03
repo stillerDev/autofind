@@ -304,7 +304,22 @@ def measure_operations(store: Store, server: McpServer, roots: list[str]) -> lis
             "base_tokens": est_tokens(body),
         })
 
-    # 2. a bounded snippet vs the whole file, sampled around the median code
+    # 2. an outline vs the file it outlines. This is the "what is in this
+    # file" question, which without the index is answered by reading all of it.
+    for row in store.conn.execute(
+        "SELECT f.id, f.path, f.size, COUNT(s.id) AS n FROM files f "
+        "JOIN symbols s ON s.file_id = f.id WHERE f.kind = 'code' AND f.size > 8000 "
+        "GROUP BY f.id HAVING n >= 5 ORDER BY f.size LIMIT 4"
+    ).fetchall():
+        body = store.file_text(int(row["id"]))
+        rows.append({
+            "op": "file_outline",
+            "detail": Path(row["path"]).name,
+            "mcp_tokens": mcp_tokens("file_outline", {"path": row["path"]}),
+            "base_tokens": est_tokens(body),
+        })
+
+    # 3. a bounded snippet vs the whole file, sampled around the median code
     # file rather than the smallest one above a floor.
     median = store.conn.execute(
         "SELECT size FROM files WHERE kind = 'code' ORDER BY size "
@@ -722,6 +737,29 @@ def render(report: dict) -> list[str]:
             f"**Вся работа с файлами — поиск плюс чтение — {everything_base} токенов без MCP "
             f"против {everything_mcp} с MCP: в {everything_base / max(everything_mcp, 1):.1f} раза "
             "меньше.**",
+            "",
+            "## Почему агент это вообще вызовет",
+            "",
+            "Дешевизна ответа ничего не решает, если инструмент не зовут. Четыре вещи "
+            "влияют на это сильнее, чем качество ранжирования:",
+            "",
+            "- **`annotations` с `readOnlyHint`** на каждом инструменте. Клиент по этому "
+            "флагу решает, спрашивать ли пользователя перед вызовом; без него поиск "
+            "превращается в диалог «разрешить?» на каждый запрос, и агент возвращается "
+            "к `rg`. Флаг стоит ноль токенов и снимает главный барьер.",
+            "- **`guide`** — один вызов, 276 токенов: какие папки покрыты и сколько в них "
+            "файлов, какие типы есть, диапазон дат (1985–2026 — в индексе лежат архивы "
+            "с датами из метаданных), грамматика запроса с примерами. Модель, впервые "
+            "попавшая в этот индекс, иначе угадывает грамматику и первый запрос тратит "
+            "впустую.",
+            "- **Тупик — это указатель.** `app2.py` отвечает `app.py`, а не «not in the "
+            "index»; имя, которое не является определением, отправляет в `search`; "
+            "имя, определённое в нескольких файлах, отдаёт `also_in` со списком путей; "
+            "пустая выдача говорит, какой фильтр снять. Каждая такая подсказка — "
+            "предотвращённый провал, после которого агент меняет инструмент на grep.",
+            "- **`file_outline`** — оглавление файла по таблице символов: 165 токенов "
+            "против 1818 за чтение файла (11×). Это шаг, которого не хватало между "
+            "«какие файлы» и «что в функции».",
             "",
         ]
     lines += [

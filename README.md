@@ -166,12 +166,21 @@ python -m core.cli mcp        # JSON-RPC 2.0 over stdio, read-only
 python -m core.cli connect    # write the client config for you
 ```
 
-Tools: `search` (five hits per page, cursor for the rest), `read_snippet`
-(bounded window), `read_symbol` (a function body, not the file), `project_map`
-(folders and counts, not `ls -R`), `find_symbol`, `index_state`,
-`regex_search`, `similar_images`, `summarize_recent`. Read-only by
-construction — `open` and `tag` are the only tools that act, and only on paths
-already in the index.
+Tools: `guide` (what this index holds and how to query it), `search` (five
+hits per page, cursor for the rest), `read_snippet` (bounded window),
+`read_symbol` (a function body, not the file), `file_outline` (definitions with
+line numbers), `project_map` (folders and counts, not `ls -R`), `find_symbol`,
+`index_state`, `regex_search`, `similar_images`, `summarize_recent`. Read-only
+by construction — `open` and `tag` are the only tools that act, and only on
+paths already in the index.
+
+Every tool carries MCP `annotations` (`readOnlyHint` on all but `open` and
+`tag`), so a client can auto-approve a search instead of asking the user
+before each one. A failure is a signpost, not a wall: a path that is not in
+the index is answered with the file that is (`app2.py` → `app.py`), a name
+that is not a definition points at `search`, a name defined in several files
+lists the others as `also_in`, and a page with no hits says which filter to
+drop.
 
 Every answer is bounded because the model pays for it by the token: a hit is
 `{path, modified, snippet}` with a one-line snippet that appears only when the

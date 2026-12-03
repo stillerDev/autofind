@@ -12,6 +12,7 @@ size-budgeted so a tool call can never flood a model's context.
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import re
@@ -22,7 +23,7 @@ from pathlib import Path
 
 from .__version__ import __version__
 from . import vault as vault_mod
-from .config import IndexConfig
+from .config import IndexConfig, read_index_rules
 from .embed import get_embedder
 from .personal import expand_aliases
 from .query import understand
@@ -144,6 +145,60 @@ def _text(payload) -> dict:
 
 def _error(message: str) -> dict:
     return {"content": [{"type": "text", "text": message}], "isError": True}
+
+
+def _same_path(left: str, right: str) -> bool:
+    """Windows paths differ by case and separator; the index stores one form."""
+    return os.path.normcase(os.path.normpath(left)) == os.path.normcase(os.path.normpath(right))
+
+
+def _like(value: str) -> str:
+    """A user string made safe for LIKE with ESCAPE '\\'."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _missing_file_error(store: Store, path: str) -> dict:
+    """A dead end that hands back the next step.
+
+    "not in the index" is true and useless: the agent usually has the right
+    file and a wrong path, and the index knows the right one. Naming it turns
+    a failed call into a corrected one instead of a switch back to `rg`.
+    """
+    name = os.path.basename(path.rstrip("\\/")) or path
+    parent = os.path.dirname(path.rstrip("\\/"))
+    # A typo inside the filename (`app2.py` for `app.py`) breaks every LIKE
+    # pattern, but the folder is usually right — and a folder holds few enough
+    # names to compare properly.
+    if parent:
+        siblings = store.conn.execute(
+            "SELECT name, path FROM files WHERE dir_id = "
+            "(SELECT dir_id FROM dirs WHERE path = ? COLLATE NOCASE)",
+            (parent,),
+        ).fetchall()
+        if siblings:
+            by_name = {str(item["name"]): str(item["path"]) for item in siblings}
+            close = difflib.get_close_matches(name, list(by_name), n=3, cutoff=0.5)
+            if close:
+                found = " | ".join(by_name[item] for item in close)
+                return _error(
+                    f"not in the index: {path}. Did you mean: {found} — pass one of these paths."
+                )
+    rows = store.conn.execute(
+        "SELECT path FROM files WHERE name = ? COLLATE NOCASE "
+        "ORDER BY length(path) LIMIT 3", (name,),
+    ).fetchall()
+    if not rows:
+        rows = store.conn.execute(
+            "SELECT path FROM files WHERE name LIKE ? ESCAPE '\\' "
+            "ORDER BY length(path) LIMIT 3", (f"%{_like(name)}%",),
+        ).fetchall()
+    if rows:
+        found = " | ".join(str(row["path"]) for row in rows)
+        return _error(f"not in the index: {path}. Did you mean: {found} — pass one of these paths.")
+    return _error(
+        f"not in the index: {path}. The file may sit outside the indexed roots — "
+        "call guide to see which folders are covered."
+    )
 
 
 def _encode_cursor(offset: int) -> str:
@@ -334,19 +389,28 @@ TOOLS = [
         "name": "read_symbol",
         "description": (
             "Read a function, class or method body from an indexed file, bounded to "
-            "max_chars. Use it instead of reading the whole file after `find_symbol`: "
-            "one definition is ~300 tokens, the file around it is thousands."
+            "max_chars and cut where the block ends. Use it instead of reading the whole "
+            "file after `find_symbol`: one definition is ~300 tokens, the file around it "
+            "is thousands. Pass `path` when several files define the same name — the "
+            "answer lists `also_in` when they do."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "Symbol name, or a prefix of it."},
+                "path": {
+                    "type": "string",
+                    "description": "File to read from, when the name is defined in several.",
+                },
+                "line": {
+                    "type": "integer", "minimum": 1,
+                    "description": "Line from find_symbol, to read a definition without a name.",
+                },
                 "max_chars": {
                     "type": "integer", "minimum": 200, "maximum": 8000, "default": 1200,
                     "description": "Approximate character budget.",
                 },
             },
-            "required": ["name"],
             "additionalProperties": False,
         },
     },
@@ -364,6 +428,37 @@ TOOLS = [
                 "depth": {"type": "integer", "minimum": 1, "maximum": 3, "default": 1},
                 "max_entries": {
                     "type": "integer", "minimum": 5, "maximum": 100, "default": 30,
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "guide",
+        "description": (
+            "Call this once per session before searching. It answers what a search "
+            "engine cannot guess: which folders this index covers and how much of each, "
+            "which file kinds are present, the date range, and the query grammar with "
+            "worked examples. Costs about 200 tokens and saves a wrong first query."
+        ),
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "file_outline",
+        "description": (
+            "The definitions in one indexed file: names, kinds and line numbers, nothing "
+            "else. Use it to decide what to read before reading anything — a 1000-line "
+            "file outlines in ~150 tokens where reading it costs thousands. Follow with "
+            "`read_symbol` (name + path) or `read_snippet`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Absolute path of an indexed file."},
+                "limit": {
+                    "type": "integer", "minimum": 5, "maximum": 200, "default": 60,
+                    "description": "Maximum definitions to list.",
                 },
             },
             "required": ["path"],
@@ -391,6 +486,28 @@ TOOLS = [
         },
     },
 ]
+
+
+# The MCP spec lets a tool declare what it does to the world, and clients use
+# that hint to decide whether a call needs a permission prompt. Every search
+# and read below is safe to auto-approve; `open` launches an application and
+# `tag` writes one row, and both say so. Without this block a client that
+# gates unknown tools asks the user before *every* search, which is the
+# fastest way to make an agent go back to shell grep.
+_READ_ONLY = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+_ACTING = {
+    "open": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True,
+             "openWorldHint": True},
+    "tag": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True,
+            "openWorldHint": False},
+}
+for _tool in TOOLS:
+    _tool["annotations"] = dict(_ACTING.get(_tool["name"], _READ_ONLY))
 
 
 class McpServer:
@@ -443,12 +560,17 @@ class McpServer:
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": _version()},
                 "instructions": (
-                    "Local file search and reading. `search`, `read_snippet`, `read_symbol`, "
-                    "`project_map`, `index_state`, `find_symbol`, `similar_images` and "
-                    "`summarize_recent` only read. `open` launches a file and `tag` writes a "
-                    "tag — both operate only on paths already in the index. Every answer is "
-                    "bounded on purpose: a page is five hits, a snippet one line, a symbol "
-                    "body one budget. Call tools/list to discover them."
+                    "Local file index for this machine. Prefer these tools over shell "
+                    "`find`, `grep` and `ls` when you need to locate or read a file: one "
+                    "call answers in tens of milliseconds where a recursive grep costs "
+                    "tens of seconds, and every answer is size-bounded on purpose.\n"
+                    "Start with `guide` — it states which folders are indexed and the "
+                    "query grammar. Then `search` (5 hits a page, pass next_cursor for "
+                    "more), `file_outline` (definitions in one file), `read_symbol` (one "
+                    "definition body), `read_snippet` (a bounded window). `find_symbol` "
+                    "locates a definition by name.\n"
+                    "All tools are read-only except `open` (launches a file in its app) "
+                    "and `tag` (writes one tag)."
                 ),
             })
         if method in ("notifications/initialized", "initialized"):
@@ -485,6 +607,8 @@ class McpServer:
             "find_symbol": self._find_symbol,
             "read_symbol": self._read_symbol,
             "project_map": self._project_map,
+            "file_outline": self._file_outline,
+            "guide": self._guide,
             "open": self._open_file,
             "tag": self._tag_file,
             "index_status": self._index_state,
@@ -531,7 +655,7 @@ class McpServer:
                 if snippet:
                     row["snippet"] = snippet
             hits.append(row)
-        return _text({
+        payload = {
             "query": query,
             # The label, not the raw token: for a dictionary hit the raw token is
             # the word the agent typed, and the agent needs to see what it became.
@@ -540,7 +664,20 @@ class McpServer:
             "total_is_approximate": page.approx,
             "next_cursor": _encode_cursor(next_offset) if next_offset is not None else None,
             "hits": hits,
-        })
+        }
+        if not hits:
+            # An empty page is the moment an agent gives up and reaches for
+            # grep. Say which lever to pull instead: a filter it cannot see is
+            # usually the one that emptied the page.
+            filters = payload["interpreted_as"]
+            payload["hint"] = (
+                f"nothing matched {', '.join(filters)} — drop a filter, try fewer words, "
+                "or search a filename fragment instead."
+                if filters else
+                "nothing matched. Try fewer words, a shorter fragment, or call guide "
+                "to see which folders are indexed."
+            )
+        return _text(payload)
 
     def _read_snippet(self, arguments: dict) -> dict:
         path = _path_arg(arguments.get("path"))
@@ -551,7 +688,7 @@ class McpServer:
         store = self._open()
         row = store.get_file(path)
         if row is None:
-            return _error(f"not in the index: {path}")
+            return _missing_file_error(store, path)
         body = store.file_text(int(row["id"]))
         if query:
             position = body.lower().find(query.lower())
@@ -619,27 +756,178 @@ class McpServer:
         """The body of one definition, not the file it lives in.
 
         After `find_symbol` an agent knows file and line; the cheap next step is
-        this, because the file is often 10-30 KB and the definition 1 KB.
+        this, because the file is often 10-30 KB and the definition 1 KB. A
+        name alone is not enough when several files define it, so `path` and
+        `line` are accepted and `also_in` names the others rather than
+        silently answering with whichever sorts first.
         """
         name = str(arguments.get("name") or "").strip()
-        if not name:
-            return _error("name is required")
+        path = _path_arg(arguments.get("path"))
+        line = arguments.get("line")
         budget = max(200, min(int(arguments.get("max_chars") or 1200), 8000))
+        if not name and not (path and line):
+            return _error("name is required (or path and line from find_symbol)")
         store = self._open()
-        rows = store.find_symbols(name, 5)
+
+        if path:
+            row = store.get_file(path)
+            if row is None:
+                return _missing_file_error(store, path)
+            body = store.file_text(int(row["id"]))
+            target = int(line) if line else None
+            if target is None:
+                if not name:
+                    return _error("pass name, or line, to know what to read")
+                found = store.conn.execute(
+                    "SELECT name, kind, line FROM symbols WHERE file_id = ? "
+                    "AND lower(name) = lower(?) ORDER BY line LIMIT 1",
+                    (int(row["id"]), name),
+                ).fetchone()
+                if found is None:
+                    return _error(
+                        f"no definition of {name} in {path} — call file_outline on it, "
+                        "or search for the text."
+                    )
+                target = int(found["line"])
+                kind = str(found["kind"])
+                symbol = str(found["name"])
+            else:
+                kind, symbol = "definition", name or f"line {target}"
+            text = _symbol_body(body, target, budget)
+            return _text({
+                "symbol": symbol, "kind": kind, "line": target, "path": path,
+                "text": text, "truncated": text.endswith("…"),
+            })
+
+        rows = store.find_symbols(name, 20)
         if not rows:
-            return _error(f"no definition of {name} in the index")
+            return _error(
+                f"no definition of {name} in the index — it may be a call, not a "
+                f"definition: use search \"{name}\" to find where it appears."
+            )
         row = rows[0]
         body = store.file_text(int(row["file_id"]))
         text = _symbol_body(body, int(row["line"]), budget)
-        return _text({
+        payload = {
             "symbol": row["name"],
             "kind": row["kind"],
             "line": int(row["line"]),
             "path": row["path"],
             "text": text,
             "truncated": text.endswith("…"),
+        }
+        others = []
+        for other in rows[1:]:
+            if _same_path(str(other["path"]), str(row["path"])):
+                continue
+            if str(other["path"]) not in others:
+                others.append(str(other["path"]))
+            if len(others) == 3:
+                break
+        if others:
+            payload["also_in"] = others
+        return _text(payload)
+
+    def _guide(self, arguments: dict) -> dict:
+        """What a search engine cannot guess, answered once.
+
+        A model arriving at an unfamiliar index guesses the grammar wrong:
+        it types a path as a filter, or searches `*.pdf` as text. One cheap
+        call that states the covered folders, the kinds, the date span and a
+        few worked queries removes most of that guesswork.
+        """
+        store = self._open()
+        stats = store.stats()
+        rules = read_index_rules(self.config.home)
+
+        roots = []
+        for path, rule in list((rules.get("roots") or {}).items())[:6]:
+            if not rule.get("enabled", True):
+                continue
+            count = store.conn.execute(
+                "SELECT COUNT(*) FROM files WHERE path LIKE ? ESCAPE '\\'",
+                (_like(path.rstrip("\\/") + os.sep) + "%",),
+            ).fetchone()[0]
+            roots.append({"path": path, "files": int(count)})
+
+        kinds = [
+            {"kind": str(row["kind"]), "files": int(row["n"])}
+            for row in store.conn.execute(
+                "SELECT kind, COUNT(*) AS n FROM files GROUP BY kind ORDER BY n DESC LIMIT 6"
+            )
+        ]
+        span = store.conn.execute("SELECT MIN(mtime) AS lo, MAX(mtime) AS hi FROM files").fetchone()
+
+        # Ground the examples in what is actually here: the top non-code kind
+        # is the one the agent is most likely to be asked about.
+        top_kind = next((row["kind"] for row in kinds if row["kind"] != "code"), None)
+        examples = [
+            f'type:{top_kind} contract' if top_kind else "budget report",
+            "in:Downloads modified:<7d",
+            'content:"exact phrase" -draft',
+            "name:report sort:newest",
+        ]
+        return _text({
+            "files": int(stats.get("files", 0)),
+            "chunks": int(stats.get("chunks", 0)),
+            "symbols": int(stats.get("symbols", 0)),
+            "db_mb": round(int(stats.get("db_bytes", 0)) / 1048576, 1),
+            "span": [
+                time.strftime("%Y-%m-%d", time.localtime(float(span["lo"]))) if span["lo"] else None,
+                time.strftime("%Y-%m-%d", time.localtime(float(span["hi"]))) if span["hi"] else None,
+            ],
+            "roots": roots,
+            "kinds": kinds,
+            "grammar": [
+                "type:pdf  ext:py,md  in:Downloads  path:src/",
+                "name:report  content:\"exact phrase\"  re:\"^def \"",
+                "modified:<7d  modified:>2025-01-01  size:>2mb",
+                "-word excludes  sort:newest|name|largest  mode:exhaustive",
+                "sym:parse_query finds a definition; plain phrasing works too",
+            ],
+            "examples": examples,
+            "tips": [
+                "search first (5 hits a page, next_cursor for more); "
+                "read_snippet for a window; read_symbol for one definition.",
+                "A snippet appears only when the query matched inside the file. "
+                "For a filename, search the fragment and ignore the empty snippet.",
+            ],
         })
+
+    def _file_outline(self, arguments: dict) -> dict:
+        """Definitions with line numbers — the table of contents of one file.
+
+        Reading a file to find out what is in it is the most expensive way to
+        ask. The symbols table already holds the answer, so an agent can pick
+        a definition and read only that.
+        """
+        path = _path_arg(arguments.get("path"))
+        if not path:
+            return _error("path is required")
+        limit = max(5, min(int(arguments.get("limit") or 60), 200))
+        store = self._open()
+        row = store.get_file(path)
+        if row is None:
+            return _missing_file_error(store, path)
+        symbols = store.conn.execute(
+            "SELECT name, kind, line FROM symbols WHERE file_id = ? "
+            "ORDER BY line LIMIT ?", (int(row["id"]), limit + 1),
+        ).fetchall()
+        payload = {
+            "path": path,
+            "bytes": int(row["size"]),
+            "symbols": [
+                {"name": str(item["name"]), "kind": str(item["kind"]), "line": int(item["line"])}
+                for item in symbols[:limit]
+            ],
+            "truncated": len(symbols) > limit,
+        }
+        if not symbols:
+            payload["hint"] = (
+                f"no definitions recorded for this {row['kind']} file — "
+                "use read_snippet, or search its text."
+            )
+        return _text(payload)
 
     def _project_map(self, arguments: dict) -> dict:
         """Directories with counts, not a listing of every path.
@@ -737,7 +1025,7 @@ class McpServer:
         store = self._open()
         row = store.get_file(path)
         if row is None:
-            return _error(f"not in the index: {path}")
+            return _missing_file_error(store, path)
         # One extra hit detects the next page; the ranking is stable, so
         # slicing a wider prefix is a correct page of it.
         hits = similar_images(store, None, int(row["id"]), limit=offset + size + 1)
@@ -773,7 +1061,7 @@ class McpServer:
         store = self._open()
         row = store.get_file(path)
         if row is None:
-            return _error(f"not in the index: {path}")
+            return _missing_file_error(store, path)
         # The MCP store is read-only by design; tagging reopens the same
         # database for writing for this one bounded operation.
         from .store import Store
