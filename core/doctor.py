@@ -265,6 +265,7 @@ def collect(config: IndexConfig, db_path: Path | None = None) -> dict:
             try:
                 stats = store.stats()
                 index["backend"] = store.vector_backend
+                index["sealed"] = bool(store.sealed)
             finally:
                 store.close()
             index.update({key: stats[key] for key in ("files", "chunks", "images", "ocr_images", "vectors")})
@@ -273,8 +274,6 @@ def collect(config: IndexConfig, db_path: Path | None = None) -> dict:
                 index["pack_bytes"] = pack.stat().st_size
         except Exception as exc:  # a broken db must not crash doctor
             index["error"] = f"{type(exc).__name__}: {exc}"
-        from . import vault as vault_mod
-        index["sealed"] = vault_mod.store_sealed(db_path)
         index["vault_key"] = (config.home / "vault.key").exists()
 
     return {

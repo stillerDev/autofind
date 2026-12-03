@@ -35,6 +35,7 @@ from collections import Counter
 import os
 import random
 import re
+import shutil
 import statistics
 import subprocess
 import sys
@@ -53,17 +54,46 @@ from core.store import Store  # noqa: E402
 
 OUT = ROOT / "local-reports"
 DB = Path(os.environ.get("AUTOFIND_DB", Path.home() / ".autofind" / "index.db"))
-RG_CANDIDATES = [
-    Path(r"C:\Users\h1ile\AppData\Local\Programs\Microsoft VS Code\resources\app\node_modules\@vscode\ripgrep\bin\rg.exe"),
-    Path(r"C:\Users\h1ile\AppData\Local\Programs\ZCode\resources\tools\ripgrep\rg.exe"),
-]
 READ_BUDGET = 4000  # bytes an agent reads to quote a snippet
 RG: Path | None = None
-ROOTS = [
-    Path(r"C:\Users\h1ile\Documents"),
-    Path(r"C:\Users\h1ile\Downloads"),
-    Path(r"C:\Users\h1ile\Desktop"),
-]
+
+
+def _home() -> Path:
+    """The current user's home, never a path baked into the source."""
+    return Path.home()
+
+
+def _local_appdata() -> Path:
+    """Local application data across Windows, macOS and Linux."""
+    return Path(os.environ.get("LOCALAPPDATA", _home() / "AppData" / "Local"))
+
+
+def rg_candidates() -> list[Path]:
+    """Where ripgrep may live, in priority order.
+
+    An explicit `AUTOFIND_RG` wins; then PATH; then the two bundled copies
+    that editors install under per-user local application data.
+    """
+    candidates: list[Path] = []
+    explicit = os.environ.get("AUTOFIND_RG")
+    if explicit:
+        candidates.append(Path(explicit))
+    on_path = shutil.which("rg")
+    if on_path:
+        candidates.append(Path(on_path))
+    local = _local_appdata()
+    candidates.extend(
+        [
+            local / "Programs" / "Microsoft VS Code" / "resources" / "app"
+            / "node_modules" / "@vscode" / "ripgrep" / "bin" / "rg.exe",
+            local / "Programs" / "ZCode" / "resources" / "tools" / "ripgrep" / "rg.exe",
+        ]
+    )
+    return candidates
+
+
+ROOTS = [_home() / name for name in ("Documents", "Downloads", "Desktop")]
+
 
 
 # --------------------------------------------------------------- measurement
@@ -75,7 +105,7 @@ def est_tokens(text: str) -> int:
 
 
 def _rg() -> Path | None:
-    for path in RG_CANDIDATES:
+    for path in rg_candidates():
         if path.exists():
             return path
     return None
