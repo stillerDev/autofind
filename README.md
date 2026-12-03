@@ -194,6 +194,19 @@ search costs 40 ms and ~330 tokens against ripgrep's 28 s and ~1050, a symbol
 body is 10-20× cheaper than the file that holds it, and `project_map` replaces
 a listing an agent would page through.
 
+Clients that support MCP prompts show three slash commands:
+
+| Command | What it does |
+|---|---|
+| `/find what:...` | Scripts guide → search → outline → one definition instead of shell grep |
+| `/explain-file path:...` | Outline first, then only the definitions that matter |
+| `/project-brief path:...` | Map at depth 2, then up to three entry points, under 200 words |
+
+The same facts are available as resources, attachable as context with no tool
+call: `autofind://guide`, `autofind://map/<path>` and
+`autofind://outline/<path>` (percent-encode the path). The handler negotiates
+`prompts` and `resources` on `initialize` alongside `tools`.
+
 Two transports, because the right one depends on the client:
 
 | Transport | Endpoint | When |

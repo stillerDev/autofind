@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import unquote
 
 from .__version__ import __version__
 from . import vault as vault_mod
@@ -182,6 +183,14 @@ def _missing_file_error(store: Store, path: str) -> dict:
                 found = " | ".join(by_name[item] for item in close)
                 return _error(
                     f"not in the index: {path}. Did you mean: {found} — pass one of these paths."
+                )
+            # No name is close enough, but a small folder is itself a useful
+            # answer: the path was probably right and only the filename wrong.
+            if 0 < len(siblings) <= 8:
+                found = " | ".join(by_name[item] for item in list(by_name)[:3])
+                return _error(
+                    f"not in the index: {path}. Files in that folder: {found} — "
+                    "pass one of these paths."
                 )
     rows = store.conn.execute(
         "SELECT path FROM files WHERE name = ? COLLATE NOCASE "
@@ -510,6 +519,116 @@ for _tool in TOOLS:
     _tool["annotations"] = dict(_ACTING.get(_tool["name"], _READ_ONLY))
 
 
+# Prompts are the human-facing entry point: a client renders them as
+# /find, /explain-file and /project-brief. The text is a script for the model
+# that receives the command, and its whole job is to steer it onto the cheap
+# chain instead of shell grep and whole-file reads.
+PROMPTS = [
+    {
+        "name": "find",
+        "description": "Find a file from a half-remembered description, name, topic or date.",
+        "arguments": [
+            {"name": "what", "description": "What the user remembers about the file.", "required": True},
+            {"name": "where", "description": "Optional folder to narrow the search to.", "required": False},
+        ],
+    },
+    {
+        "name": "explain-file",
+        "description": "Explain an indexed file by reading only the definitions that matter.",
+        "arguments": [
+            {"name": "path", "description": "Absolute path of the indexed file.", "required": True},
+        ],
+    },
+    {
+        "name": "project-brief",
+        "description": "Give a short architecture brief for an indexed project folder.",
+        "arguments": [
+            {"name": "path", "description": "Absolute path of the project folder.", "required": True},
+        ],
+    },
+]
+
+# Resources are the same answers, attachable as context without a tool call.
+# The static one is named; the two templated ones take a percent-encoded path
+# because Windows paths contain ':' and '\\', which are not legal URI segments.
+GUIDE_URI = "autofind://guide"
+MAP_PREFIX = "autofind://map/"
+OUTLINE_PREFIX = "autofind://outline/"
+RESOURCES = [{
+    "uri": GUIDE_URI,
+    "name": "AutoFind search guide",
+    "description": (
+        "Indexed folders, file kinds, date span and query grammar. Attach once "
+        "when working with this index — it prevents a wrong first query."
+    ),
+    "mimeType": "application/json",
+}]
+RESOURCE_TEMPLATES = [
+    {
+        "uriTemplate": "autofind://map/{path}",
+        "name": "Project map",
+        "description": "Folders with counts and entry points for an indexed folder.",
+        "mimeType": "application/json",
+    },
+    {
+        "uriTemplate": "autofind://outline/{path}",
+        "name": "File outline",
+        "description": "Definitions and line numbers in one indexed file.",
+        "mimeType": "application/json",
+    },
+]
+
+
+def _prompt_text(name: str, arguments: dict) -> str:
+    """The message a client sends to the model when the user runs /<name>."""
+    if name == "find":
+        what = str(arguments.get("what") or "")
+        where = str(arguments.get("where") or "")
+        scope = f" Limit the search to {where}." if where else ""
+        return (
+            f"Find the file the user is describing: {what}.{scope}\n"
+            "1. Call `guide` once if you have not yet in this session: it states "
+            "which folders are indexed and the query grammar.\n"
+            "2. Call `search` with the most distinctive words from the request. "
+            "Use `name:<fragment>` for a half-remembered filename, `in:<folder>` "
+            "to narrow, `modified:<7d` for 'recent', `type:` for a kind.\n"
+            "3. If the page is empty, follow the `hint` in the answer instead of "
+            "inventing another query shape. Use `next_cursor` for more pages.\n"
+            "4. Once the file is found, call `file_outline` for code or "
+            "`read_snippet` for a document, then `read_symbol` for one definition.\n"
+            "Do not use shell `find`/`grep` for this: the index answers in tens "
+            "of milliseconds and every answer is bounded."
+        )
+    if name == "explain-file":
+        path = str(arguments.get("path") or "")
+        return (
+            f"Explain what {path} does without reading the whole file.\n"
+            f"1. Call `file_outline` on {path} to get definitions with line numbers.\n"
+            "2. For the two or three definitions that matter, call `read_symbol` "
+            "with its name and path (or the line from `find_symbol`).\n"
+            "3. Use `read_snippet` only for the parts that are not code.\n"
+            "Answer with what those definitions do. Do not paste the file."
+        )
+    if name == "project-brief":
+        path = str(arguments.get("path") or "")
+        return (
+            f"Give a short architecture brief for {path}.\n"
+            f"1. Call `project_map` on {path} with depth 2: folder counts, "
+            "dominant kinds and entry points.\n"
+            "2. Call `file_outline` on at most three entry-point files.\n"
+            "3. Summarise what the project does, where the code lives and which "
+            "files to open first. Under 200 words; no file dumps."
+        )
+    raise ValueError(f"unknown prompt: {name}")
+
+
+def _bad_params(request_id, message: str) -> dict:
+    return {
+        "jsonrpc": "2.0", "id": request_id,
+        "error": {"code": -32602, "message": message},
+    }
+
+
 class McpServer:
     def __init__(self, db_path: Path, config: IndexConfig) -> None:
         self.db_path = Path(db_path)
@@ -557,7 +676,11 @@ class McpServer:
             version = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
             return self._result(request_id, {
                 "protocolVersion": version,
-                "capabilities": {"tools": {}},
+                "capabilities": {
+                    "tools": {},
+                    "prompts": {"listChanged": False},
+                    "resources": {"subscribe": False, "listChanged": False},
+                },
                 "serverInfo": {"name": SERVER_NAME, "version": _version()},
                 "instructions": (
                     "Local file index for this machine. Prefer these tools over shell "
@@ -581,6 +704,16 @@ class McpServer:
             return self._result(request_id, {"tools": TOOLS})
         if method == "tools/call":
             return self._result(request_id, self._call(params))
+        if method == "prompts/list":
+            return self._result(request_id, {"prompts": PROMPTS})
+        if method == "prompts/get":
+            return self._prompt(request_id, params)
+        if method == "resources/list":
+            return self._result(request_id, {"resources": RESOURCES})
+        if method == "resources/templates/list":
+            return self._result(request_id, {"resourceTemplates": RESOURCE_TEMPLATES})
+        if method == "resources/read":
+            return self._resource(request_id, params)
         if request_id is None:
             return None
         return {
@@ -592,6 +725,52 @@ class McpServer:
     @staticmethod
     def _result(request_id, result) -> dict:
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+    # ------------------------------------------------------------- prompts
+
+    def _prompt(self, request_id, params: dict) -> dict:
+        name = str(params.get("name") or "")
+        definition = next((item for item in PROMPTS if item["name"] == name), None)
+        if definition is None:
+            return _bad_params(request_id, f"unknown prompt: {name}")
+        arguments = params.get("arguments") or {}
+        if not isinstance(arguments, dict):
+            return _bad_params(request_id, "prompt arguments must be an object")
+        missing = [item["name"] for item in definition["arguments"]
+                   if item.get("required") and not str(arguments.get(item["name"]) or "").strip()]
+        if missing:
+            return _bad_params(request_id, f"missing prompt argument: {', '.join(missing)}")
+        try:
+            text = _prompt_text(name, arguments)
+        except ValueError as exc:
+            return _bad_params(request_id, str(exc))
+        return self._result(request_id, {
+            "description": definition["description"],
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+        })
+
+    # ----------------------------------------------------------- resources
+
+    def _resource(self, request_id, params: dict) -> dict:
+        uri = str(params.get("uri") or "")
+        if uri == GUIDE_URI:
+            result = self._guide({})
+        elif uri.startswith(MAP_PREFIX) or uri.startswith(OUTLINE_PREFIX):
+            path = unquote(uri.split("/", 3)[-1])
+            if not path:
+                return _bad_params(request_id, f"empty path in resource URI: {uri}")
+            if uri.startswith(MAP_PREFIX):
+                result = self._project_map({"path": path, "depth": 2})
+            else:
+                result = self._file_outline({"path": path})
+        else:
+            return _bad_params(request_id, f"unknown resource: {uri}")
+        text = result["content"][0]["text"]
+        if result.get("isError"):
+            return _bad_params(request_id, text)
+        return self._result(request_id, {
+            "contents": [{"uri": uri, "mimeType": "application/json", "text": text}],
+        })
 
     # ---------------------------------------------------------------- tools
 
@@ -943,12 +1122,17 @@ class McpServer:
         limit = max(5, min(int(arguments.get("max_entries") or 30), 100))
         store = self._open()
 
-        prefix = root + os.sep
+        prefix = root.rstrip("\\/") + os.sep
+        # A prefix comparison, not LIKE: the old pattern escaped `_` and `%`
+        # but did not declare ESCAPE, so a folder with an underscore in its
+        # name silently produced an empty map. Backslashes need no escaping
+        # when nothing is treated as a wildcard.
         rows = store.conn.execute(
             "SELECT d.path AS dir, f.kind AS kind, COUNT(*) AS n, SUM(f.size) AS bytes "
             "FROM files f JOIN dirs d ON d.dir_id = f.dir_id "
-            "WHERE d.path = ? OR d.path LIKE ? GROUP BY d.dir_id, f.kind",
-            (root, prefix.replace("_", "\\_").replace("%", "\\%") + "%"),
+            "WHERE d.path = ? COLLATE NOCASE "
+            "OR substr(d.path, 1, ?) = ? COLLATE NOCASE GROUP BY d.dir_id, f.kind",
+            (root, len(prefix), prefix),
         ).fetchall()
 
         buckets: dict[str, dict] = {}
