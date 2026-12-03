@@ -9,6 +9,7 @@ budget decision, not a style one. This file pins the decisions:
   * a snippet appears only when the query matched *inside* the file, because
     a file that matched by name has no match to show, and the file head is not
     an answer;
+  * identical boilerplate is shown once and repeated hits carry `same_as`;
   * a page is five hits — five good ones beat ten mediocre ones, and the cursor
     costs 40 ms;
   * a snippet is one line of ~90 characters.
@@ -70,8 +71,15 @@ class PayloadBudgetTests(unittest.TestCase):
         hits = self._search("бюджет")["hits"]
         self.assertTrue(hits)
         for hit in hits:
-            self.assertEqual(set(hit), {"path", "modified", "snippet"}, hit)
-            self.assertIn("бюджет", hit["snippet"].lower())
+            self.assertLessEqual(set(hit), {"path", "modified", "snippet", "same_as"}, hit)
+            self.assertIn("modified", hit)
+            self.assertIn("path", hit)
+            self.assertFalse("snippet" in hit and "same_as" in hit, hit)
+        # Identical boilerplate is paid for once; the other hits point at it.
+        self.assertTrue(any("snippet" in hit for hit in hits))
+        for hit in hits:
+            if "snippet" in hit:
+                self.assertIn("бюджет", hit["snippet"].lower())
 
     def test_a_name_only_hit_carries_no_snippet(self):
         hits = self._search("scan_00")["hits"]
@@ -90,7 +98,10 @@ class PayloadBudgetTests(unittest.TestCase):
     def test_a_snippet_is_one_bounded_line(self):
         hits = self._search("бюджет")["hits"]
         for hit in hits:
-            snippet = hit["snippet"]
+            snippet = hit.get("snippet")
+            if snippet is None:
+                self.assertIn("same_as", hit)  # repeated boilerplate
+                continue
             self.assertLessEqual(len(snippet), SNIPPET_CHARS + 1)  # the ellipsis
             self.assertNotIn("\n", snippet)
 

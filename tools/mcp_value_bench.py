@@ -385,6 +385,86 @@ def measure_operations(store: Store, server: McpServer, roots: list[str]) -> lis
     return rows
 
 
+def measure_chains(store: Store, server: McpServer, roots: list[str]) -> list[dict]:
+    """Savings inside the tool set itself, measured on the same real index.
+
+    These are not wins over grep: they are the difference between the old
+    three-call chain and the new one-call answer, a full file map and a folder
+    listing versus their compact replacements. Reporting them in the same
+    table as the grep comparison would flatter the number.
+    """
+    def tokens(name: str, arguments: dict) -> int:
+        result = server._call({"name": name, "arguments": arguments})
+        return est_tokens(result["content"][0]["text"])
+
+    rows: list[dict] = []
+
+    # 1. one answer instead of search + read.
+    for row in sample_rows(store, "f.kind IN ('code','text') AND f.size > 4000", 8, 17):
+        text = store.file_text(int(row["id"]))
+        token = pick_token(text, TOKEN_RE, STOP)
+        if not token:
+            continue
+        answer = tokens("answer", {"query": token})
+        searched = server._call({"name": "search", "arguments": {
+            "query": token, "dedupe": False}})
+        search_text = searched["content"][0]["text"]
+        data = json.loads(search_text)
+        if not data["hits"]:
+            continue
+        path = next((h["path"] for h in data["hits"]
+                     if h["path"].lower() == str(row["path"]).lower()), data["hits"][0]["path"])
+        window = tokens("read_snippet", {"path": path, "query": token})
+        rows.append({
+            "op": "answer",
+            "detail": token[:18],
+            "mcp_tokens": answer,
+            "old_tokens": est_tokens(search_text) + window,
+        })
+
+    # 2. folder brief instead of the full map.
+    for root in roots[:2]:
+        brief = tokens("project_map", {"path": root, "brief": True})
+        full = tokens("project_map", {"path": root})
+        rows.append({"op": "folder_brief", "detail": Path(root).name,
+                     "mcp_tokens": brief, "old_tokens": full})
+
+    # 3. dedupe: pick a real query where snippets actually repeat, instead of
+    #    reporting 1.00x on "config" and calling it a saving.
+    query = "config"
+    plain = deduped = collapsed = 0
+    for candidate in ("config", "license", "copyright", "import", "function", "def"):
+        wide = {"query": candidate, "page_size": 20}
+        before = server._call({"name": "search",
+                               "arguments": {**wide, "dedupe": False}})
+        after = server._call({"name": "search", "arguments": wide})
+        data = json.loads(after["content"][0]["text"])
+        plain = est_tokens(before["content"][0]["text"])
+        deduped = est_tokens(after["content"][0]["text"])
+        collapsed = int(data.get("snippets_collapsed", 0))
+        query = candidate
+        if collapsed:
+            break
+    rows.append({"op": "dedupe", "detail": f"{query} ({collapsed} collapsed)",
+                 "mcp_tokens": deduped, "old_tokens": plain})
+
+    # 4. short IDs: the first call pays for the map, the repeat does not.
+    #    Reporting only the first would be a strawman; only the second would
+    #    hide the cost. Both are shown.
+    server._path_to_id.clear()
+    server._id_to_path.clear()
+    server._seen_ids.clear()
+    query = "config"
+    plain = tokens("search", {"query": query, "page_size": 20})
+    first = tokens("search", {"query": query, "page_size": 20, "short_paths": True})
+    repeat = tokens("search", {"query": query, "page_size": 20, "short_paths": True})
+    rows.append({"op": "short_ids_first", "detail": query,
+                 "mcp_tokens": first, "old_tokens": plain})
+    rows.append({"op": "short_ids_repeat", "detail": query,
+                 "mcp_tokens": repeat, "old_tokens": plain})
+    return rows
+
+
 def mcp_answer(server: McpServer, task: dict, page_size: int = 10, pages: int = 2) -> dict:
     """What the agent pays, paging at most `pages` times like a real one."""
     total_ms = 0.0
@@ -638,6 +718,7 @@ def main() -> int:
     per_family = {f: summarise([r for r in scored if r["family"] == f]) for f in families}
     overall = summarise(scored)
     operations = measure_operations(store, server, roots)
+    chains = measure_chains(store, server, roots)
     cold = cold_start(DB)
 
     report = {
@@ -653,6 +734,7 @@ def main() -> int:
         "families": per_family,
         "excluded_ambiguous": len(rows) - len(scored),
         "operations": operations,
+        "chains": chains,
         "rows": rows,
     }
     out = Path(args.json)
@@ -790,6 +872,39 @@ def render(report: dict) -> list[str]:
             f"против {everything_mcp} с MCP: в {everything_base / max(everything_mcp, 1):.1f} раза "
             "меньше.**",
             "",
+        ]
+    chains = report.get("chains") or []
+    if chains:
+        lines += [
+            "## Экономия внутри самого набора инструментов",
+            "",
+            "Это не сравнение с grep, а разница между старой цепочкой вызовов и новой: "
+            "поиск плюс чтение против одного ответа, полная карта против краткой, "
+            "полные пути и повторный сниппет против коротких ID и одной копии.",
+            "",
+            "| Приём | Было | Стало | Экономия | Пример |",
+            "|---|---:|---:|---:|---|",
+        ]
+        by_chain: dict[str, list[dict]] = {}
+        for row in chains:
+            by_chain.setdefault(row["op"], []).append(row)
+        for op, group in by_chain.items():
+            old = sum(row["old_tokens"] for row in group)
+            new = sum(row["mcp_tokens"] for row in group)
+            lines.append(
+                f"| {op} | {old} | {new} | {pct(old, new)} | {group[0]['detail']} |"
+            )
+        lines += [
+            "",
+            "Короткие ID показывают обе стороны: первый вызов платит за карту и на "
+            "коротких путях может быть дороже, зато повторные вызовы тех же файлов "
+            "карту не повторяют. Свёртка сниппета даёт выгоду только там, где текст "
+            "действительно повторяется. Жёсткий бюджет не экономит токены сам по "
+            "себе — он не даёт вывалить лишнее и просит уточнить вопрос.",
+            "",
+        ]
+    if operations:
+        lines += [
             "## Почему агент это вообще вызовет",
             "",
             "Дешевизна ответа ничего не решает, если инструмент не зовут. Четыре вещи "
@@ -838,7 +953,9 @@ def render(report: dict) -> list[str]:
         "- **Что починил замер:** MCP вообще не работал на запечатанном индексе (ключ не "
         "подгружался в процесс клиента); составной идентификатор `shift_carry` тонул под "
         "файлами со словом `shift` (ранг 232 из 7524 — теперь 4 из 6); JSON печатался с "
-        "отступами, а хит нёс восемь полей вместо трёх.",
+        "отступами, а хит нёс восемь полей вместо трёх. Дальше добавились короткие ID "
+        "с картой один раз, свёртка повторного сниппета, краткая сводка папки, ответ "
+        "одним вызовом и жёсткий бюджет вместо вывала текста.",
     ]
     return lines
 

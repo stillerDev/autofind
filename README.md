@@ -167,12 +167,13 @@ python -m core.cli connect    # write the client config for you
 ```
 
 Tools: `guide` (what this index holds and how to query it), `search` (five
-hits per page, cursor for the rest), `read_snippet` (bounded window), `read_matches` (only the lines that match a query),
-`read_symbol` (a function body, not the file), `file_outline` (definitions with
-line numbers), `project_map` (folders and counts, not `ls -R`), `find_symbol`,
-`index_state`, `regex_search`, `similar_images`, `summarize_recent`. Read-only
-by construction — `open` and `tag` are the only tools that act, and only on
-paths already in the index.
+hits per page, cursor for the rest), `answer` (one call from question to a
+source line), `read_snippet` (bounded window), `read_matches` (only the lines
+that match a query), `read_symbol` (a function body, not the file),
+`file_outline` (definitions with line numbers), `project_map` (folders and
+counts, not `ls -R`), `find_symbol`, `index_state`, `regex_search`,
+`similar_images`, `summarize_recent`. Read-only by construction — `open` and
+`tag` are the only tools that act, and only on paths already in the index.
 
 Every tool carries MCP `annotations` (`readOnlyHint` on all but `open` and
 `tag`), so a client can auto-approve a search instead of asking the user
@@ -183,11 +184,13 @@ lists the others as `also_in`, and a page with no hits says which filter to
 drop.
 
 Every answer is bounded because the model pays for it by the token: a hit is
-`{path, modified, snippet}` with a one-line snippet that appears only when the
-query matched inside the file, and `read_symbol` answers a "what does this
-function do" question in ~300 tokens where reading the file costs thousands.
-`find_symbol` plus `read_symbol` is the pair an agent uses most: the first
-answers with file, line and the definition line, the second with the body.
+`{path, modified, snippet}` (or `{file, modified, snippet}` with
+`short_paths:true` plus a one-time `files` map), the snippet appears only when
+the query matched inside the file, and repeated boilerplate is shown once with
+`same_as` pointing at the first hit on the page. `max_chars` refuses to dump a
+long answer and asks for a narrower question. `answer` collapses search and
+read into one call; `project_map ... brief:true` names 3-5 definitions instead
+of listing files. `find_symbol` plus `read_symbol` remains the pair for code.
 
 Measured on a real 52k-file index (`tools/mcp_value_bench.py`): a content
 search costs 40 ms and ~330 tokens against ripgrep's 28 s and ~1050, a symbol
@@ -200,7 +203,7 @@ Clients that support MCP prompts show three slash commands:
 |---|---|
 | `/find what:...` | Scripts guide → search → matching lines/one definition instead of shell grep |
 | `/explain-file path:...` | Outline first, then only the definitions that matter |
-| `/project-brief path:...` | Map at depth 2, then up to three entry points, under 200 words |
+| `/project-brief path:...` | Brief map with 3-5 main definitions and where they live, under 200 words |
 
 The same facts are available as resources, attachable as context with no tool
 call: `autofind://guide`, `autofind://map/<path>` and

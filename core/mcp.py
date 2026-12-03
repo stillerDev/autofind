@@ -19,6 +19,7 @@ import re
 import sys
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -153,6 +154,67 @@ def _error(message: str) -> dict:
     return {"content": [{"type": "text", "text": message}], "isError": True}
 
 
+def _collapse_snippets(hits: list[dict]) -> int:
+    """Show one copy of repeated boilerplate and point the others at it.
+
+    A licence header sits after a different first line in every file, so
+    comparing whole snippets misses it. Six-word shingles find the shared run
+    wherever it appears; the first file keeps the text, the rest get a
+    `same_as` pointer. Returns how many snippets were collapsed.
+    """
+    shingle_sets = []
+    for hit in hits:
+        words = _WHITESPACE.sub(" ", hit.get("snippet") or "").strip().lower().split()
+        shingles = {tuple(words[index:index + 6]) for index in range(max(0, len(words) - 5))}
+        if len(words) >= 2:
+            shingles.add(tuple(words))
+        shingle_sets.append(shingles)
+    counts: Counter = Counter()
+    for shingles in shingle_sets:
+        counts.update(shingles)
+    repeated = {shingle for shingle, n in counts.items() if n > 1}
+    owner: dict[tuple, int] = {}
+    collapsed = 0
+    for index, (hit, shingles) in enumerate(zip(hits, shingle_sets)):
+        common = shingles & repeated
+        if not common or "snippet" not in hit:
+            continue
+        key = min(common)
+        if key in owner:
+            # An index into this page is cheaper than a full Windows path and
+            # unambiguous inside the answer the agent is already reading.
+            hit["same_as"] = owner[key]
+            del hit["snippet"]
+            collapsed += 1
+        else:
+            owner[key] = index
+    return collapsed
+
+
+def _too_long(payload, budget: int) -> bool:
+    return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":"))) > budget
+
+
+def _budget_reply(payload, budget: int) -> dict:
+    """A hard answer budget: ask for a narrower question instead of dumping.
+
+    Truncating a search page to an arbitrary character count leaves a partial
+    list the agent may mistake for the whole answer. Returning `need_narrower`
+    is honest and teaches the next query to carry a folder, name or date.
+    """
+    text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    if len(text) <= budget:
+        return _text(payload)
+    return _text({
+        "need_narrower": True,
+        "hint": (
+            f"answer is longer than {budget} characters — add a folder, "
+            "filename or date filter, or ask a narrower question."
+        ),
+        "preview": _snippet(text, min(200, max(60, budget // 3))),
+    })
+
+
 def _same_path(left: str, right: str) -> bool:
     """Windows paths differ by case and separator; the index stores one form."""
     return os.path.normcase(os.path.normpath(left)) == os.path.normcase(os.path.normpath(right))
@@ -248,7 +310,11 @@ TOOLS = [
             "(\"скриншоты за прошлую неделю\"). Returns up to 5 hits per page as "
             "{path, modified, snippet}: a snippet appears only when the query matched "
             "inside the file, and it is one line — call read_snippet for more. "
-            "Pass next_cursor for the next page."
+            "Pass next_cursor for the next page. short_paths:true returns f1/f2 "
+            "file IDs with a one-time `files` map; those IDs work as `path` "
+            "arguments. max_chars refuses to dump a page that is too long. Repeated "
+            "boilerplate is shown once; later hits carry `same_as` with the index "
+            "of the first hit on the page."
         ),
         "inputSchema": {
             "type": "object",
@@ -262,6 +328,44 @@ TOOLS = [
                 "sort": {
                     "type": "string", "enum": ["best", "newest", "oldest", "largest", "name"],
                     "description": "Result order. Default: best match.",
+                },
+                "short_paths": {
+                    "type": "boolean", "default": False,
+                    "description": "Use short file IDs and send a files map only for new IDs.",
+                },
+                "max_chars": {
+                    "type": "integer", "minimum": 300, "maximum": 8000,
+                    "description": "Ask for a narrower query instead of exceeding this size.",
+                },
+                "dedupe": {
+                    "type": "boolean", "default": True,
+                    "description": "Collapse repeated boilerplate snippets to one copy.",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "answer",
+        "description": (
+            "One call that searches, reads the matching lines and answers with "
+            "1-2 lines plus {path, line}. Use it for a fact, not for exploration: "
+            "it hides the intermediate search and read steps. If the answer will "
+            "not fit max_chars it asks for a narrower question instead of dumping "
+            "text. short_paths:true returns a f1/f2 ID and a one-time files map."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Question or search query."},
+                "max_chars": {
+                    "type": "integer", "minimum": 200, "maximum": 1200, "default": 600,
+                    "description": "Hard character budget for the whole answer.",
+                },
+                "short_paths": {
+                    "type": "boolean", "default": False,
+                    "description": "Use a short file ID instead of a full path.",
                 },
             },
             "required": ["query"],
@@ -407,7 +511,8 @@ TOOLS = [
             "Find where a function, class, struct, type or method is defined in indexed "
             "code, rather than where the name appears. Exact name first, then prefix, "
             "then substring. Answers with file, line and the definition line itself — "
-            "the cheapest way for an agent to jump to a definition without reading files."
+            "the cheapest way for an agent to jump to a definition without reading files. "
+            "short_paths:true returns f1/f2 IDs with a one-time `files` map."
         ),
         "inputSchema": {
             "type": "object",
@@ -418,6 +523,10 @@ TOOLS = [
                     "description": "Definitions per page.",
                 },
                 "cursor": {"type": "string", "description": "next_cursor from the previous page."},
+                "short_paths": {
+                    "type": "boolean", "default": False,
+                    "description": "Use short file IDs and send a files map only for new IDs.",
+                },
             },
             "required": ["name"],
             "additionalProperties": False,
@@ -456,8 +565,9 @@ TOOLS = [
         "name": "project_map",
         "description": (
             "A cheap map of a project folder: subdirectories with file counts, size and "
-            "dominant kinds, plus entry-point files at the root. Answers \"what is this "
-            "project\" without listing thousands of paths or reading any file."
+            "dominant kinds, plus entry-point files at the root. brief:true answers "
+            "with 3-5 main definitions and where they live instead of a listing. "
+            "Answers \"what is this project\" without reading any file."
         ),
         "inputSchema": {
             "type": "object",
@@ -466,6 +576,10 @@ TOOLS = [
                 "depth": {"type": "integer", "minimum": 1, "maximum": 3, "default": 1},
                 "max_entries": {
                     "type": "integer", "minimum": 5, "maximum": 100, "default": 30,
+                },
+                "brief": {
+                    "type": "boolean", "default": False,
+                    "description": "Return 3-5 main definitions instead of the full listing.",
                 },
             },
             "required": ["path"],
@@ -621,8 +735,10 @@ def _prompt_text(name: str, arguments: dict) -> str:
             "2. Call `search` with the most distinctive words from the request. "
             "Use `name:<fragment>` for a half-remembered filename, `in:<folder>` "
             "to narrow, `modified:<7d` for 'recent', `type:` for a kind.\n"
-            "3. If the page is empty, follow the `hint` in the answer instead of "
-            "inventing another query shape. Use `next_cursor` for more pages.\n"
+            "3. If the question is a single fact, call `answer` with the same words: "
+            "it searches, reads and answers in one step. Use `next_cursor` for "
+            "more pages; if a page is empty, follow its `hint` instead of "
+            "inventing another query shape.\n"
             "4. Once the file is found, call `file_outline` for code or "
             "`read_matches` for the lines that answer the question in a document; "
             "use `read_snippet` only when the surrounding context matters.\n"
@@ -643,8 +759,8 @@ def _prompt_text(name: str, arguments: dict) -> str:
         path = str(arguments.get("path") or "")
         return (
             f"Give a short architecture brief for {path}.\n"
-            f"1. Call `project_map` on {path} with depth 2: folder counts, "
-            "dominant kinds and entry points.\n"
+            f"1. Call `project_map` on {path} with brief:true and depth 2: the "
+            "main definitions and where they live, plus three folder counts.\n"
             "2. Call `file_outline` on at most three entry-point files.\n"
             "3. Summarise what the project does, where the code lives and which "
             "files to open first. Under 200 words; no file dumps."
@@ -664,6 +780,11 @@ class McpServer:
         self.db_path = Path(db_path)
         self.config = config
         self._store: Store | None = None
+        # Short file IDs live for the life of this server, which is one agent
+        # session. The map is sent only for IDs the agent has not seen yet.
+        self._path_to_id: dict[str, str] = {}
+        self._id_to_path: dict[str, str] = {}
+        self._seen_ids: set[str] = set()
         # stdio is single-threaded, but the HTTP MCP endpoint shares one
         # McpServer across request threads. Serialize tool calls so a single
         # Store is never used concurrently.
@@ -692,6 +813,22 @@ class McpServer:
             self._store.touch_check()
         return self._store
 
+    def _short_id(self, path: str, fresh: dict[str, str]) -> str:
+        """A stable f1/f2 token for one path; `fresh` collects first sightings."""
+        token = self._path_to_id.get(path)
+        if token is None:
+            token = f"f{len(self._path_to_id) + 1}"
+            self._path_to_id[path] = token
+            self._id_to_path[token] = path
+        if token not in self._seen_ids:
+            fresh[token] = path
+        return token
+
+    def _resolve_path(self, value) -> str:
+        """Accept either a full path or an f1/f2 token from an earlier answer."""
+        raw = _path_arg(value)
+        return self._id_to_path.get(raw, raw)
+
     def handle(self, request: dict) -> dict | None:
         with self._lock:
             return self._handle(request)
@@ -719,10 +856,13 @@ class McpServer:
                     "tens of seconds, and every answer is size-bounded on purpose.\n"
                     "Start with `guide` — it states which folders are indexed and the "
                     "query grammar. Then `search` (5 hits a page, pass next_cursor for "
-                    "more), `file_outline` (definitions in one file), `read_symbol` (one "
+                    "more), `answer` (one step from question to fact with a source line), "
+                    "`file_outline` (definitions in one file), `read_symbol` (one "
                     "definition body), `read_matches` (only the lines that match a query), "
                     "`read_snippet` (a bounded window). `find_symbol` "
-                    "locates a definition by name.\n"
+                    "locates a definition by name. Pass short_paths:true to replace long "
+                    "paths with f1/f2 IDs after a one-time map; IDs work as path arguments. "
+                    "A max_chars limit asks for a narrower question instead of dumping text.\n"
                     "All tools are read-only except `open` (launches a file in its app) "
                     "and `tag` (writes one tag)."
                 ),
@@ -810,6 +950,7 @@ class McpServer:
         arguments = params.get("arguments") or {}
         handlers = {
             "search": self._search,
+            "answer": self._answer,
             "read_snippet": self._read_snippet,
             "read_matches": self._read_matches,
             "index_state": self._index_state,
@@ -852,20 +993,25 @@ class McpServer:
             parsed=understand(query), usage=store.usage_map(), applied=applied,
         )
         next_offset = page.next_offset
+        short = bool(arguments.get("short_paths"))
+        fresh: dict[str, str] = {}
         hits = []
         for hit in page.hits:
-            row = {
-                "path": hit.path,
-                "modified": time.strftime("%Y-%m-%d", time.localtime(hit.mtime)),
-            }
             # Name, kind, size and score are all derivable from the path or
             # from the order; charging the model for them cost ~17% of every
             # response. The snippet stays because it is the answer, not metadata.
+            row = {
+                ("file" if short else "path"): (
+                    self._short_id(hit.path, fresh) if short else hit.path
+                ),
+                "modified": time.strftime("%Y-%m-%d", time.localtime(hit.mtime)),
+            }
             if CONTENT_CHANNELS.intersection(hit.channels):
                 snippet = _snippet(hit.snippet)
                 if snippet:
                     row["snippet"] = snippet
             hits.append(row)
+        collapsed = _collapse_snippets(hits) if arguments.get("dedupe") is not False else 0
         payload = {
             "query": query,
             # The label, not the raw token: for a dictionary hit the raw token is
@@ -876,6 +1022,10 @@ class McpServer:
             "next_cursor": _encode_cursor(next_offset) if next_offset is not None else None,
             "hits": hits,
         }
+        if collapsed:
+            payload["snippets_collapsed"] = collapsed
+        if fresh:
+            payload["files"] = fresh
         if not hits:
             # An empty page is the moment an agent gives up and reaches for
             # grep. Say which lever to pull instead: a filter it cannot see is
@@ -888,10 +1038,92 @@ class McpServer:
                 "nothing matched. Try fewer words, a shorter fragment, or call guide "
                 "to see which folders are indexed."
             )
+        cap = int(arguments.get("max_chars") or 0)
+        if cap >= 300:
+            # A refused answer must not consume the ID map: the next, narrower
+            # call still owes the agent those filenames.
+            return _budget_reply(payload, cap)
+        self._seen_ids.update(fresh)
+        return _text(payload)
+
+    def _answer(self, arguments: dict) -> dict:
+        """Search, read and answer in one bounded step.
+
+        A fact question normally costs an agent three calls and a page of
+        metadata. This returns the matching line with its source and hides the
+        intermediate steps; a question too large for the budget gets a request
+        to narrow it instead of a partial dump.
+        """
+        query = str(arguments.get("query") or "").strip()
+        if not query:
+            return _error("query is required")
+        budget = max(200, min(int(arguments.get("max_chars") or 600), 1200))
+        short = bool(arguments.get("short_paths"))
+        fresh: dict[str, str] = {}
+
+        store = self._open()
+        embedder = get_embedder("auto", self.config.model_dir)
+        query, applied = expand_aliases(store, query)
+        parsed = understand(query)
+        page = search_page(
+            store, embedder, query, limit=3, parsed=parsed,
+            usage=store.usage_map(), applied=applied,
+        )
+        if not page.hits:
+            self._seen_ids.update(fresh)
+            return _text({
+                "answer": None,
+                "hint": "nothing matched — try fewer words, a filename fragment, "
+                        "or call guide to see which folders are indexed.",
+            })
+
+        hit = page.hits[0]
+        words = [word for word in re.findall(r"\w+", (parsed.text or "").lower()) if len(word) > 2]
+        body = store.file_text(int(hit.file_id))
+        exact: list[tuple[int, str]] = []
+        partial: list[tuple[int, str]] = []
+        for number, raw in enumerate(body.splitlines(), 1):
+            lowered = raw.lower()
+            if not raw.strip():
+                continue
+            if words and all(word in lowered for word in words):
+                exact.append((number, raw))
+            elif words and any(word in lowered for word in words):
+                partial.append((number, raw))
+            if len(exact) >= 2:
+                break
+        chosen = exact[:2] or partial[:2]
+        source = {
+            ("file" if short else "path"): (
+                self._short_id(hit.path, fresh) if short else hit.path
+            ),
+            "line": chosen[0][0] if chosen else 1,
+        }
+        if not chosen:
+            self._seen_ids.update(fresh)
+            return _text({
+                "answer": _snippet(hit.snippet, 240) or hit.name,
+                "source": source,
+                "hint": "no single line matched all the words; read_snippet may help.",
+                **({"files": fresh} if fresh else {}),
+            })
+        answer = " ".join(
+            f"{number}: {_snippet(raw, 240)}" for number, raw in chosen
+        )
+        payload = {
+            "answer": answer,
+            "source": source,
+            "confidence": "high" if (len(page.hits) == 1 or
+                                     hit.score - page.hits[1].score > 0.15) else "low",
+            **({"files": fresh} if fresh else {}),
+        }
+        if _too_long(payload, budget):
+            return _budget_reply(payload, budget)
+        self._seen_ids.update(fresh)
         return _text(payload)
 
     def _read_snippet(self, arguments: dict) -> dict:
-        path = _path_arg(arguments.get("path"))
+        path = self._resolve_path(arguments.get("path"))
         query = str(arguments.get("query") or "")
         budget = min(int(arguments.get("max_chars") or SNIPPET_BUDGET), 8000)
         if not path:
@@ -928,7 +1160,7 @@ class McpServer:
         query has to appear on the same line, and identical lines — repeated
         headers, stack-trace noise — are counted once.
         """
-        path = _path_arg(arguments.get("path"))
+        path = self._resolve_path(arguments.get("path"))
         query = str(arguments.get("query") or "").strip()
         budget = max(100, min(int(arguments.get("max_chars") or MATCH_DEFAULT_CHARS), 4000))
         if not path or not query:
@@ -1006,19 +1238,26 @@ class McpServer:
         rows = store.find_symbols(name, offset + size + 1, offset=offset)
         window = rows[:size]
         next_offset = offset + size if len(rows) > size else None
+        short = bool(arguments.get("short_paths"))
+        fresh: dict[str, str] = {}
+        definitions = []
+        for row in window:
+            entry = {
+                "symbol": row["name"],
+                "kind": row["kind"],
+                "line": int(row["line"]),
+                ("file" if short else "path"): (
+                    self._short_id(str(row["path"]), fresh) if short else row["path"]
+                ),
+                "source": _snippet(row["text"], 110),
+            }
+            definitions.append(entry)
+        self._seen_ids.update(fresh)
         return _text({
             "name": name,
             "next_cursor": _encode_cursor(next_offset) if next_offset is not None else None,
-            "definitions": [
-                {
-                    "symbol": row["name"],
-                    "kind": row["kind"],
-                    "line": int(row["line"]),
-                    "path": row["path"],
-                    "source": _snippet(row["text"], 110),
-                }
-                for row in window
-            ],
+            "definitions": definitions,
+            **({"files": fresh} if fresh else {}),
         })
 
     def _read_symbol(self, arguments: dict) -> dict:
@@ -1031,7 +1270,7 @@ class McpServer:
         silently answering with whichever sorts first.
         """
         name = str(arguments.get("name") or "").strip()
-        path = _path_arg(arguments.get("path"))
+        path = self._resolve_path(arguments.get("path"))
         line = arguments.get("line")
         budget = max(200, min(int(arguments.get("max_chars") or 1200), 8000))
         if not name and not (path and line):
@@ -1156,10 +1395,15 @@ class McpServer:
             ],
             "examples": examples,
             "tips": [
-                "search first (5 hits a page, next_cursor for more); "
-                "read_snippet for a window; read_symbol for one definition.",
-                "A snippet appears only when the query matched inside the file. "
-                "For a filename, search the fragment and ignore the empty snippet.",
+                "For one fact call answer: it searches and reads in one step. "
+                "search gives 5 hits a page, next_cursor for more; "
+                "read_symbol reads one definition.",
+                "Pass short_paths:true to replace long paths with f1/f2 IDs after "
+                "a one-time map; pass those IDs as path arguments.",
+                "Pass brief:true to project_map for 3-5 entities in a folder. "
+                "max_chars refuses to dump an answer that is too long.",
+                "A snippet appears only when the query matched inside the file; "
+                "repeated boilerplate is shown once with same_as.",
             ],
         })
 
@@ -1170,7 +1414,7 @@ class McpServer:
         ask. The symbols table already holds the answer, so an agent can pick
         a definition and read only that.
         """
-        path = _path_arg(arguments.get("path"))
+        path = self._resolve_path(arguments.get("path"))
         if not path:
             return _error("path is required")
         limit = max(5, min(int(arguments.get("limit") or 60), 200))
@@ -1245,6 +1489,35 @@ class McpServer:
                 "kinds": [kind for kind, _ in kinds],
             })
 
+        if arguments.get("brief"):
+            # Three to five entities answer "what lives here" better than a
+            # file list. The same prefix comparison keeps folders with `_` or
+            # `%` in their names working.
+            entity_rows = store.conn.execute(
+                "SELECT s.name AS name, s.kind AS kind, MIN(s.line) AS line, "
+                "f.path AS path FROM symbols s JOIN files f ON f.id = s.file_id "
+                "WHERE f.path = ? COLLATE NOCASE "
+                "OR substr(f.path, 1, ?) = ? COLLATE NOCASE "
+                "GROUP BY lower(s.name) "
+                "ORDER BY COUNT(DISTINCT f.id) DESC, MIN(s.line) LIMIT 5",
+                (root, len(prefix), prefix),
+            ).fetchall()
+            entities = []
+            for row in entity_rows:
+                relative = str(row["path"])[len(root):].strip("\\/")
+                entities.append({
+                    "name": str(row["name"]),
+                    "kind": str(row["kind"]),
+                    "line": int(row["line"]),
+                    "file": relative or str(row["path"]),
+                })
+            return _text({
+                "root": root,
+                "entities": entities,
+                "dirs": dirs[:3],
+                "truncated": len(dirs) > 3,
+            })
+
         entries = store.conn.execute(
             "SELECT name, kind, size FROM files WHERE dir_id = "
             "(SELECT dir_id FROM dirs WHERE path = ?)",
@@ -1291,7 +1564,7 @@ class McpServer:
     def _similar_images(self, arguments: dict) -> dict:
         from .search import similar_images
 
-        path = _path_arg(arguments.get("path"))
+        path = self._resolve_path(arguments.get("path"))
         size = max(1, min(int(arguments.get("page_size") or 10), 30))
         offset = _decode_cursor(arguments.get("cursor"))
         if not path:
@@ -1318,7 +1591,7 @@ class McpServer:
         """Acting tool: only on a path that is actually in the index."""
         from .launcher import open_target
 
-        path = _path_arg(arguments.get("path"))
+        path = self._resolve_path(arguments.get("path"))
         if not path:
             return _error("path is required")
         store = self._open()
@@ -1328,7 +1601,7 @@ class McpServer:
 
     def _tag_file(self, arguments: dict) -> dict:
         """Write a tag through the same store the UI writes through."""
-        path = _path_arg(arguments.get("path"))
+        path = self._resolve_path(arguments.get("path"))
         tag = str(arguments.get("tag") or "").strip()
         if not path or not tag:
             return _error("path and tag are required")
