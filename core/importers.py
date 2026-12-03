@@ -21,7 +21,7 @@ from __future__ import annotations
 import csv
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .scanner import kind_for
@@ -29,6 +29,23 @@ from .scanner import kind_for
 # Windows FILETIME epoch is 1601-01-01; Unix is 1970-01-01. The difference
 # is 11 644 473 600 seconds.
 FILETIME_EPOCH_DELTA = 11_644_473_600
+
+# A config path typed by a user may land on a log or a database. Reading it
+# whole would stall the import, so new readers have a hard ceiling.
+MAX_CONFIG_BYTES = 4 * 1024 * 1024
+
+
+def _config_within_budget(path: Path, max_bytes: int = MAX_CONFIG_BYTES) -> bool:
+    try:
+        return path.stat().st_size <= max_bytes
+    except OSError:
+        return False
+
+
+def _read_text_bounded(path: Path, max_bytes: int = MAX_CONFIG_BYTES) -> str:
+    if not _config_within_budget(path, max_bytes):
+        return ""
+    return path.read_text(encoding="utf-8", errors="replace")
 
 PATH_RE = re.compile(r"^[a-zA-Z]:\\[^\"|<>?\*\r\n]+$")
 
@@ -157,6 +174,8 @@ class ImportedRules:
     source: str
     roots: list[str]
     exclusions: list[str]
+    # Saved queries are the real lock-in: retyping them is why people stay.
+    queries: list[str] = field(default_factory=list)
 
 
 def _clean_path(value: str) -> str:
@@ -291,8 +310,75 @@ def _read_copernic(path: Path) -> ImportedRules:
     return _read_json_roots(path, "copernic")
 
 
+def _read_docfetcher(path: Path) -> ImportedRules:
+    """DocFetcher properties: `root.folder`, exclusions and saved queries.
+
+    The format is plain Java properties and varies by version, so only keys
+    that say what they contain are trusted; everything else is ignored.
+    """
+    roots: list[str] = []
+    exclusions: list[str] = []
+    queries: list[str] = []
+    for line in _read_text_bounded(path).splitlines():
+        if not line.strip() or line.lstrip().startswith(("#", "!")):
+            continue
+        key, sep, value = line.partition("=")
+        if not sep:
+            continue
+        name = key.strip().lower()
+        text = value.strip().strip('"')
+        if not text:
+            continue
+        if "exclu" in name or "ignore" in name:
+            candidate = _clean_path(text)
+            if candidate:
+                exclusions.append(candidate)
+        elif "root" in name or "folder" in name:
+            candidate = _clean_path(text)
+            if candidate:
+                roots.append(candidate)
+        elif "query" in name or "search" in name:
+            if len(text) <= 200:
+                queries.append(text)
+    if not roots and _config_within_budget(path):
+        roots = _read_generic(path).roots
+    return ImportedRules("docfetcher", roots, exclusions, queries)
+
+
+def _read_agent_ransack(path: Path) -> ImportedRules:
+    """Agent Ransack exported searches: XML/INI text with `query=` fields."""
+    raw = _read_text_bounded(path)
+    queries = [
+        match.strip()
+        for match in re.findall(
+            r"(?:query|searchfor)\s*[=:]\s*[\"']?([^\"'\r\n<>]{1,200})",
+            raw,
+            re.IGNORECASE,
+        )
+        if match.strip()
+    ]
+    generic = _read_generic(path) if _config_within_budget(path) else ImportedRules("", [], [])
+    return ImportedRules("agentransack", generic.roots, [], queries)
+
+
+def import_queries(store, queries: list[str]) -> int:
+    """Copy saved queries into the personal layer; duplicates stay distinct."""
+    added = 0
+    for query in queries:
+        text = str(query).strip()
+        if not text:
+            continue
+        store.save_search(text)
+        added += 1
+    if added:
+        store.commit()
+    return added
+
+
 _RULE_READERS = {
     "everything": _read_everything,
+    "docfetcher": _read_docfetcher,
+    "agentransack": _read_agent_ransack,
     "recoll": _read_recoll,
     "anytxt": _read_anytxt,
     "kensaku": _read_kensaku,
@@ -303,6 +389,7 @@ _RULE_READERS = {
 # Every source named in plan 2.1. `auto` is not a source, it is detection.
 SOURCES = frozenset({
     "everything", "anytxt", "listary", "recoll", "kensaku", "copernic",
+    "docfetcher", "agentransack",
 })
 
 

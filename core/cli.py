@@ -329,7 +329,7 @@ def main(argv: list[str] | None = None) -> int:
     import_cmd.add_argument(
         "source", nargs="?", default="kensaku",
         choices=["kensaku", "list", "everything", "recoll", "anytxt",
-                 "listary", "copernic", "auto"],
+                 "listary", "copernic", "docfetcher", "agentransack", "auto"],
         help="kensaku: pins and searches; list: an EFU/plain file list; "
              "others: another tool's config as indexing rules",
     )
@@ -1949,13 +1949,14 @@ def _import_rules(args, config: IndexConfig) -> int:
     except FileNotFoundError as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    if not rules.roots and not rules.exclusions:
-        print(f"{args.source}: no folders recognised in {path}", file=sys.stderr)
+    if not rules.roots and not rules.exclusions and not rules.queries:
+        print(f"{args.source}: nothing recognised in {path}", file=sys.stderr)
         return 1
     if not args.write:
         if args.json:
             payload = {"source": rules.source, "roots": rules.roots,
-                       "exclusions": rules.exclusions, "write": False}
+                       "exclusions": rules.exclusions,
+                       "queries": rules.queries, "write": False}
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             print(f"{rules.source} rules from {path}")
@@ -1963,16 +1964,26 @@ def _import_rules(args, config: IndexConfig) -> int:
                 print(f"  + {root}")
             for item in rules.exclusions:
                 print(f"  - {item}")
+            for query in rules.queries:
+                print(f"  ? {query}")
             print("\nnothing written; add --write to keep it")
         return 0
-    from .importers import apply_rules
+    from .importers import apply_rules, import_queries
 
     saved = apply_rules(config.home, rules)
+    if rules.queries and config.db_path.exists():
+        store = _open_store(config, config.db_path, readonly=False)
+        try:
+            saved = saved | {"queries": import_queries(store, rules.queries)}
+        finally:
+            store.close()
     if args.json:
         print(json.dumps(saved | {"write": True}, ensure_ascii=False, indent=2))
         return 0
     print(f"merged {len(rules.roots)} root(s) and {len(rules.exclusions)} exclusion(s) "
           f"into index-rules.json; run `autofind index <root>` to fill them")
+    if rules.queries:
+        print(f"copied {saved.get('queries', 0)} saved search(es)")
 
 
 def _guess_tool_config(source: str) -> str | None:
@@ -1984,6 +1995,10 @@ def _guess_tool_config(source: str) -> str | None:
         "everything": [Path(appdata) / "Everything" / "Everything.ini"],
         "anytxt": [Path(appdata) / "AnyTXT" / "anytxt.ini",
                    Path(appdata) / "AnyTXT" / "config.ini"],
+        "docfetcher": [Path.home() / ".docfetcher" / "docfetcher.conf",
+                       Path(appdata) / "DocFetcher" / "docfetcher.properties"],
+        "agentransack": [Path(appdata) / "Mythicsoft" / "Agent Ransack" / "searches.xml",
+                         Path(appdata) / "Mythicsoft" / "Agent Ransack" / "settings.ini"],
     }
     for candidate in candidates.get(source, []):
         if candidate and candidate.exists():

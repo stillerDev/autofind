@@ -464,6 +464,22 @@ autofind import kensaku --write      # copy pins, saved searches, dictionary
 autofind import kensaku "C:\Users\you\AppData\Roaming\kensaku"
 ```
 
+Configs from other tools become indexing rules, and their saved queries come
+along when the format exposes them:
+
+```bash
+autofind import everything ~/.config/Everything/Everything.ini --write
+autofind import recoll ~/.recoll/recoll.conf --write
+autofind import docfetcher ~/.docfetcher/docfetcher.conf --write
+autofind import agentransack "%APPDATA%\Mythicsoft\Agent Ransack\searches.xml" --write
+autofind import auto <config-file>            # generic path and query lifter
+```
+
+The DocFetcher and Agent Ransack readers are best-effort by design: they lift
+roots, exclusions and `query=` values from text/XML rather than promise a
+private schema that can change between versions. Everything else stays read-only
+until `--write`.
+
 The reader does not assume a schema. kensaku is a Tauri app, so its store is one
 of a handful of known places and one of two shapes, JSON or SQLite; the reader
 walks whatever it finds and recognises pins, queries and aliases by name. A pin

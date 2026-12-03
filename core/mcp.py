@@ -373,6 +373,50 @@ TOOLS = [
         },
     },
     {
+        "name": "batch",
+        "description": (
+            "Answer several fact questions in one call. Up to five queries; "
+            "each answer carries its own source line. Cheaper than five "
+            "separate calls because the model loads the tool result once."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "queries": {
+                    "type": "array", "items": {"type": "string"},
+                    "minItems": 1, "maxItems": 5,
+                    "description": "Questions to answer in this batch.",
+                },
+                "max_chars": {
+                    "type": "integer", "minimum": 200, "maximum": 4000, "default": 1200,
+                    "description": "Hard character budget for the whole batch.",
+                },
+            },
+            "required": ["queries"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "filter_results",
+        "description": (
+            "Narrow the last search page by a second query, reading only those "
+            "files. No new search of the whole index and no second page of "
+            "metadata. Call search first; short file IDs are accepted."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Words that must all appear in the file."},
+                "max_chars": {
+                    "type": "integer", "minimum": 200, "maximum": 4000, "default": 900,
+                    "description": "Hard character budget for the answer.",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "read_snippet",
         "description": (
             "Read a bounded snippet from an indexed file, centred on the first match "
@@ -736,9 +780,11 @@ def _prompt_text(name: str, arguments: dict) -> str:
             "Use `name:<fragment>` for a half-remembered filename, `in:<folder>` "
             "to narrow, `modified:<7d` for 'recent', `type:` for a kind.\n"
             "3. If the question is a single fact, call `answer` with the same words: "
-            "it searches, reads and answers in one step. Use `next_cursor` for "
-            "more pages; if a page is empty, follow its `hint` instead of "
-            "inventing another query shape.\n"
+            "it searches, reads and answers in one step. For several facts use "
+            "`batch` (up to five questions in one call); to narrow the page you "
+            "already have, use `filter_results` instead of searching again. "
+            "Use `next_cursor` for more pages; if a page is empty, follow its "
+            "`hint` instead of inventing another query shape.\n"
             "4. Once the file is found, call `file_outline` for code or "
             "`read_matches` for the lines that answer the question in a document; "
             "use `read_snippet` only when the surrounding context matters.\n"
@@ -785,6 +831,9 @@ class McpServer:
         self._path_to_id: dict[str, str] = {}
         self._id_to_path: dict[str, str] = {}
         self._seen_ids: set[str] = set()
+        # Paths from the most recent search page, for filter_results. Kept in
+        # memory only; a restart simply asks the agent to search again.
+        self._last_paths: list[str] = []
         # stdio is single-threaded, but the HTTP MCP endpoint shares one
         # McpServer across request threads. Serialize tool calls so a single
         # Store is never used concurrently.
@@ -951,6 +1000,8 @@ class McpServer:
         handlers = {
             "search": self._search,
             "answer": self._answer,
+            "batch": self._batch,
+            "filter_results": self._filter_results,
             "read_snippet": self._read_snippet,
             "read_matches": self._read_matches,
             "index_state": self._index_state,
@@ -1011,6 +1062,9 @@ class McpServer:
                 if snippet:
                     row["snippet"] = snippet
             hits.append(row)
+        # Keep the real paths, not the short IDs the agent saw: filter_results
+        # resolves both forms through _resolve_path anyway.
+        self._last_paths = [hit.path for hit in page.hits]
         collapsed = _collapse_snippets(hits) if arguments.get("dedupe") is not False else 0
         payload = {
             "query": query,
@@ -1120,6 +1174,63 @@ class McpServer:
         if _too_long(payload, budget):
             return _budget_reply(payload, budget)
         self._seen_ids.update(fresh)
+        return _text(payload)
+
+    def _batch(self, arguments: dict) -> dict:
+        """Several fact questions in one tool result.
+
+        Each answer reuses `_answer`, so the hard budget and the source-line
+        shape stay identical; the saving is one context load instead of five.
+        """
+        queries = arguments.get("queries")
+        if not isinstance(queries, list) or not 1 <= len(queries) <= 5:
+            return _text({"hint": "batch accepts between one and five queries"})
+        cap = max(200, min(int(arguments.get("max_chars") or 1200), 4000))
+        answers: list[dict] = []
+        for raw in queries:
+            query = str(raw).strip()
+            result = self._answer({"query": query, "max_chars": min(cap, 1200)})
+            try:
+                payload = json.loads(result["content"][0]["text"])
+            except (KeyError, TypeError, ValueError):
+                payload = {"answer": None, "hint": "query could not be answered"}
+            # Order matches `queries`; repeating the question in every answer
+            # cost more tokens than the second tool call it was saving.
+            answers.append(payload)
+        payload = {"answers": answers}
+        if _too_long(payload, cap):
+            return _budget_reply(payload, cap)
+        return _text(payload)
+
+    def _filter_results(self, arguments: dict) -> dict:
+        """Keep only files from the last page that contain every query word."""
+        query = str(arguments.get("query") or "").strip()
+        if not query:
+            return _error("query is required")
+        if not self._last_paths:
+            return _text({
+                "paths": [],
+                "hint": "call search first — there is no page to filter yet",
+            })
+        words = [word for word in re.findall(r"\w+", query.lower()) if len(word) > 2]
+        store = self._open()
+        kept: list[str] = []
+        for raw in self._last_paths[:MAX_PAGE]:
+            path = self._resolve_path(raw)
+            if path is None:
+                continue
+            row = store.get_file(path)
+            if row is None:
+                continue
+            body = store.file_text(int(row["id"])).lower()
+            if words and all(word in body for word in words):
+                kept.append(path)
+        payload = {"paths": kept, "checked": min(len(self._last_paths), MAX_PAGE)}
+        if not kept:
+            payload["hint"] = "nothing on the last page contains all those words"
+        cap = max(200, min(int(arguments.get("max_chars") or 900), 4000))
+        if _too_long(payload, cap):
+            return _budget_reply(payload, cap)
         return _text(payload)
 
     def _read_snippet(self, arguments: dict) -> dict:
