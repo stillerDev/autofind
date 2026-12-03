@@ -31,7 +31,10 @@ MAX_TEXT_FIELD_CHARS = 200         # bounds snippets stored in logs and result r
 # 335 MB, and a one-shot CLI starts in ~280 ms instead of ~930 ms. The
 # higher-quality static-e5 channel is still available with
 # `AUTOFIND_EMBEDDER=auto` (server) or `--embedder auto` (CLI).
-os.environ.setdefault("AUTOFIND_EMBEDDER", "hashing")
+# This was a hidden `os.environ.setdefault` at import time: importing config
+# mutated the whole process and made tests depend on import order. Keep the
+# same default as an explicit constant instead.
+DEFAULT_TEXT_EMBEDDER = "hashing"
 
 EXCLUDED_DIRS = frozenset(
     {

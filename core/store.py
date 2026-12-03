@@ -1386,6 +1386,9 @@ class Store:
                 # to migrate it, otherwise every `usage` or `char_mask` query fails.
                 # It costs one short writable connection, once, after an upgrade.
                 self._migrate_externally()
+            # Readers used to skip this check: a query embedder from another
+            # model silently produced vectors in the wrong space.
+            self._check_embedder(embedder, dim)
             self._vec_backend = self._setup_vectors(dim, writable=False)
         self._fts_delete = self._meta_flag("fts_delete", True)
         self.conn.commit()
@@ -1458,6 +1461,8 @@ class Store:
     def _check_embedder(self, embedder: str, dim: int) -> None:
         stored = self.get_meta("embedder")
         if stored is None:
+            if self.readonly:
+                return  # an old index has no marker; a reader must not write one
             self.set_meta("embedder", embedder)
             self.set_meta("dim", str(dim))
         elif stored != embedder:

@@ -20,6 +20,7 @@ from pathlib import Path
 _EMBEDDER_CACHE: dict[tuple[str, str], object] = {}
 _EMBEDDER_LOCK = threading.Lock()
 
+from ..config import DEFAULT_TEXT_EMBEDDER
 from .hashing import HashingEmbedder
 from .onnx_e5 import EmbedderUnavailable, OnnxE5
 from .static import StaticEmbedder, StaticUnavailable
@@ -57,8 +58,8 @@ def get_embedder(prefer: str = "auto", model_dir: str | Path | None = None):
     # back for whoever wants the last bit of relevance.
     # Explicit override for deployments that trade a notch of relevance for a
     # smaller resident set (the hashing embedder loads no 96 MB model).
-    if prefer == "auto":
-        prefer = os.environ.get("AUTOFIND_EMBEDDER") or prefer
+    if prefer == "auto" or prefer is None:
+        prefer = os.environ.get("AUTOFIND_EMBEDDER") or DEFAULT_TEXT_EMBEDDER
     key = (prefer, str(model_dir) if model_dir is not None else "")
     cached = _EMBEDDER_CACHE.get(key)
     if cached is not None:
