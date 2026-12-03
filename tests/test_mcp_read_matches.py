@@ -1,0 +1,124 @@
+"""Reading only the matching lines of a document, not a window around one hit.
+
+`read_snippet` centres a 1200-character window on the first match. When a
+document is 80 KB and the answer is in four lines scattered through it, the
+agent pays for ~1100 characters of neighbours and still misses the other
+three. `read_matches` returns just those four lines with their numbers.
+"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from core import store as store_mod
+from core.config import IndexConfig
+from core.embed import HashingEmbedder
+from core.indexer import run_index
+from core.mcp import McpServer
+from core.store import Store
+
+BOILERPLATE = "This page is part of the Acme handbook. " * 20
+
+
+def document() -> str:
+    lines = []
+    for index in range(80):
+        lines.append(f"Section {index}: routine notes. {BOILERPLATE[:120]}")
+        if index == 12:
+            lines.append("Q3 budget approved: 42000 for the migration")
+        if index == 47:
+            lines.append("Q3 budget revised: 45500 after vendor discount")
+        if index == 71:
+            lines.append("Q3 budget closed at 45100")
+    return "\n".join(lines) + "\n"
+
+
+class ReadMatchesTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        base = Path(cls.tmp.name)
+        cls.root = base / "docs"
+        cls.root.mkdir()
+        cls.path = cls.root / "handbook.txt"
+        cls.path.write_text(document(), encoding="utf-8")
+        cls.config = IndexConfig(home=base / "home")
+        embedder = HashingEmbedder()
+        cls.db = base / "index.db"
+        store = Store(cls.db, embedder.name, embedder.dim)
+        run_index([cls.root], cls.config, store, embedder)
+        store.close()
+        cls.server = McpServer(cls.db, cls.config)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.close()
+        for key in ("index", "key", "fp", "building_fp", "stale_fp"):
+            store_mod._BM25[key] = None
+        cls.tmp.cleanup()
+
+    def _result(self, name: str, arguments: dict) -> dict:
+        return self.server.handle({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        })["result"]
+
+    def _call(self, name: str, arguments: dict) -> dict:
+        return json.loads(self._result(name, arguments)["content"][0]["text"])
+
+    def test_returns_only_the_matching_lines_with_numbers(self):
+        payload = self._call("read_matches", {"path": str(self.path), "query": "budget approved"})
+        self.assertEqual(payload["matches"], 1)
+        self.assertEqual(len(payload["lines"]), 1)
+        line = payload["lines"][0]
+        self.assertIn("42000", line["text"])
+        self.assertIn("Q3", line["text"])
+        self.assertEqual(line["n"], 14)
+
+    def test_all_words_must_match_the_same_line(self):
+        payload = self._call(
+            "read_matches", {"path": str(self.path), "query": "budget nonexistent"})
+        self.assertEqual(payload["matches"], 0)
+        self.assertIn("hint", payload)
+
+    def test_repeated_matches_are_collected_not_reduced_to_the_first_window(self):
+        payload = self._call("read_matches", {"path": str(self.path), "query": "budget"})
+        self.assertEqual(payload["matches"], 3)
+        self.assertEqual([line["n"] for line in payload["lines"]], [14, 50, 75])
+
+    def test_a_token_budget_caps_the_answer(self):
+        payload = self._call("read_matches", {
+            "path": str(self.path), "query": "budget", "max_chars": 100,
+        })
+        self.assertLess(len(payload["lines"]), 3)
+        self.assertTrue(payload["truncated"])
+        self.assertEqual(payload["matches"], 3)
+
+    def test_it_costs_less_than_a_window_and_far_less_than_the_file(self):
+        matches = self._result("read_matches", {
+            "path": str(self.path), "query": "budget"})["content"][0]["text"]
+        window = self._result("read_snippet", {
+            "path": str(self.path), "query": "budget"})["content"][0]["text"]
+        whole = self.path.read_text(encoding="utf-8")
+        self.assertLess(len(matches), len(window) // 2)
+        self.assertLess(len(matches), len(whole) // 20)
+
+    def test_forward_slash_paths_and_missing_file_signposts_work(self):
+        payload = self._call("read_matches", {
+            "path": str(self.path).replace("\\", "/"), "query": "budget"})
+        self.assertEqual(payload["matches"], 3)
+        text = self._result("read_matches", {
+            "path": str(self.root / "missing.txt"), "query": "budget",
+        })["content"][0]["text"]
+        self.assertIn("handbook.txt", text)
+
+    def test_empty_query_is_rejected(self):
+        result = self._result("read_matches", {"path": str(self.path), "query": "  "})
+        self.assertTrue(result.get("isError"))
+
+
+if __name__ == "__main__":
+    unittest.main()

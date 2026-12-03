@@ -167,7 +167,7 @@ python -m core.cli connect    # write the client config for you
 ```
 
 Tools: `guide` (what this index holds and how to query it), `search` (five
-hits per page, cursor for the rest), `read_snippet` (bounded window),
+hits per page, cursor for the rest), `read_snippet` (bounded window), `read_matches` (only the lines that match a query),
 `read_symbol` (a function body, not the file), `file_outline` (definitions with
 line numbers), `project_map` (folders and counts, not `ls -R`), `find_symbol`,
 `index_state`, `regex_search`, `similar_images`, `summarize_recent`. Read-only
@@ -198,7 +198,7 @@ Clients that support MCP prompts show three slash commands:
 
 | Command | What it does |
 |---|---|
-| `/find what:...` | Scripts guide → search → outline → one definition instead of shell grep |
+| `/find what:...` | Scripts guide → search → matching lines/one definition instead of shell grep |
 | `/explain-file path:...` | Outline first, then only the definitions that matter |
 | `/project-brief path:...` | Map at depth 2, then up to three entry points, under 200 words |
 

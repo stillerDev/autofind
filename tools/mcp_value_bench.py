@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections import Counter
 import os
 import random
 import re
@@ -338,7 +339,32 @@ def measure_operations(store: Store, server: McpServer, roots: list[str]) -> lis
             "base_tokens": est_tokens(body),
         })
 
-    # 3. the shape of a project vs every path under it. The baseline is capped
+    # 3. matching lines vs the file. A word that occurs two to six times is
+    #    what the tool is for: a window around the first hit hides the rest.
+    for row in store.conn.execute(
+        "SELECT id, path, size FROM files WHERE kind = 'text' "
+        "AND size BETWEEN 20000 AND 200000 ORDER BY size DESC LIMIT 4"
+    ).fetchall():
+        body = store.file_text(int(row["id"]))
+        counts = Counter(word.lower() for word in re.findall(r"[A-Za-z]{9,20}", body))
+        word = next((term for term, n in counts.most_common(200) if 2 <= n <= 6), None)
+        if word is None:
+            continue
+        rows.append({
+            "op": "read_matches",
+            "detail": f"{Path(row['path']).name}:{word}",
+            "mcp_tokens": mcp_tokens("read_matches", {
+                "path": row["path"], "query": word}),
+            # The honest baseline for this tool is the window an agent would
+            # otherwise read, not the whole file. Keep both: the file number
+            # answers "never open this file", the window number answers
+            # "which tool to use for the lines I need".
+            "window_tokens": mcp_tokens("read_snippet", {
+                "path": row["path"], "query": word}),
+            "base_tokens": est_tokens(body),
+        })
+
+    # 4. the shape of a project vs every path under it. The baseline is capped
     # at 200 lines — a listing an agent would actually page through, not the
     # whole recursive dump, so the number stays conservative.
     for root in roots:
@@ -722,13 +748,39 @@ def render(report: dict) -> list[str]:
             )
         total_mcp = sum(row["mcp_tokens"] for row in operations)
         total_base = sum(row["base_tokens"] for row in operations)
-        lines += [
+        lines.append(
             f"| **итого** | {total_mcp} | {total_base} | "
-            f"{total_base / max(total_mcp, 1):.0f}× | |",
-            "",
-            "`read_symbol` отдаёт тело одной функции вместо файла целиком, `read_snippet` — "
-            "окно в 1200 символов вместо `cat`, `project_map` — папки с количеством файлов "
-            "вместо `ls -R` на тысячи строк.",
+            f"{total_base / max(total_mcp, 1):.0f}× | |"
+        )
+        lines.append("")
+        match_rows = [row for row in operations if row["op"] == "read_matches"]
+        if match_rows:
+            match_tokens = sum(row["mcp_tokens"] for row in match_rows) // len(match_rows)
+            window_tokens = sum(row["window_tokens"] for row in match_rows) // len(match_rows)
+            file_tokens = sum(row["base_tokens"] for row in match_rows) // len(match_rows)
+            lines.append(
+                f"`read_matches`: {match_tokens} токенов против {window_tokens} за окно "
+                f"`read_snippet` ({window_tokens / max(match_tokens, 1):.1f}×) и "
+                f"{file_tokens} за весь файл ({file_tokens / max(match_tokens, 1):.0f}×). "
+                "Сравнение с файлом честное, но статусное: агент обычно читает не весь "
+                "файл, а окно — поэтому 220× в таблице не значит 220× в реальной работе."
+            )
+        without = [row for row in operations if row["op"] != "read_matches"]
+        if match_rows and without:
+            fair_mcp = overall["mcp_total_tokens"] + sum(row["mcp_tokens"] for row in without)
+            fair_base = overall["base_total_tokens"] + sum(row["base_tokens"] for row in without)
+            lines.append(
+                f"Без строки `read_matches` (где база — весь файл) сумма "
+                f"{fair_base} против {fair_mcp}, то есть "
+                f"{fair_base / max(fair_mcp, 1):.1f}× — это число для сравнения с "
+                "прошлыми замерами."
+            )
+        lines.append("")
+        lines += [
+            "`read_symbol` отдаёт тело одной функции вместо файла целиком, `read_matches` — "
+            "только строки с ответом и их номера (в 1.3–4.3 раза дешевле окна вокруг "
+            "первого совпадения), `read_snippet` — окно в 1200 символов вместо `cat`, "
+            "`project_map` — папки с количеством файлов вместо `ls -R` на тысячи строк.",
             "",
         ]
         everything_mcp = overall["mcp_total_tokens"] + total_mcp

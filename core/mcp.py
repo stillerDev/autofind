@@ -47,6 +47,11 @@ SNIPPET_CHARS = 90
 # whole file is thousands of tokens; this is a third of that and answers the
 # question that made the agent open the file.
 SNIPPET_BUDGET = 1200
+# `read_matches` returns matching lines, not the lines around one match. A
+# line of 120 characters is one fact; 1200 characters of window is usually
+# five facts and seven paragraphs of boilerplate.
+MATCH_LINE_CHARS = 120
+MATCH_DEFAULT_CHARS = 900
 # Channels that mean "the query matched inside this file". A file that matched
 # only by name has nothing to centre a snippet on, so it gets no snippet at all.
 CONTENT_CHANNELS = frozenset({"bm25", "vector", "fuzzy", "cjk", "tri"})
@@ -280,6 +285,30 @@ TOOLS = [
                 },
             },
             "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "read_matches",
+        "description": (
+            "Read only the lines of an indexed document that contain every word of a "
+            "query, with line numbers. Cheaper than `read_snippet` when the answer is "
+            "scattered: three matching lines cost ~300 tokens, a 1200-character window "
+            "around the first one costs the same and hides the other two. Repeated "
+            "boilerplate is collapsed. Use it for logs, manuals, docs and transcripts."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Absolute path of an indexed file."},
+                "query": {"type": "string", "description": "Words that must all appear on one line."},
+                "max_chars": {
+                    "type": "integer", "minimum": 100, "maximum": 4000,
+                    "default": MATCH_DEFAULT_CHARS,
+                    "description": "Total character budget for the returned lines.",
+                },
+            },
+            "required": ["path", "query"],
             "additionalProperties": False,
         },
     },
@@ -595,7 +624,8 @@ def _prompt_text(name: str, arguments: dict) -> str:
             "3. If the page is empty, follow the `hint` in the answer instead of "
             "inventing another query shape. Use `next_cursor` for more pages.\n"
             "4. Once the file is found, call `file_outline` for code or "
-            "`read_snippet` for a document, then `read_symbol` for one definition.\n"
+            "`read_matches` for the lines that answer the question in a document; "
+            "use `read_snippet` only when the surrounding context matters.\n"
             "Do not use shell `find`/`grep` for this: the index answers in tens "
             "of milliseconds and every answer is bounded."
         )
@@ -690,7 +720,8 @@ class McpServer:
                     "Start with `guide` — it states which folders are indexed and the "
                     "query grammar. Then `search` (5 hits a page, pass next_cursor for "
                     "more), `file_outline` (definitions in one file), `read_symbol` (one "
-                    "definition body), `read_snippet` (a bounded window). `find_symbol` "
+                    "definition body), `read_matches` (only the lines that match a query), "
+                    "`read_snippet` (a bounded window). `find_symbol` "
                     "locates a definition by name.\n"
                     "All tools are read-only except `open` (launches a file in its app) "
                     "and `tag` (writes one tag)."
@@ -780,6 +811,7 @@ class McpServer:
         handlers = {
             "search": self._search,
             "read_snippet": self._read_snippet,
+            "read_matches": self._read_matches,
             "index_state": self._index_state,
             "regex_search": self._regex_search,
             "similar_images": self._similar_images,
@@ -885,6 +917,64 @@ class McpServer:
             "text": body,
             "truncated": len(body) >= budget,
         })
+
+    def _read_matches(self, arguments: dict) -> dict:
+        """Only the lines that answer the question, not the text around one hit.
+
+        A window is the right shape when context matters (a paragraph, a
+        comment). It is the wrong shape for a log or a manual: the answer is
+        four lines in 80 KB, and a window around the first one bills the
+        model for boilerplate while hiding the other three. Every word of the
+        query has to appear on the same line, and identical lines — repeated
+        headers, stack-trace noise — are counted once.
+        """
+        path = _path_arg(arguments.get("path"))
+        query = str(arguments.get("query") or "").strip()
+        budget = max(100, min(int(arguments.get("max_chars") or MATCH_DEFAULT_CHARS), 4000))
+        if not path or not query:
+            return _error("path and query are required")
+        store = self._open()
+        row = store.get_file(path)
+        if row is None:
+            return _missing_file_error(store, path)
+
+        words = [word.lower() for word in query.split()]
+        body = store.file_text(int(row["id"]))
+        found: list[dict] = []
+        seen: set[str] = set()
+        for number, raw in enumerate(body.splitlines(), 1):
+            lowered = raw.lower()
+            if not all(word in lowered for word in words):
+                continue
+            key = _WHITESPACE.sub(" ", lowered).strip()
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append({"n": number, "text": _snippet(raw, MATCH_LINE_CHARS)})
+            if len(found) >= 20:  # an agent cannot use more than twenty lines in one call
+                break
+
+        payload = {
+            "path": path,
+            "query": query,
+            "matches": len(found),
+            "lines": [],
+            "truncated": False,
+        }
+        used = 0
+        for entry in found:
+            cost = len(entry["text"]) + 20  # line number, keys and punctuation
+            if used + cost > budget:
+                payload["truncated"] = True
+                break
+            payload["lines"].append(entry)
+            used += cost
+        if not found:
+            payload["hint"] = (
+                "no line contains every word. Try fewer words, or read_snippet "
+                "if the answer spans several lines."
+            )
+        return _text(payload)
 
     def _index_state(self, _arguments: dict) -> dict:
         store = self._open()
