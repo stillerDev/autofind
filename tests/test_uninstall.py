@@ -6,7 +6,7 @@ import io
 import shutil
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -74,8 +74,9 @@ class UninstallTests(unittest.TestCase):
             config = IndexConfig(home=home)
             home.mkdir()
             (home / "index.db").write_bytes(b"x" * 100)
-            buffer = io.StringIO()
-            with redirect_stdout(buffer):
+            out = io.StringIO()
+            err = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
                 with mock.patch("core.autostart.disable", return_value=False), \
                         mock.patch("core.shortcut.remove", return_value=[]), \
                         mock.patch("shutil.rmtree", side_effect=OSError("locked")):
@@ -83,6 +84,9 @@ class UninstallTests(unittest.TestCase):
 
                     code = _cmd_uninstall(self._cli_args(True), config)
             self.assertEqual(code, 1)
+            # The error belongs on stderr; capturing it keeps the suite log
+            # free of an expected failure that looks like a real one.
+            self.assertIn("locked", err.getvalue())
 
 
 if __name__ == "__main__":

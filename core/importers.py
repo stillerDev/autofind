@@ -176,6 +176,9 @@ class ImportedRules:
     exclusions: list[str]
     # Saved queries are the real lock-in: retyping them is why people stay.
     queries: list[str] = field(default_factory=list)
+    # Bookmarked/pinned files. They become AutoFind pins when the file is in
+    # the index; paths pointing nowhere are ignored rather than invented.
+    bookmarks: list[str] = field(default_factory=list)
 
 
 def _clean_path(value: str) -> str:
@@ -310,6 +313,36 @@ def _read_copernic(path: Path) -> ImportedRules:
     return _read_json_roots(path, "copernic")
 
 
+def _looks_like_path(value: str) -> bool:
+    """A bookmark is a path, not a search phrase or a UI label."""
+    text = value.strip().strip('"\'')
+    if not text or len(text) > 600:
+        return False
+    return bool(
+        re.match(r"^[A-Za-z]:[\\/]", text)
+        or text.startswith(("/", "\\\\"))
+        or (text.count("\\") + text.count("/")) >= 2
+    )
+
+
+def _add_bookmark(bookmarks: list[str], value: str) -> None:
+    candidate = _clean_path(value)
+    if candidate and _looks_like_path(candidate) and candidate not in bookmarks:
+        bookmarks.append(candidate)
+
+
+def _read_bookmark_attributes(raw: str) -> list[str]:
+    """XML/INI attributes such as ``<favorite path="C:\\Users\\..." />``."""
+    found: list[str] = []
+    for match in re.findall(
+        r"(?:bookmark|favorite|pinned)[^>\r\n]{0,80}?"
+        r"(?:path|file|location|target)\s*=\s*[\"']([^\"']{1,600})[\"']",
+        raw, re.IGNORECASE,
+    ):
+        _add_bookmark(found, match)
+    return found
+
+
 def _read_docfetcher(path: Path) -> ImportedRules:
     """DocFetcher properties: `root.folder`, exclusions and saved queries.
 
@@ -319,7 +352,9 @@ def _read_docfetcher(path: Path) -> ImportedRules:
     roots: list[str] = []
     exclusions: list[str] = []
     queries: list[str] = []
-    for line in _read_text_bounded(path).splitlines():
+    bookmarks: list[str] = []
+    raw = _read_text_bounded(path)
+    for line in raw.splitlines():
         if not line.strip() or line.lstrip().startswith(("#", "!")):
             continue
         key, sep, value = line.partition("=")
@@ -329,7 +364,9 @@ def _read_docfetcher(path: Path) -> ImportedRules:
         text = value.strip().strip('"')
         if not text:
             continue
-        if "exclu" in name or "ignore" in name:
+        if "bookmark" in name or "favorite" in name or "pin" in name:
+            _add_bookmark(bookmarks, text)
+        elif "exclu" in name or "ignore" in name:
             candidate = _clean_path(text)
             if candidate:
                 exclusions.append(candidate)
@@ -340,9 +377,11 @@ def _read_docfetcher(path: Path) -> ImportedRules:
         elif "query" in name or "search" in name:
             if len(text) <= 200:
                 queries.append(text)
+    for candidate in _read_bookmark_attributes(raw):
+        _add_bookmark(bookmarks, candidate)
     if not roots and _config_within_budget(path):
         roots = _read_generic(path).roots
-    return ImportedRules("docfetcher", roots, exclusions, queries)
+    return ImportedRules("docfetcher", roots, exclusions, queries, bookmarks)
 
 
 def _read_agent_ransack(path: Path) -> ImportedRules:
@@ -357,8 +396,13 @@ def _read_agent_ransack(path: Path) -> ImportedRules:
         )
         if match.strip()
     ]
+    bookmarks = _read_bookmark_attributes(raw)
+    for line in raw.splitlines():
+        key, sep, value = line.partition("=")
+        if sep and any(word in key.lower() for word in ("bookmark", "favorite", "pin")):
+            _add_bookmark(bookmarks, value)
     generic = _read_generic(path) if _config_within_budget(path) else ImportedRules("", [], [])
-    return ImportedRules("agentransack", generic.roots, [], queries)
+    return ImportedRules("agentransack", generic.roots, [], queries, bookmarks)
 
 
 def import_queries(store, queries: list[str]) -> int:
@@ -369,6 +413,24 @@ def import_queries(store, queries: list[str]) -> int:
         if not text:
             continue
         store.save_search(text)
+        added += 1
+    if added:
+        store.commit()
+    return added
+
+
+def import_bookmarks(store, paths: list[str]) -> int:
+    """Pin bookmarked files that exist in this index; ignore the rest.
+
+    A foreign bookmark is a path, not a promise that the file is indexed here.
+    Pinning only known files keeps the personal layer honest and avoids
+    creating a pin that points at nothing.
+    """
+    added = 0
+    for raw in paths:
+        row = store.get_file(str(raw).strip())
+        if row is None or store.set_pin(int(row["id"]), True) is False:
+            continue
         added += 1
     if added:
         store.commit()

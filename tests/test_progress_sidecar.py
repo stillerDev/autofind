@@ -33,10 +33,7 @@ def _corpus(tmp: str, count: int = 40) -> Path:
 def _drop_bm25_cache() -> None:
     """A reseal leaves the mapped sidecar reader in the process cache: the
     running server needs it until restart, a test must release the file."""
-    cached = store_mod._BM25.get("index")
-    if cached is not None and hasattr(cached, "close"):
-        cached.close()
-    store_mod._BM25["index"] = None
+    store_mod.clear_bm25_cache()
 
 
 class ProgressPhaseTests(unittest.TestCase):
@@ -120,9 +117,7 @@ class SidecarResealTests(unittest.TestCase):
                              f"the reseal must not fail the run: {stats.errors}")
             # a cold reader loads the refreshed sidecar and its fingerprint
             # matches the new corpus
-            store_mod._BM25["index"] = None
-            store_mod._BM25["key"] = None
-            store_mod._BM25["fp"] = None
+            store_mod.clear_bm25_cache()
             store = Store(db, embedder.name, embedder.dim, readonly=True)
             loaded = None
             try:
@@ -136,10 +131,7 @@ class SidecarResealTests(unittest.TestCase):
                 if loaded is not None:
                     loaded.close()
                 # the search just re-installed a mapped reader into the cache
-                cached = store_mod._BM25.get("index")
-                if cached is not None and hasattr(cached, "close"):
-                    cached.close()
-                store_mod._BM25["index"] = None
+                store_mod.clear_bm25_cache()
                 store.close()
                 reader_store.close()
                 vault_mod.install(None)

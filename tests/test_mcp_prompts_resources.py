@@ -54,8 +54,7 @@ class PromptResourceTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.server.close()
-        for key in ("index", "key", "fp", "building_fp", "stale_fp"):
-            store_mod._BM25[key] = None
+        store_mod.clear_bm25_cache()
         cls.tmp.cleanup()
 
     def _ask(self, method: str, params: dict | None = None) -> dict:

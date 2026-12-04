@@ -38,8 +38,7 @@ class CompoundIdentifierTests(unittest.TestCase):
         self.tmp = self._tmp.name
 
     def tearDown(self):
-        for key in ("index", "key", "fp", "building_fp", "stale_fp"):
-            store_mod._BM25[key] = None
+        store_mod.clear_bm25_cache()
         self._tmp.cleanup()
 
     def test_tokenize_keeps_the_whole_identifier(self):

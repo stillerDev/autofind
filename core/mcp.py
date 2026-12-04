@@ -220,6 +220,31 @@ def _same_path(left: str, right: str) -> bool:
     return os.path.normcase(os.path.normpath(left)) == os.path.normcase(os.path.normpath(right))
 
 
+def _shared_path_table(paths: list[str]) -> tuple[str | None, list[str]]:
+    """One path table for a batch, split into a common folder plus tails.
+
+    Five answers about one project otherwise pay for the same ``C:\\Users\\...``
+    prefix five times. A shared folder and bare file names cost a fraction of
+    that; a short or absent common folder is dropped rather than charged for.
+    """
+    unique = list(dict.fromkeys(paths))
+    if not unique:
+        return None, []
+    parts = [[part for part in re.split(r"[\\/]+", path) if part] for path in unique]
+    # The last component is a file name, never part of the shared folder.
+    limit = min(len(item) - 1 for item in parts)
+    common: list[str] = []
+    for index in range(max(0, limit)):
+        if len({item[index].lower() for item in parts}) != 1:
+            break
+        common.append(parts[0][index])
+    separator = "\\" if any("\\" in path for path in unique) else "/"
+    folder = separator.join(common)
+    if len(common) < 2 or len(folder) < 12:
+        return None, unique
+    return folder + separator, [separator.join(item[len(common):]) for item in parts]
+
+
 def _like(value: str) -> str:
     """A user string made safe for LIKE with ESCAPE '\\'."""
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -912,6 +937,10 @@ class McpServer:
                     "locates a definition by name. Pass short_paths:true to replace long "
                     "paths with f1/f2 IDs after a one-time map; IDs work as path arguments. "
                     "A max_chars limit asks for a narrower question instead of dumping text.\n"
+                    "When you have several fact questions, `batch` answers up to five in one "
+                    "call with one shared path table — that is cheaper in tokens than five "
+                    "`answer` calls. `filter_results` narrows the last search page by a word "
+                    "without searching the index again.\n"
                     "All tools are read-only except `open` (launches a file in its app) "
                     "and `tag` (writes one tag)."
                 ),
@@ -1179,25 +1208,42 @@ class McpServer:
     def _batch(self, arguments: dict) -> dict:
         """Several fact questions in one tool result.
 
-        Each answer reuses `_answer`, so the hard budget and the source-line
-        shape stay identical; the saving is one context load instead of five.
+        Each answer still comes from `_answer` (same search, same hard budget),
+        but the shared context is paid once: one folder prefix, one path table,
+        no repeated question, source object or confidence label in every row.
+        Rows are ``[answer, file index, line]``; a row with a null answer carries
+        a hint in the third slot. Order matches `queries`.
         """
         queries = arguments.get("queries")
         if not isinstance(queries, list) or not 1 <= len(queries) <= 5:
             return _text({"hint": "batch accepts between one and five queries"})
         cap = max(200, min(int(arguments.get("max_chars") or 1200), 4000))
-        answers: list[dict] = []
+        rows: list[list] = []
+        sources: list[str] = []
+        source_index: dict[str, int] = {}
         for raw in queries:
-            query = str(raw).strip()
-            result = self._answer({"query": query, "max_chars": min(cap, 1200)})
+            result = self._answer({"query": str(raw).strip(), "max_chars": min(cap, 1200)})
             try:
                 payload = json.loads(result["content"][0]["text"])
             except (KeyError, TypeError, ValueError):
-                payload = {"answer": None, "hint": "query could not be answered"}
-            # Order matches `queries`; repeating the question in every answer
-            # cost more tokens than the second tool call it was saving.
-            answers.append(payload)
-        payload = {"answers": answers}
+                payload = {}
+            answer = payload.get("answer")
+            source = payload.get("source") or {}
+            path = str(source.get("path") or "")
+            if answer and path:
+                key = os.path.normcase(os.path.normpath(path))
+                if key not in source_index:
+                    source_index[key] = len(sources)
+                    sources.append(path)
+                rows.append([answer, source_index[key], int(source.get("line") or 1)])
+            else:
+                rows.append([None, None, payload.get("hint") or "no answer"])
+        root, files = _shared_path_table(sources)
+        payload = {
+            "root": root,
+            "files": files,
+            "a": rows,
+        }
         if _too_long(payload, cap):
             return _budget_reply(payload, cap)
         return _text(payload)

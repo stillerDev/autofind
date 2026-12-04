@@ -880,6 +880,50 @@ class _NameCache:
 
 NAME_CACHE = _NameCache()
 
+# Above this many files the vectorised index costs more than it saves on a
+# cold start: measured at 1M rows it takes ~15 s and ~1.5 GB to build, while
+# the SQL-backed scan answers the same query in ~170 ms. The app server keeps
+# the index once it exists on disk; it just never builds one this large inside
+# a query.
+LARGE_CORPUS = 200_000
+
+
+def sidecar_path(store) -> Path:
+    return Path(str(store.path) + NameIndex.SIDE_SUFFIX)
+
+
+def sidecar_exists(store) -> bool:
+    """True when the persisted index is there.
+
+    A store without a path (test doubles, wrapped connections) is treated as
+    "ready": the caller asked for the vectorised path and nothing about the
+    corpus size should quietly redirect it.
+    """
+    try:
+        return sidecar_path(store).exists()
+    except (OSError, AttributeError):
+        return True
+
+
+def file_count(store) -> int:
+    """Rows in `file_rows`, cached per Store instance.
+
+    COUNT(*) is ~50 ms at 1M rows, which is too much to repeat on every
+    keystroke but cheap once per process.
+    """
+    cached = getattr(store, "_name_row_count", None)
+    if cached is not None:
+        return int(cached)
+    try:
+        count = int(store.conn.execute("SELECT COUNT(*) FROM file_rows").fetchone()[0])
+    except Exception:
+        count = 0
+    try:
+        store._name_row_count = count
+    except Exception:
+        pass
+    return count
+
 
 def _stamps(path: Path) -> tuple[int, int]:
     values = []
@@ -905,36 +949,76 @@ def search_rows(store, text: str, limit: int = 50) -> list[tuple[int, float]]:
     64-bit character bloom the vectorised path prefilter uses, so a Python pass
     over them answers the query in a few milliseconds. Only chosen before
     numpy is loaded: the app server keeps the fast in-memory index.
+
+    The bloom filter runs *in SQLite*, not in Python: at 1M files fetching
+    every row just to discard it cost ~0.9 s per query, while the same
+    predicate evaluated by the engine leaves only plausible rows to fetch.
+    Paths are resolved afterwards for the survivors only, because joining
+    `dirs` for every row is the other half of that cost.
     """
     needle = text.strip().lower()
     if not needle or limit <= 0:
         return []
     mask = char_mask(needle)
+    sql = "SELECT id, name, char_mask FROM file_rows"
+    params: tuple[int, ...] = ()
+    if mask:
+        # SQLite integers are signed 64-bit; bit 63 set would overflow the
+        # binding, and two's complement keeps the bitwise AND identical.
+        signed = mask - (1 << 64) if mask >= (1 << 63) else mask
+        sql += " WHERE (char_mask & ?) = ?"
+        params = (signed, signed)
     try:
-        rows = store.conn.execute(
-            "SELECT id, name, path, char_mask FROM files"
-        ).fetchall()
+        rows = store.conn.execute(sql, params).fetchall()
     except Exception:
         return []
     tokens = needle.split()
     multi = 2 <= len(tokens) <= 6
-    scored: list[tuple[float, int]] = []
+    candidates: list[tuple[int, str, float]] = []
     for row in rows:
-        if mask and (int(row[3] or 0) & mask) != mask:
-            continue
         name = str(row[1] or "").lower()
         score = _score(needle, name)
-        if multi and all(len(token) >= 2 for token in tokens):
-            path = str(row[2] or "").lower()
+        if score is not None:
+            candidates.append((int(row[0]), name, score))
+    if multi and all(len(token) >= 2 for token in tokens):
+        paths = _paths_for(store, [file_id for file_id, _, _ in candidates])
+        scored: list[tuple[float, int]] = []
+        for file_id, name, score in candidates:
+            path = paths.get(file_id, "")
             if all(token in name or token in path for token in tokens):
                 token_score = 200.0 if all(token in name for token in tokens) else 170.0
                 token_score += 6.0 * sum(token in name for token in tokens)
                 token_score += 2.0 * sum(token in path for token in tokens)
-                score = token_score if score is None else max(score, token_score)
-        if score is not None:
-            scored.append((score, int(row[0])))
+                score = max(score, token_score)
+            scored.append((score, file_id))
+    else:
+        scored = [(score, file_id) for file_id, _, score in candidates]
     scored.sort(key=lambda item: item[0], reverse=True)
     return [(file_id, score) for score, file_id in scored[:limit]]
+
+
+def _paths_for(store, ids: list[int]) -> dict[int, str]:
+    """Lowercased paths for the ids that survived scoring.
+
+    Chunked because SQLite's variable limit is 999 by default and a broad
+    query can leave thousands of candidates.
+    """
+    found: dict[int, str] = {}
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        placeholders = ",".join("?" * len(chunk))
+        try:
+            rows = store.conn.execute(
+                "SELECT r.id AS id, d.path || '\\' || r.name AS path "
+                "FROM file_rows r JOIN dirs d ON d.dir_id = r.dir_id "
+                f"WHERE r.id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+        except Exception:
+            continue
+        for row in rows:
+            found[int(row[0])] = str(row[1] or "").lower()
+    return found
 
 
 def _fingerprint(store) -> tuple[int, int, float, float]:

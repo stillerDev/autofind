@@ -369,6 +369,12 @@ def fuzzy_files(
     just because some unrelated import happened to load numpy first.
     """
     use_numpy = ("numpy" in sys.modules) if fast is None else fast
+    if use_numpy and not nameindex.sidecar_exists(store) and \
+            nameindex.file_count(store) > nameindex.LARGE_CORPUS:
+        # A 1M-file index needs ~15 s and ~1.5 GB to vectorise; the first query
+        # would look hung. The SQL scan answers in ~170 ms instead, and the
+        # sidecar (once a build has happened somewhere) is still preferred.
+        use_numpy = False
     if not use_numpy:
         return nameindex.search_rows(store, text, limit)
     index = nameindex.load(store)

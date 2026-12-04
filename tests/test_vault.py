@@ -19,10 +19,7 @@ def _drop_bm25_cache() -> None:
     """A reseal leaves a mapped sidecar reader in the process cache: it
     outlives stores by design (the server reuses it across requests), a
     finished test releases the file so the temp directory can go."""
-    cached = store_mod._BM25.get("index")
-    if cached is not None and hasattr(cached, "close"):
-        cached.close()
-    store_mod._BM25["index"] = None
+    store_mod.clear_bm25_cache()
 
 
 def _make_screenshots(root: Path, count: int = 4) -> None:

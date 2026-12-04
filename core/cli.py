@@ -466,18 +466,28 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "update":
         from .updater import check_update, download_update, apply_update, UpdateError, current_version
-        if args.check:
+        try:
             info = check_update()
+        except UpdateError as exc:
+            print(f"update check failed: {exc}", file=sys.stderr)
+            return 1
+        if args.check:
             if info:
                 print(f"update available: v{current_version()} -> v{info['version']}")
                 print(f"download: {info['url']}")
+                print(f"checksum signature: {info.get('signature', 'missing')}")
             else:
                 print(f"up to date (v{current_version()})")
             return 0
-        info = check_update()
         if not info:
             print(f"up to date (v{current_version()})")
             return 0
+        # An unsigned or unpinned checksum file is not fatal — old releases
+        # predate signing — but the user deserves to know what was verified.
+        state = info.get("signature", "missing")
+        if state != "verified":
+            print(f"warning: checksum file signature is {state}; "
+                  f"only the SHA256 from the release was checked", file=sys.stderr)
         print(f"downloading v{info['version']} ({info.get('name', 'update')})...")
         try:
             # Both checks live inside the updater behind `if expected_sha256`;
@@ -751,6 +761,13 @@ def _server_search(config: IndexConfig, db_path: Path, args) -> dict | None:
         return None
     port = _read_app_port(config.home)
     if not port:
+        return None
+    # A leftover port file from a crashed session is common, and a failed
+    # loopback connect costs ~2 s of SYN retries on Windows — the lock is the
+    # only honest evidence that something is listening.
+    from .applock import is_running
+
+    if not is_running(config.home):
         return None
     query = " ".join(args.query)
     from urllib.parse import urlencode
@@ -1949,14 +1966,15 @@ def _import_rules(args, config: IndexConfig) -> int:
     except FileNotFoundError as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    if not rules.roots and not rules.exclusions and not rules.queries:
+    if not rules.roots and not rules.exclusions and not rules.queries and not rules.bookmarks:
         print(f"{args.source}: nothing recognised in {path}", file=sys.stderr)
         return 1
     if not args.write:
         if args.json:
             payload = {"source": rules.source, "roots": rules.roots,
                        "exclusions": rules.exclusions,
-                       "queries": rules.queries, "write": False}
+                       "queries": rules.queries, "bookmarks": rules.bookmarks,
+                       "write": False}
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             print(f"{rules.source} rules from {path}")
@@ -1966,15 +1984,20 @@ def _import_rules(args, config: IndexConfig) -> int:
                 print(f"  - {item}")
             for query in rules.queries:
                 print(f"  ? {query}")
+            for bookmark in rules.bookmarks:
+                print(f"  * {bookmark}")
             print("\nnothing written; add --write to keep it")
         return 0
-    from .importers import apply_rules, import_queries
+    from .importers import apply_rules, import_bookmarks, import_queries
 
     saved = apply_rules(config.home, rules)
-    if rules.queries and config.db_path.exists():
+    if (rules.queries or rules.bookmarks) and config.db_path.exists():
         store = _open_store(config, config.db_path, readonly=False)
         try:
-            saved = saved | {"queries": import_queries(store, rules.queries)}
+            if rules.queries:
+                saved = saved | {"queries": import_queries(store, rules.queries)}
+            if rules.bookmarks:
+                saved = saved | {"bookmarks": import_bookmarks(store, rules.bookmarks)}
         finally:
             store.close()
     if args.json:
@@ -1984,6 +2007,8 @@ def _import_rules(args, config: IndexConfig) -> int:
           f"into index-rules.json; run `autofind index <root>` to fill them")
     if rules.queries:
         print(f"copied {saved.get('queries', 0)} saved search(es)")
+    if rules.bookmarks:
+        print(f"pinned {saved.get('bookmarks', 0)} bookmarked file(s) found in the index")
 
 
 def _guess_tool_config(source: str) -> str | None:

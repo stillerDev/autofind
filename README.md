@@ -81,6 +81,12 @@ rights, and `packaging/scoop/autofind.json` is the Scoop manifest template for
 the `tools/make_release.py` archives (fill `hash` from `SHA256SUMS` when
 publishing).
 
+Releases are signed in two layers — see `docs/RELEASE.md`. `make_release.py`
+signs `SHA256SUMS` with an Ed25519 release key and the updater refuses a
+checksum file whose signature does not match the key pinned in the build;
+`tools/sign_windows.py` adds the Authenticode signature when a code-signing
+certificate exists (it cannot create trust without one).
+
 `run.py` opens a real window: its own icon, its own title bar, and it stays in
 the tray when you close it. `Ctrl+Alt+Space` brings it back from anywhere, and
 launching it a second time raises the window that is already running instead of

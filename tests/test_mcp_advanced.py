@@ -64,8 +64,7 @@ class AdvancedTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.server.close()
-        for key in ("index", "key", "fp", "building_fp", "stale_fp"):
-            store_mod._BM25[key] = None
+        store_mod.clear_bm25_cache()
         cls.tmp.cleanup()
 
     def _result(self, name: str, arguments: dict) -> dict:

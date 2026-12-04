@@ -26,7 +26,7 @@ import zlib
 from array import array
 from bisect import bisect_right
 from collections import OrderedDict
-from functools import lru_cache
+from functools import lru_cache, wraps
 from itertools import groupby
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Sequence
@@ -44,6 +44,24 @@ _BM25: dict = {"key": None, "index": None, "building_fp": None}
 # Reentrant: the sealed fallback rebuild runs while inram_bm25 still holds
 # this lock, and _build publishes its result under the same lock.
 _BM25_LOCK = threading.RLock()
+
+
+def clear_bm25_cache() -> None:
+    """Drop the cached ranker and release its sidecar file handle.
+
+    Tests reset global state between artificial indexes; assigning ``None``
+    straight to the dict kept every sealed mmap alive until process exit, which
+    showed up as ResourceWarnings and locked temporary directories.
+    """
+    with _BM25_LOCK:
+        old = _BM25.get("index")
+        _BM25["key"] = None
+        _BM25["index"] = None
+        _BM25["building_fp"] = None
+        _BM25["fp"] = None
+        _BM25["stale_fp"] = None
+    if isinstance(old, bm25mod.SealedSegmentBM25):
+        old.close()
 
 # Decrypted `file_texts` blobs, keyed by their content hash. Sealed indexes
 # re-decrypt the same documents on every query — a page of results costs ~50
@@ -1307,6 +1325,27 @@ def _migrate_v11(conn: sqlite3.Connection) -> None:
 
 
 class Store:
+    @staticmethod
+    def _close_on_failed_open(method):
+        """A constructor that rejects an index must not leak its connection.
+
+        `doctor` and the embedder guard deliberately open a reader that can be
+        refused (wrong embedder, damaged schema). Before this guard the refused
+        connection stayed alive until GC, which on Windows also kept the file
+        locked for the caller's temporary directory.
+        """
+        @wraps(method)
+        def guarded(self, *args, **kwargs):
+            try:
+                method(self, *args, **kwargs)
+            except BaseException:
+                conn = getattr(self, "conn", None)
+                if conn is not None:
+                    conn.close()
+                raise
+        return guarded
+
+    @_close_on_failed_open
     def __init__(
         self,
         path: str | Path,
@@ -2444,9 +2483,15 @@ class Store:
 
     def _install_bm25_locked(self, index, fp=None) -> None:
         """Caller should hold _BM25_LOCK; it is reentrant for the sealed rebuild."""
+        old = _BM25.get("index")
         _BM25["index"] = index
         _BM25["key"] = (str(self.path), *self._stamps())
         _BM25["fp"] = fp if fp is not None else _BM25.get("fp")
+        # A retired sealed reader owns an mmap and a file handle. Keeping it
+        # after the swap held the old sidecar open (and on Windows locked the
+        # temp directory that contained it) until the process exited.
+        if isinstance(old, bm25mod.SealedSegmentBM25) and old is not index:
+            old.close()
 
     def _write_sealed_bm25(self, index, fp=None) -> None:
         """Serialize the CSR and write `<db>.bm25seal`.

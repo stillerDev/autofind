@@ -39,7 +39,8 @@ class OnnxE5:
         tokenizer_path = directory / "tokenizer.json"
         if not model_path.exists() or not tokenizer_path.exists():
             raise EmbedderUnavailable(
-                f"e5-small not found in {directory} (expected model.onnx + tokenizer.json)"
+                f"e5-small in {directory} is incomplete (expected model.onnx + tokenizer.json); "
+                "run: autofind model download e5"
             )
         try:
             import onnxruntime as ort  # type: ignore

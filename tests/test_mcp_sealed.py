@@ -33,8 +33,7 @@ class SealedMcpTests(unittest.TestCase):
         self.tmp = self._tmp.name
 
     def tearDown(self):
-        for key in ("index", "key", "fp", "building_fp", "stale_fp"):
-            store_mod._BM25[key] = None
+        store_mod.clear_bm25_cache()
         # The vault is a process-wide singleton: leaving one installed seals
         # whatever the next test writes.
         vault_mod._CURRENT = None

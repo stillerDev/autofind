@@ -46,8 +46,7 @@ class BatchTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.server.close()
-        for key in ("index", "key", "fp", "building_fp", "stale_fp"):
-            store_mod._BM25[key] = None
+        store_mod.clear_bm25_cache()
         cls.tmp.cleanup()
 
     def _call(self, name: str, arguments: dict) -> dict:
@@ -63,8 +62,26 @@ class BatchTests(unittest.TestCase):
             "queries": ["migration budget approved", "release checklist signed"],
             "max_chars": 800,
         })
-        self.assertEqual(len(payload["answers"]), 2)
-        self.assertTrue(all(item.get("answer") for item in payload["answers"]))
+        self.assertEqual(len(payload["a"]), 2)
+        self.assertTrue(all(row[0] for row in payload["a"]))
+
+    def test_batch_shares_one_path_table_and_drops_answer_overhead(self):
+        queries = ["migration budget approved", "release checklist signed"]
+        payload = self._call("batch", {"queries": queries, "max_chars": 800})
+        # Paths are paid once; each answer is a [text, file index, line] row.
+        self.assertEqual(len(payload["files"]), 2)
+        self.assertTrue(all(len(row) == 3 for row in payload["a"]))
+        self.assertNotIn("confidence", json.dumps(payload))
+        self.assertNotIn("source", json.dumps(payload))
+        separate = [
+            self._call("answer", {"query": query}) for query in queries
+        ]
+        batch_size = len(json.dumps(payload, ensure_ascii=False))
+        separate_size = sum(len(json.dumps(item, ensure_ascii=False)) for item in separate)
+        self.assertLess(batch_size, separate_size)
+        # Measured with cl100k: two questions save ~30%, five save ~53%.
+        # Anything under a quarter means the shared table stopped working.
+        self.assertLess(batch_size, separate_size * 0.75)
 
     def test_batch_refuses_more_than_five_queries(self):
         payload = self._call("batch", {"queries": ["a"] * 6})

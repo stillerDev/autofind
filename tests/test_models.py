@@ -83,9 +83,11 @@ class DownloadTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.addCleanup(
-            mock.patch.dict("os.environ", {"AUTOFIND_MODELS_DIR": self._tmp.name}).start
-        )
+        # `addCleanup(patcher.start())` would register the *return value*
+        # (None) and leave the environment patched for every later test.
+        patcher = mock.patch.dict("os.environ", {"AUTOFIND_MODELS_DIR": self._tmp.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_download_verifies_and_installs_every_file(self):
         payloads = {

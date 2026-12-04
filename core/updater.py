@@ -95,28 +95,61 @@ def parse_sums(text: str) -> dict[str, str]:
     return sums
 
 
-def _sha256_lookup(release: dict) -> tuple[str, str] | None:
-    """(sums_url, {name: hash}) for the release's SHA256SUMS asset, if any."""
-    for asset in release.get("assets", []):
-        if asset.get("name", "").strip().lower() == SUMS_NAME.lower():
-            url = asset.get("browser_download_url", "")
-            if not url.startswith("https://"):
-                continue
-            try:
-                text = _get(url, timeout=TIMEOUT).decode("utf-8", "replace")
-            except OSError:
-                return None  # sums unreachable: size-check only, CLI warns
-            return url, parse_sums(text)
-    return None
+def _sha256_lookup(release: dict) -> tuple[str, dict[str, str], str] | None:
+    """(sums_url, {name: hash}, signature_state) for the release's sums asset.
+
+    ``signature_state`` is one of ``verified`` (signed by the pinned release
+    key), ``missing`` (no signature asset published), ``unpinned`` (this build
+    carries no public key, so nothing can be checked) or ``unsigned`` (the
+    signature asset exists but the download failed). A signature that is
+    present and does not verify raises: that is an attack, not a hiccup.
+    """
+    from . import release_key, release_sign
+
+    assets = {asset.get("name", "").strip().lower(): asset for asset in release.get("assets", [])}
+    sums_asset = assets.get(SUMS_NAME.lower())
+    if sums_asset is None:
+        return None
+    url = sums_asset.get("browser_download_url", "")
+    if not url.startswith("https://"):
+        return None
+    try:
+        raw = _get(url, timeout=TIMEOUT)
+    except OSError:
+        return None  # sums unreachable: size-check only, CLI warns
+    sums = parse_sums(raw.decode("utf-8", "replace"))
+    state = "missing"
+    sig_asset = assets.get(release_sign.SIG_NAME.lower())
+    if sig_asset is not None:
+        sig_url = sig_asset.get("browser_download_url", "")
+        if not sig_url.startswith("https://"):
+            raise UpdateError("release signature URL is not https — refusing the update")
+        try:
+            signature = _get(sig_url, timeout=TIMEOUT).decode("ascii", "replace").strip()
+        except OSError as exc:
+            raise UpdateError(f"release signature could not be downloaded: {exc}") from exc
+        pinned = getattr(release_key, "PUBLIC_KEY_B64", "")
+        if not pinned:
+            state = "unpinned"
+        elif release_sign.verify_sums(raw, signature, pinned):
+            state = "verified"
+        else:
+            raise UpdateError(
+                "SHA256SUMS signature does not match the pinned release key — "
+                "the release assets may have been replaced; refusing the update"
+            )
+    return url, sums, state
 
 
 def check_update() -> dict | None:
     """Check GitHub for a newer release.
 
     Returns a dict with the new version, download URL, size, SHA256 (when the
-    release ships SHA256SUMS) and whether that hash was actually found, or
-    None when the current version is up to date. Never raises — network
-    failures and API errors return None (the caller shows "up to date").
+    release ships SHA256SUMS), whether that hash was actually found and the
+    signature state of the checksum file, or None when the current version is
+    up to date. Network failures and API errors return None (the caller shows
+    "up to date"). A checksum file whose signature does not match the pinned
+    release key raises `UpdateError`: silence there would hide an attack.
     """
     try:
         req = Request(API_URL, headers={"Accept": "application/vnd.github+json"})
@@ -152,6 +185,7 @@ def check_update() -> dict | None:
                     "name": asset.get("name", ""),
                     "sha256": (sums[1].get(name) if sums else None),
                     "sha256_source": (sums[0] if sums else None),
+                    "signature": (sums[2] if sums else "missing"),
                 }
         return None
     except (OSError, json.JSONDecodeError, KeyError, ValueError):

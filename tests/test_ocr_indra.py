@@ -254,6 +254,9 @@ class LeaderTests(unittest.TestCase):
 class PackTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        # tearDown restores the env but the directory itself must also go, or
+        # the interpreter reports "Implicitly cleaning up" at shutdown.
+        self.addCleanup(self.tmp.cleanup)
         self._old_env = os.environ.get("AUTOFIND_INDRA_PACK_DIR")
         os.environ["AUTOFIND_INDRA_PACK_DIR"] = str(Path(self.tmp.name) / "ocr-indra")
 

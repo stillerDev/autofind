@@ -50,3 +50,6 @@ local-reports/
 .coverage
 .coverage.*
 htmlcov/
+
+# release signing key must never be committed
+release-key.pem

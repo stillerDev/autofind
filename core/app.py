@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 from . import DEFAULT_PORT
+from . import applock
 from .config import mark_onboarding_done, onboarding_done
 from .hotkeys import read_hotkeys as _read_hotkeys
 from . import vault as _vault_mod
@@ -81,46 +82,14 @@ def acquire_instance_lock(home: Path):
 
     Two windows would mean two servers, two indexes and a tray icon you cannot
     tell apart. The lock is released by the OS when the process dies, so a
-    crash never leaves the app permanently "already running".
+    crash never leaves the app permanently "already running". The CLI reads
+    the same lock to decide whether a warm server is worth calling.
     """
-    home.mkdir(parents=True, exist_ok=True)
-    handle = open(home / LOCK_FILE, "a+b")
-    try:
-        if sys.platform == "win32":
-            import msvcrt
-
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        handle.close()
-        return None
-    return handle
+    return applock.try_acquire(home)
 
 
 def release_instance_lock(handle) -> None:
-    if handle is None:
-        return
-    try:
-        if sys.platform == "win32":
-            import msvcrt
-
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-    except OSError:
-        pass
-    finally:
-        try:
-            handle.close()
-        except OSError:
-            pass
+    applock.release(handle)
 
 
 # ------------------------------------------------------------------- geometry

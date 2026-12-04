@@ -56,8 +56,7 @@ class PayloadBudgetTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.server.close()
-        for key in ("index", "key", "fp", "building_fp", "stale_fp"):
-            store_mod._BM25[key] = None
+        store_mod.clear_bm25_cache()
         cls.tmp.cleanup()
 
     def _search(self, query: str, **arguments) -> dict:

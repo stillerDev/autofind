@@ -15,9 +15,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 
 def version() -> str:
@@ -74,6 +77,18 @@ def main() -> int:
     print(f"sha256: {lines[-1].split()[0]}")
     print(f"wrote {sums}")
     print("checksum self-check: OK")
+    # Sign the checksum file when the release key is available. The updater
+    # refuses a signature that does not match the pinned key, so an unsigned
+    # release still works but is reported as "missing" on the client.
+    key = Path.home() / ".autofind" / "release-key.pem"
+    if key.is_file():
+        from core import release_sign
+
+        signature = release_sign.sign_bytes(sums.read_bytes(), key)
+        (out / release_sign.SIG_NAME).write_text(signature + "\n", encoding="ascii")
+        print(f"wrote {out / release_sign.SIG_NAME}")
+    else:
+        print(f"NOTE: no release key at {key}; publish an unsigned SHA256SUMS")
     return 0
 
 
