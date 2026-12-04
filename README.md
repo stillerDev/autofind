@@ -542,15 +542,16 @@ measured the same day, back to back.
 
 | Metric | AutoFind v12 | Kensaku-new 1.0.17 | Result |
 |---|---|---|---|
-| Cold CLI | 333 ms | 743 ms | 2.2× faster |
+| Cold CLI | 382 ms | 835 ms | 2.2× faster |
 | Warm HTTP | 24.7 ms | 35.8 ms | 1.4× faster |
 | Memory, server | **58 MiB USS** | 131 MiB USS (daemon + serve) | **2.3× less** |
 | Index on disk | **64.6 MB** (v12) | 112 MB | **42% smaller** |
 | Content coverage | 104 009 chunks over 100 000 files | 8 192 full-text docs | wider reach |
 | Text-to-image search | CLIP ViT-B/32, multilingual (ru/zh) | — | exclusive |
 
-The prior run (pre-v12, quieter machine) measured cold 295 vs 624 ms and warm
-8.9 vs 23.2 ms; the ordering held on both days, the absolute numbers breathe
+All numbers in this section come from `BENCH.md`, the single canonical
+benchmark log. The prior run (pre-v12, quieter machine) measured cold 295 vs
+624 ms and warm 8.9 vs 23.2 ms; the ordering held on both days, the absolute numbers breathe
 with the machine. The 178 MiB of the first run became 58 MiB: the CLIP tokenizers
 load on first use instead of at startup, the BM25 postings live in a
 fingerprinted mmap sidecar (file-backed pages sit in the OS cache, not in
@@ -863,23 +864,22 @@ turns Recall@10 from a claim into a number.
 - `CLIP` weights are not bundled and not downloadable yet (e5 is: `autofind
   model download e5`); the installer budget is 378 MB against the plan's
   150 MB, and that decision is still open.
-- Index encryption, an app blocklist and a global OCR pause switch.
-- Two interface languages. The dictionaries are the mechanism, not the
-  coverage: a third language is a table and a line in `LANGUAGES`, but nobody
-  has written one.
-- A signed installer: the app window, tray, hotkey and shortcuts exist, but
-  there is no MSI and no code signing yet, so "install" is a command rather than
-  a wizard.
+- An app blocklist and a global OCR pause switch. Content-at-rest encryption
+  (`autofind seal`) and DPAPI-wrapped keys are already in place; SQLCipher is
+  not.
+- Three interface languages (EN/RU/zh). The dictionaries are the mechanism,
+  not the coverage: a fourth language is a table and a line in `LANGUAGES`.
+- A wizard installer and an Authenticode-signed binary. The release channel
+  is already Ed25519-signed end to end (`docs/RELEASE.md`); Windows trust
+  needs a purchased code-signing certificate, which cannot be fabricated.
 - Facet counts are computed for filter-only queries, not for ranked ones — the
   candidate pool is bounded, so the number would be a lie.
 - OCR covers 66 languages on this machine; the rest of rapidocr's table
   (Hebrew, Bengali, Georgian, Armenian) needs a Windows language pack, which
   only the OS installer can add.
-- Cold start is 0.77 s to a warm index, of which ~0.65 s is interpreter start
-  and `import webview`. Getting under that needs a packaged binary, not faster
-  Python.
-- The document itself still has the inconsistencies listed in the review
-  (top-10 table vs figure, p95 vs median, 30 Nov vs 29 Nov).
+- The desktop window still takes ~0.77 s to a warm index, of which ~0.65 s
+  is interpreter start and `import webview`. Cold *CLI* on 1M is 0.43 s; the
+  two numbers are different processes and must not be compared directly.
 
 Closed since the kensaku comparison: the name index (1.7 ms at 100k instead of a
 35 ms scan at 8k), the vector matrix (a memory-mapped pack: ~40 ms warm, ~0 ms

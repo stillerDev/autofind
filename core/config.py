@@ -188,7 +188,7 @@ def read_privacy_prefs(home: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
-def save_privacy_prefs(config: "IndexConfig") -> None:
+def save_privacy_prefs(config: IndexConfig) -> None:
     try:
         config.home.mkdir(parents=True, exist_ok=True)
         (config.home / PRIVACY_FILE).write_text(

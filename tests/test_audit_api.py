@@ -20,7 +20,7 @@ from unittest.mock import patch
 from core import api
 from core.__version__ import __version__
 from core.config import IndexConfig
-from core.openapi import ROUTES, _RESPONSE_CODES, document
+from core.openapi import _RESPONSE_CODES, ROUTES, document
 from core.store import Store
 
 
@@ -86,18 +86,18 @@ class IntParamTests(unittest.TestCase):
 
 class SearchCacheLockTests(unittest.TestCase):
     def test_clear_waits_for_the_lock_held_by_the_iterator(self):
-        original = api.SEARCH_CACHE
-        api.SEARCH_CACHE = {"a": b"1", "b": b"2"}
+        original = api.STATE.search_cache
+        api.STATE.search_cache = {"a": b"1", "b": b"2"}
         try:
             done = threading.Event()
-            with api.SEARCH_LOCK:
+            with api.STATE.search_lock:
                 thread = threading.Thread(target=lambda: (api.clear_search_cache(), done.set()), daemon=True)
                 thread.start()
                 self.assertFalse(done.wait(0.1), "clear() must not race prune()")
             self.assertTrue(done.wait(2.0))
-            self.assertEqual(api.SEARCH_CACHE, {})
+            self.assertEqual(api.STATE.search_cache, {})
         finally:
-            api.SEARCH_CACHE = original
+            api.STATE.search_cache = original
 
 
 class ReadStoresPoolTests(unittest.TestCase):
@@ -166,8 +166,8 @@ class OpenApiContractTests(unittest.TestCase):
 
     def test_parameters_match_the_handlers(self):
         routes = {(method, path): (params, body) for method, path, _, params, body in ROUTES}
-        self.assertEqual(routes[("get", "/api/open")][0], ["id"])
-        self.assertEqual(routes[("get", "/api/reveal")][0], ["id"])
+        self.assertEqual(routes[("post", "/api/open")][1], ["id"])
+        self.assertEqual(routes[("post", "/api/reveal")][1], ["id"])
         self.assertEqual(routes[("post", "/api/reindex")][1], [])
         self.assertEqual(routes[("post", "/api/collections")][1],
                          ["action", "id", "ids", "name"])
@@ -217,9 +217,9 @@ class HttpContractTests(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
         cls.thread.join(timeout=5)
-        if api.MCP is not None:
-            api.MCP.close()
-        api.READ_STORES.close_all()
+        if api.STATE.mcp is not None:
+            api.STATE.mcp.close()
+        api.STATE.read_stores.close_all()
         cls.tmp.cleanup()
 
     def _get(self, path: str):

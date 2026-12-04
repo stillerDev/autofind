@@ -21,7 +21,6 @@ import numpy as np
 
 import core.vectors as vecstore
 
-
 DIM = 8
 
 

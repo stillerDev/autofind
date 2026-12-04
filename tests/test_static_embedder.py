@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 try:
-    from tokenizers import Tokenizer  # type: ignore
+    from tokenizers import Tokenizer  # noqa: F401  # type: ignore
 
     HAS_TOKENIZERS = True
 except ImportError:

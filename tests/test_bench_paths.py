@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import os
 import unittest
-from unittest import mock
 from pathlib import Path
+from unittest import mock
 
 from tools import mcp_value_bench as bench
 

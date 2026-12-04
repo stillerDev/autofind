@@ -48,10 +48,11 @@ class CliFeaturesTests(unittest.TestCase):
         cls.tmp.cleanup()
 
     def test_backup_writes_a_zip_with_the_db_inside(self):
-        from core.cli import main
         import io
         import zipfile
         from contextlib import redirect_stdout
+
+        from core.cli import main
 
         out_dir = Path(self.tmp.name) / "backups"
         buf = io.StringIO()
@@ -64,9 +65,10 @@ class CliFeaturesTests(unittest.TestCase):
             self.assertIn("index.db", zf.namelist())
 
     def test_tag_command_adds_and_removes(self):
-        from core.cli import main
         import io
         from contextlib import redirect_stdout
+
+        from core.cli import main
         buf = io.StringIO()
         with redirect_stdout(buf):
             main(["--db", str(self.db), "tag", str(self.file_id), "work"])
@@ -86,9 +88,10 @@ class CliFeaturesTests(unittest.TestCase):
         self.assertEqual(tags.get(self.file_id, []), [])
 
     def test_pin_top_pins_the_best_hit(self):
-        from core.cli import main
         import io
         from contextlib import redirect_stdout
+
+        from core.cli import main
         buf = io.StringIO()
         with redirect_stdout(buf):
             code = main(["--db", str(self.db), "pin-top", "budget"])
@@ -101,10 +104,11 @@ class CliFeaturesTests(unittest.TestCase):
         self.assertEqual(len(pinned), 1)
 
     def test_config_roundtrip(self):
-        from core.cli import main
         import io
         import os as _os
         from contextlib import redirect_stdout
+
+        from core.cli import main
         # config.home follows AUTOFIND_HOME, so the test redirects it instead
         # of writing into the real user directory.
         _os.environ["AUTOFIND_HOME"] = str(Path(self.tmp.name) / "home")
@@ -115,9 +119,10 @@ class CliFeaturesTests(unittest.TestCase):
         self.assertIs(prefs["start_minimized"], True)
 
     def test_verify_reports_and_backup_wal_moves(self):
-        from core.cli import main
         import io
         from contextlib import redirect_stdout
+
+        from core.cli import main
         buf = io.StringIO()
         with redirect_stdout(buf):
             code = main(["--db", str(self.db), "verify"])

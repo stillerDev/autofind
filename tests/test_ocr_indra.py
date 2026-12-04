@@ -9,14 +9,15 @@ fakes; `AUTOFIND_INDRA_PACK_DIR` points every pack check at a temp dir.
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 import numpy as np
+from PIL import Image
 
 from core.ocr import indra
 from core.ocr.indra import (
@@ -40,7 +41,6 @@ from core.ocr.indra import (
     verify_pack,
     width_batches,
 )
-from PIL import Image
 
 
 def _gray(w: int, h: int, data: list[int]) -> np.ndarray:
@@ -343,7 +343,7 @@ def _rec_output(texts: list[str], vocab_chars: list[str]) -> list[np.ndarray]:
     seqs = []
     for text in texts:
         seq = [index[text[0]]]
-        for prev, char in zip(text, text[1:]):
+        for prev, char in itertools.pairwise(text):
             if char == prev:  # CTC needs a blank between equal neighbours
                 seq.append(0)
             seq.append(index[char])
@@ -402,7 +402,7 @@ class EngineTests(unittest.TestCase):
         page = np.full((16, 32), 255, dtype=np.uint8)
         page[8, 4:20] = 0
         engine = _engine([(0, 1, 2, 6)], ["h"], list("h"))
-        det = engine.det
+        _det = engine.det
         rec = engine.rec
         rec.outputs = [
             np.asarray([[1]], dtype=np.int64),

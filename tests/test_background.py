@@ -60,8 +60,8 @@ class BackgroundTests(unittest.TestCase):
         cls.thread.join(timeout=5)
         # The MCP server opened the index and would keep it locked on Windows,
         # which makes the next test class fail while deleting its temp folder.
-        if api.MCP is not None:
-            api.MCP.close()
+        if api.STATE.mcp is not None:
+            api.STATE.mcp.close()
         cls.tmp.cleanup()
 
     def setUp(self):
@@ -157,7 +157,7 @@ class BackgroundTests(unittest.TestCase):
         self.assertFalse((self.config.home / "background.png").exists())
 
     def test_an_empty_image_is_refused(self):
-        status, body = self.post({"data": "data:image/png;base64,"})
+        status, _body = self.post({"data": "data:image/png;base64,"})
         self.assertEqual(status, 400)
 
     def test_a_refused_upload_keeps_the_previous_wallpaper(self):

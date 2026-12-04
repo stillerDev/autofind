@@ -15,8 +15,8 @@ import re
 import unittest
 from pathlib import Path
 
-from core.query import CHIP_TEMPLATES, HINT_TEMPLATES
 from core.query import _TYPE_RULES as TYPE_RULES
+from core.query import CHIP_TEMPLATES, HINT_TEMPLATES
 
 WEB = Path(__file__).resolve().parents[1] / "web"
 I18N = WEB / "i18n.js"

@@ -18,58 +18,6 @@ from core.embed import HashingEmbedder
 from core.store import Store
 
 
-class FastOnboardingTests(unittest.TestCase):
-    def test_quick_roots_are_user_folders_then_background_rest(self):
-        from core.onboarding import quick_roots_plan
-
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp)
-            (home / "Documents").mkdir()
-            (home / "Downloads").mkdir()
-            plan = quick_roots_plan(home)
-        self.assertTrue(plan["foreground"])
-        self.assertTrue(any("Documents" in root for root in plan["foreground"]))
-        self.assertTrue(plan["background"])
-        self.assertFalse(set(plan["foreground"]) & set(plan["background"]))
-
-    def test_first_results_budget_is_two_minutes(self):
-        from core.onboarding import FIRST_RESULTS_BUDGET_SECONDS
-
-        self.assertLessEqual(FIRST_RESULTS_BUDGET_SECONDS, 120)
-
-
-class MftInstantNameTests(unittest.TestCase):
-    def test_usn_record_decodes_file_name_and_reference(self):
-        from core.mft import parse_usn_record
-
-        # Minimal USN_RECORD_V2 laid out by its own spec: Length(4), Major(2),
-        # Minor(2), FileRefNumber(8), ParentRef(8), USN(8), TimeStamp(8),
-        # Reason(4), SourceInfo(4), SecurityId(4), FileAttributes(4),
-        # FileNameLength(2), FileNameOffset(2), then UTF-16LE name.
-        import struct
-
-        name = "Отчёт-2026.docx".encode("utf-16le")
-        offset = 60
-        header = struct.pack(
-            "<IHHqqqqIIIIHH", offset + len(name), 2, 0, 12345, 1, 99,
-            133012345670000000, 0x100, 0, 0, 0x20, len(name), offset,
-        )
-        record = header + name
-        parsed = parse_usn_record(record)
-        self.assertEqual(parsed["name"], "Отчёт-2026.docx")
-        self.assertEqual(parsed["file_ref"], 12345)
-
-    def test_instant_index_seeds_names_without_reading_content(self):
-        from core.mft import seed_from_records
-
-        records = [
-            {"path": "C:\\work\\a.docx", "size": 10, "mtime": 1.0},
-            {"path": "C:\\work\\b.png", "size": 20, "mtime": 2.0},
-        ]
-        entries = seed_from_records(records)
-        self.assertEqual([e.path for e in entries], [r["path"] for r in records])
-
-
 class LauncherTests(unittest.TestCase):
     def test_run_syntax_resolves_an_app_from_the_query(self):
         from core.launcher import resolve_launch

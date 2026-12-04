@@ -15,9 +15,9 @@ from unittest import mock
 from core.extract import extract_text
 from core.extract.delimited import (
     HEAD_ROWS,
-    extract_delimited,
     _cell_kind,
     _sniff,
+    extract_delimited,
 )
 
 

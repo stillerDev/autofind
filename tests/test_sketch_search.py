@@ -15,7 +15,6 @@ from pathlib import Path
 
 import numpy as np
 
-import core.vectors as vecstore
 from core.vectors import SKETCH_MIN_ROWS, Pack, build_pack
 
 

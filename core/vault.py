@@ -33,6 +33,8 @@ import os
 from ctypes import wintypes
 from pathlib import Path
 
+from . import secretfile
+
 MAGIC = b"AFS1"          # sealed blob prefix
 KEY_MAGIC = b"AFVK1"     # vault.key prefix (DPAPI)
 KEY_MAGIC_V2 = b"AFVK2"  # vault.key prefix (passphrase, portable)
@@ -238,7 +240,9 @@ def enable(home) -> Vault:
     key = os.urandom(KEY_LEN)
     wrapped = dpapi_protect(key)
     body = KEY_MAGIC + base64.b64encode(wrapped) + b"\n"
-    path.write_bytes(body)
+    # Owner-only from the first byte: the key file sits next to the sealed
+    # blobs, so "copy the folder" must not also copy the ability to open it.
+    secretfile.write_private(path, body)
     vault = Vault(key)
     globals()["_CURRENT"] = vault
     return vault
@@ -294,7 +298,7 @@ def enable_passphrase(home, passphrase: str) -> Vault:
         + json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
         + b" " + base64.b64encode(wrapped) + b"\n"
     )
-    path.write_bytes(body)
+    secretfile.write_private(path, body)
     vault = Vault(key)
     globals()["_CURRENT"] = vault
     return vault
@@ -338,7 +342,7 @@ def load(home, passphrase: str | None = None) -> Vault:
     return vault
 
 
-def try_autoload(home) -> "Vault | None":
+def try_autoload(home) -> Vault | None:
     """Load the vault at startup when it can be done without a human.
 
     DPAPI unwraps silently on its own account. A passphrase file is tried
@@ -353,7 +357,7 @@ def try_autoload(home) -> "Vault | None":
         return None  # not sealed, or the key is gone - search surfaces it
 
 
-def current() -> "Vault | None":
+def current() -> Vault | None:
     """The Vault installed for this process, or None (paranoid mode off)."""
     return globals().get("_CURRENT")
 

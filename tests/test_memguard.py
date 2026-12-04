@@ -61,36 +61,36 @@ class SoftLimitTests(unittest.TestCase):
 
 class EvictionTests(unittest.TestCase):
     def test_evict_caches_clears_everything(self):
-        api.DUP_CACHE[("k",)] = [{"a": 1}]
+        api.STATE.dup_cache[("k",)] = [{"a": 1}]
         api.evict_caches("test")
-        self.assertEqual(api.DUP_CACHE, {})
+        self.assertEqual(api.STATE.dup_cache, {})
 
     def test_maybe_evict_runs_the_eviction_when_crossed(self):
         crossed = SoftLimit(limit_mb=10, rss_fn=lambda: 999.0)
-        original = api.SOFT_LIMIT
-        api.SOFT_LIMIT = crossed
+        original = api.STATE.soft_limit
+        api.STATE.soft_limit = crossed
         try:
-            api.DUP_CACHE[("k",)] = [{"a": 1}]
+            api.STATE.dup_cache[("k",)] = [{"a": 1}]
             api._maybe_evict()
-            self.assertEqual(api.DUP_CACHE, {})
+            self.assertEqual(api.STATE.dup_cache, {})
             self.assertEqual(crossed.last_reason, "rss over 10 MB")
         finally:
-            api.SOFT_LIMIT = original
+            api.STATE.soft_limit = original
 
     def test_maybe_evict_skipped_while_job_running(self):
         # an index job holds the write lock and warm Stores: dropping caches
         # under it would slow the job, not save memory
         crossed = SoftLimit(limit_mb=10, rss_fn=lambda: 999.0)
-        original_limit, original_running = api.SOFT_LIMIT, api.JOB.running
-        api.SOFT_LIMIT = crossed
-        api.JOB.running = True
+        original_limit, original_running = api.STATE.soft_limit, api.STATE.job.running
+        api.STATE.soft_limit = crossed
+        api.STATE.job.running = True
         try:
-            api.DUP_CACHE[("k",)] = [{"a": 1}]
+            api.STATE.dup_cache[("k",)] = [{"a": 1}]
             api._maybe_evict()
-            self.assertEqual(api.DUP_CACHE, {("k",): [{"a": 1}]})
+            self.assertEqual(api.STATE.dup_cache, {("k",): [{"a": 1}]})
         finally:
-            api.SOFT_LIMIT = original_limit
-            api.JOB.running = original_running
+            api.STATE.soft_limit = original_limit
+            api.STATE.job.running = original_running
 
 
 if __name__ == "__main__":

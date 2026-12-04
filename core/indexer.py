@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import os
 import time
+from collections.abc import Callable, Sequence
 from concurrent.futures import (
     BrokenExecutor,
     ProcessPoolExecutor,
@@ -25,18 +26,16 @@ from concurrent.futures import (
 )
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Sequence
 
 import numpy as np
 
-from . import filevec
+from . import filevec, lifespan
 from .chunker import chunk_spans, normalize
-from . import lifespan
 from .config import IndexConfig
 from .embed import get_embedder, get_visual_embedder
-from .extract import extract_text, PLAIN_KINDS
-from .extract.plain import extract_plain_bytes
+from .extract import PLAIN_KINDS, extract_text
 from .extract.dates import find_doc_date
+from .extract.plain import extract_plain_bytes
 from .group import dhash
 from .images import load_image, thumbnail_bytes, visual_features
 from .ocr import OcrUnavailable, ocr_image, reset_fallbacks
@@ -302,7 +301,7 @@ def _worth_a_pool(todo: Sequence[tuple[int, object]], neural: bool) -> bool:
     free, so big runs take the pool even when every file is cheap.
     """
     heavy = sum(1 for _, entry in todo if entry.kind in HEAVY_KINDS)
-    return heavy >= 4 or len(todo) >= 1000 or len(todo) >= 40 and neural
+    return heavy >= 4 or len(todo) >= 1000 or (len(todo) >= 40 and neural)
 
 
 def _default_workers(todo: Sequence[tuple[int, object]]) -> int:
@@ -396,7 +395,7 @@ def _run_extraction(
                 # A parser/embedder exception in a worker used to escape here and
                 # abort the run before the final commit. Charge the files to the
                 # stats and keep the remaining futures moving.
-                for position, entry in jobs:
+                for _position, entry in jobs:
                     stats.failed += 1
                     stats.errors.append((entry.path, f"worker {type(exc).__name__}: {exc}"))
                     processed.add(id(entry))
@@ -432,7 +431,7 @@ def _run_extraction(
                         stats.failed += 1
                         stats.errors.append((entry.path, f"retry {type(exc).__name__}: {exc}"))
                         pairs.append(((position, entry), {"error": str(exc)}))
-            for (position, entry), prepared in pairs:
+            for (_position, entry), prepared in pairs:
                 done += 1
                 processed.add(id(entry))
                 try:

@@ -78,7 +78,7 @@ class EvalReport:
         if not values:
             return {"p50": 0.0, "p95": 0.0}
         p50 = statistics.median(values)
-        p95 = values[min(len(values) - 1, int(round(0.95 * (len(values) - 1))))]
+        p95 = values[min(len(values) - 1, round(0.95 * (len(values) - 1)))]
         return {"p50": round(p50, 1), "p95": round(p95, 1)}
 
     def as_dict(self) -> dict:

@@ -135,7 +135,7 @@ class _NoDoctype:
     index for the cost of a few bytes on disk.
     """
 
-    __slots__ = ("_stream", "_carry")
+    __slots__ = ("_carry", "_stream")
 
     def __init__(self, stream) -> None:
         self._stream = stream

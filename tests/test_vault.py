@@ -165,7 +165,7 @@ class SealMigrationTests(unittest.TestCase):
 
     def test_seal_unseal_cycle(self):
         with tempfile.TemporaryDirectory() as tmp:
-            config, store = self._index(tmp)
+            _config, store = self._index(tmp)
             db_path = Path(tmp) / "index.db"
             emb = HashingEmbedder()
 
@@ -176,14 +176,14 @@ class SealMigrationTests(unittest.TestCase):
             # seal on the writable store, then close: the main db file only
             # reflects the seal after the WAL is checkpointed, and an open
             # connection holds the pre-seal snapshot.
-            vault = vault_mod.enable(Path(tmp) / "home")
+            _vault = vault_mod.enable(Path(tmp) / "home")
             store.seal_index()
             self.assertTrue(store.sealed)
             store.close()
 
             raw = db_path.read_bytes()
-            self.assertNotIn("бюджетный".encode("utf-8"), raw)
-            self.assertNotIn("квартальный".encode("utf-8"), raw)
+            self.assertNotIn("бюджетный".encode(), raw)
+            self.assertNotIn("квартальный".encode(), raw)
 
             # search parity through the sealed BM25 sidecar (read-only store)
             store = Store(db_path, emb.name, emb.dim, readonly=True)
@@ -212,8 +212,8 @@ class SealMigrationTests(unittest.TestCase):
 
     def test_sealed_without_key_raises_clear_error(self):
         with tempfile.TemporaryDirectory() as tmp:
-            config, store = self._index(tmp)
-            db_path = Path(tmp) / "index.db"
+            _config, store = self._index(tmp)
+            _db_path = Path(tmp) / "index.db"
             vault_mod.enable(Path(tmp) / "home")
             store.seal_index()
             # simulate a lost key: the process vault is gone and the key file too

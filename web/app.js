@@ -35,8 +35,19 @@ function esc(value) {
     .replaceAll("'", "&#39;");
 }
 
+// The server writes a fresh token into <head> on every boot; only a document
+// from this origin can read it, and only same-origin script can send it as a
+// header. Without it every /api call from a browser is refused.
+function afToken() {
+  const meta = document.querySelector('meta[name="af-token"]');
+  return meta ? meta.content : "";
+}
+
 async function api(path, options) {
-  const response = await fetch(path, options);
+  const init = { ...(options || {}) };
+  const token = afToken();
+  if (token) init.headers = { ...(init.headers || {}), "X-AutoFind-Token": token };
+  const response = await fetch(path, init);
   if (!response.ok) {
     let detail = response.statusText;
     try { detail = (await response.json()).error || detail; } catch (e) { /* keep */ }
@@ -56,6 +67,11 @@ function toast(message) {
 }
 
 function downloadUrl(url, name) {
+  // A navigation cannot carry a header, so the export URL carries the token.
+  const token = afToken();
+  if (token && url.startsWith("/api/")) {
+    url += (url.includes("?") ? "&" : "?") + "t=" + encodeURIComponent(token);
+  }
   const a = document.createElement("a");
   a.href = url;
   a.download = name;
@@ -1851,7 +1867,12 @@ function selectedDups() {
 
 async function openFile(id, reveal) {
   try {
-    await api(`/api/${reveal ? "reveal" : "open"}?id=${id}`);
+    // POST, not GET: a GET would be reachable as <img src="/api/open?id=1">
+    // from any page the user visits, and the response is an executable file.
+    await api(`/api/${reveal ? "reveal" : "open"}`, {
+      method: "POST",
+      body: JSON.stringify({ id: Number(id) }),
+    });
     if (!reveal) {
       // The most recent query log entry gains the name of what it opened.
       const hit = state.hits.find((item) => item.file_id === id);

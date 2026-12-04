@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 import tempfile
 import threading
 import unittest
@@ -67,45 +66,35 @@ class OpenApiTests(unittest.TestCase):
 
 
 class DispatchCoverageTests(unittest.TestCase):
-    """The table and the if/elif chain must name the same paths.
+    """The OpenAPI table and the router tables must name the same paths.
 
-    `ROUTES` is maintained by hand next to two dispatch chains, and its own
-    comment admits a route that is missing from it "is invisible to every
-    OpenAPI-driven client". Nothing enforced that, so every alias added to a
-    chain stayed undiscoverable. Reading the two chains out of the source is
-    the only way to see the set the dispatcher really serves — there is no
-    route table to ask.
+    Both are now real tables, so parity is a set comparison instead of a
+    regex over the source. An alias added to one side and forgotten on the
+    other fails here before a client ever sees a phantom route.
     """
 
-    @staticmethod
-    def _dispatch_paths(method: str, following: str) -> set[str]:
-        source = Path(api.__file__).read_text(encoding="utf-8")
-        start = source.index(f"def {method}(")
-        end = source.index(f"def {following}(", start)
-        return set(re.findall(r'"(/(?:api|mcp)[^"]*)"', source[start:end]))
-
     def test_every_get_the_dispatcher_serves_is_documented(self):
-        served = self._dispatch_paths("_api_get", "_dup_groups")
         documented = {path for verb, path, *_ in ROUTES if verb == "get"}
-        self.assertEqual(sorted(served - documented), [],
-                         "GET routes the dispatcher serves but ROUTES omits")
+        # POST-only paths are in the GET table only to answer 405 with Allow.
+        served = set(api.GET_ROUTES) - api.POST_ONLY_ROUTES
+        self.assertEqual(sorted(served - documented), [])
 
     def test_every_post_the_dispatcher_serves_is_documented(self):
-        served = self._dispatch_paths("_do_post", "_mcp")
         documented = {path for verb, path, *_ in ROUTES if verb == "post"}
-        self.assertEqual(sorted(served - documented), [],
-                         "POST routes the dispatcher serves but ROUTES omits")
+        self.assertEqual(sorted(set(api.POST_ROUTES) - documented), [])
 
     def test_every_documented_route_is_served(self):
-        for verb, following, dispatch in (
-            ("get", "_dup_groups", "_api_get"),
-            ("post", "_mcp", "_do_post"),
-        ):
+        for verb, table in (("get", api.GET_ROUTES), ("post", api.POST_ROUTES)):
             with self.subTest(verb=verb):
-                served = self._dispatch_paths(dispatch, following)
                 documented = {path for v, path, *_ in ROUTES if v == verb}
-                self.assertEqual(sorted(documented - served), [],
-                                 "ROUTES promises a route nothing dispatches")
+                self.assertEqual(sorted(documented - set(table)), [])
+
+    def test_every_route_points_at_a_real_handler(self):
+        for verb, table in (("get", api.GET_ROUTES), ("post", api.POST_ROUTES)):
+            for path, (method, kind) in table.items():
+                with self.subTest(verb=verb, path=path):
+                    self.assertTrue(hasattr(api.Handler, method), method)
+                    self.assertIn(kind, {"query", "payload", "none"})
 
 
 if __name__ == "__main__":

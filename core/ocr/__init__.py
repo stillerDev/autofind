@@ -40,8 +40,8 @@ from .engine import (
 )
 
 __all__ = [
-    "OcrResult",
     "OcrEngine",
+    "OcrResult",
     "OcrUnavailable",
     "WindowsOcr",
     "available_engines",

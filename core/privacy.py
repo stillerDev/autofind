@@ -17,6 +17,7 @@ still stored in the clear. `docs/privacy.md` says so explicitly.
 from __future__ import annotations
 
 import fnmatch
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -32,9 +33,9 @@ class PrivacyCategory:
     fragments: tuple[str, ...] = ()
 
 
-# The seven groups the panel lists. Every pattern that used to live in the flat
-# SENSITIVE_* tuples is in exactly one of them; the unions below are derived, so
-# the default behaviour cannot drift from the category view.
+# The groups the panel lists, in order. Every pattern that used to live in the
+# flat SENSITIVE_* tuples is in exactly one of them; the unions below are
+# derived, so the default behaviour cannot drift from the category view.
 CATEGORIES: tuple[PrivacyCategory, ...] = (
     PrivacyCategory(
         id="keys",
@@ -70,9 +71,68 @@ CATEGORIES: tuple[PrivacyCategory, ...] = (
             "appdata/local/google/chrome/user data",
             "appdata/roaming/mozilla/firefox/profiles",
             "appdata/local/microsoft/edge/user data",
+            "appdata/local/bravesoftware/brave-browser/user data",
+            "appdata/roaming/opera software",
+            "appdata/local/opera software",
+            "appdata/local/vivaldi/user data",
+            "appdata/roaming/vivaldi/user data",
+            "appdata/local/yandex/yandexbrowser/user data",
+            "appdata/local/chromium/user data",
+            "appdata/roaming/thunderbird/profiles",
             "/.config/google-chrome",
             "/.config/chromium",
+            "/.config/bravesoftware",
+            "/.config/vivaldi",
+            "/.config/opera",
+            "/.config/yandex-browser",
         ),
+    ),
+    PrivacyCategory(
+        id="mail",
+        # Mail stores are full-text private correspondence: a .pst holds every
+        # message and attachment the account ever received.
+        dirs=frozenset({"thunderbird"}),
+        # One .eml/.msg is usually an attachment someone saved on purpose and
+        # expects to find again; a mailbox is the archive formats below plus
+        # the profile directories. Blocking single messages cost real search
+        # for no privacy gain — the store they came from is still refused.
+        files=("*.pst", "*.ost", "*.mbox"),
+        fragments=(
+            "appdata/roaming/thunderbird/profiles",
+            "appdata/local/thunderbird/profiles",
+            "/.thunderbird",
+            # Windows Mail / Calendar keeps its store here.
+            "appdata/local/comms/unistore",
+        ),
+    ),
+    PrivacyCategory(
+        id="clipboard",
+        # Clipboard managers exist to keep what people copy — passwords and
+        # card numbers included — and they keep it in plain SQLite.
+        dirs=frozenset({"ditto", "clipclip", "clipboardfusion", "copyq", "arsclip"}),
+        files=("ditto.db", "clipboard*.db", "*.clip"),
+        fragments=(
+            "appdata/roaming/ditto",
+            "appdata/local/ditto",
+            "appdata/roaming/copyq",
+            "appdata/roaming/clipboardfusion",
+        ),
+    ),
+    PrivacyCategory(
+        id="databases",
+        # SQL dumps and database backups are a full copy of a production table
+        # in one file. `*.sql` alone is not listed: schema files live in every
+        # repository and dropping them would gut code search.
+        files=("*dump*.sql", "*.sql.gz", "*.dump", "*.bak"),
+    ),
+    PrivacyCategory(
+        id="business",
+        # 1C and Bitrix are the two systems a Russian office runs on, and both
+        # keep their data in files whose extension says nothing to a generic
+        # filter: *.1cd is the whole accounting base, *.dt its backup.
+        dirs=frozenset({"1cv8", "1cv8.1", "bitrix"}),
+        files=("*.1cd", "*.dt", "*.cf", "*.cfu"),
+        fragments=("appdata/roaming/1c/1cv8", "bitrix/backup", "bitrix/managed_cache"),
     ),
     PrivacyCategory(id="finance", dirs=frozenset({"bank statements"})),
     PrivacyCategory(id="medical", dirs=frozenset({"medical records"})),
@@ -87,6 +147,21 @@ CATEGORIES: tuple[PrivacyCategory, ...] = (
             "*recovery*code*",
             "*seed*phrase*",
             "*.env",
+            # Tool credentials that live as one small file in $HOME.
+            ".netrc",
+            "_netrc",
+            ".npmrc",
+            ".pgpass",
+            ".my.cnf",
+            "*.ovpn",
+            "*.rdp",
+        ),
+        fragments=(
+            # Registry of every credential the user's apps hand to DPAPI.
+            "appdata/roaming/microsoft/protect",
+            # Registry logins for every image the user ever pulled.
+            "/.docker/config.json",
+            "appdata/roaming/.docker/config.json",
         ),
     ),
 )
@@ -144,6 +219,12 @@ def _glob_predicate(pattern: str):
     """
     if "?" in pattern or "[" in pattern:
         return lambda name: fnmatch.fnmatch(name, pattern)
+    if pattern.count("*") > 1:
+        # An interior wildcard ("*dump*.sql") is neither a prefix nor a
+        # suffix; reading it as one silently matched nothing. Translate the
+        # glob once at build time instead of compiling a regex per file.
+        rx = re.compile(fnmatch.translate(pattern))
+        return lambda name: rx.match(name) is not None
     if pattern.startswith("*") and pattern.endswith("*") and len(pattern) > 2:
         needle = pattern[1:-1]
         return lambda name: needle in name

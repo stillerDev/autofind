@@ -8,8 +8,6 @@ from __future__ import annotations
 import random
 import time
 
-import numpy as np
-
 from core.nameindex import NameIndex
 from core.store import char_mask
 

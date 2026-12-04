@@ -31,9 +31,9 @@ from typing import Protocol
 
 from PIL import Image
 
+from ..embed.devices import gpu_provider
 from . import languages
 from .script import CJK_TAGS
-from ..embed.devices import gpu_provider
 
 
 @dataclass(slots=True)
@@ -82,8 +82,8 @@ class WindowsOcr:
         if self._engine is not None or self._error is not None:
             return self._engine
         try:
-            from winrt.windows.media.ocr import OcrEngine as WinOcrEngine
             from winrt.windows.globalization import Language
+            from winrt.windows.media.ocr import OcrEngine as WinOcrEngine
         except ImportError as exc:
             self._error = str(exc)
             return None
@@ -253,7 +253,7 @@ def downloaded_models() -> set[str]:
     except OSError:
         return set()
     for name in names:
-        if name.startswith("pp-ocrv6_rec") or name.startswith("multi_"):
+        if name.startswith(("pp-ocrv6_rec", "multi_")):
             found.add("multi")
         for model in languages.MODELS:
             if model != "multi" and name.startswith(f"{model}_"):

@@ -20,23 +20,22 @@ before fusion, so a restricted search still fills a page.
 
 from __future__ import annotations
 
-from collections import Counter
-
 import difflib
 import math
 import re
 import sys
 import time
+from collections import Counter
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Sequence
 
-from . import nameindex
-from . import cjk
-from .config import MAX_TEXT_FIELD_CHARS
+from . import cjk, nameindex
 from .cjk import cjk_query_phrase
+from .config import MAX_TEXT_FIELD_CHARS
 from .group import group_hits, hamming
 from .lazynp import np
+
 # Re-exported here: tests and older callers import it from core.search.
 from .nameindex import subsequence_score  # noqa: F401
 from .personal import expand_aliases

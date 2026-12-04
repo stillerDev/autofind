@@ -7,11 +7,10 @@ files the factory falls back to the hashed-feature embedder.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable
 
 from ..lazynp import np
-
 from .devices import session_providers
 
 MAX_TOKENS = 512

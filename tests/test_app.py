@@ -8,7 +8,7 @@ entry that points at `python.exe` and flashes a console.
 
 from __future__ import annotations
 
-import json
+import os
 import sys
 import tempfile
 import unittest
@@ -16,6 +16,16 @@ from pathlib import Path
 from unittest import mock
 
 from core import app, autostart
+
+
+def setUpModule():
+    """The desktop shell is Windows-only, including its winreg/win32 helpers.
+
+    Skip the module as a unit: patching `winreg.*` on Linux fails at import
+    time in mock, and half-skipping produced confusing partial results.
+    """
+    if os.name != "nt":
+        raise unittest.SkipTest("Windows desktop shell")
 
 
 class HotkeyTests(unittest.TestCase):

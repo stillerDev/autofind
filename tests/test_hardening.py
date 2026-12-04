@@ -18,7 +18,8 @@ from unittest.mock import Mock, PropertyMock, patch
 
 import numpy as np
 
-from core import api, store as store_mod
+from core import api
+from core import store as store_mod
 from core.nameindex import NameIndex
 from core.search import finalize_score, fuzzy_files
 from core.store import Store
@@ -434,7 +435,7 @@ class MultiWordNameTests(unittest.TestCase):
         self.assertEqual(found[0], 1)
 
     def test_finalize_score_boosts_all_token_matches(self):
-        common = dict(base=0.1, mtime=1_700_000_000.0, now=1_700_000_000.0)
+        common = {"base": 0.1, "mtime": 1_700_000_000.0, "now": 1_700_000_000.0}
         exact = finalize_score(
             name="BROWSER_EXTENSION.md", path="C:\\corpus\\BROWSER_EXTENSION.md",
             text="browser extension", **common,

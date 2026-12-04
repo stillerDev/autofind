@@ -80,10 +80,13 @@ class SignedReleaseTests(unittest.TestCase):
             self._run(self._release(), tampered, self.signature, self.public)
         self.assertIn("signature", str(caught.exception).lower())
 
-    def test_a_missing_signature_is_reported_not_hidden(self):
-        info = self._run(self._release(with_sig=False), self.sums, None, self.public)
-        self.assertIsNotNone(info)
-        self.assertEqual(info["signature"], "missing")
+    def test_a_missing_signature_is_refused_when_the_build_pins_a_key(self):
+        # Fail closed: a build that ships a pinned key is claiming "every
+        # release is signed by this key". A release without the signature
+        # cannot honour that claim, so it is not trusted at all.
+        with self.assertRaises(updater.UpdateError) as caught:
+            self._run(self._release(with_sig=False), self.sums, None, self.public)
+        self.assertIn("unsigned", str(caught.exception).lower())
 
     def test_an_unpinned_build_says_so(self):
         info = self._run(self._release(), self.sums, self.signature, "")
@@ -91,9 +94,29 @@ class SignedReleaseTests(unittest.TestCase):
         self.assertEqual(info["signature"], "unpinned")
 
     def test_sums_without_a_signature_asset_still_hash_check(self):
+        # Only a build with no key at all (a source checkout, a dev build)
+        # gets here: there is nothing to verify against, so the hash is the
+        # whole check and the state says so out loud.
         info = self._run(self._release(with_sig=False), self.sums, None, "")
         self.assertEqual(info["sha256"], self.digest)
         self.assertEqual(info["signature"], "missing")
+
+    def test_a_release_without_sums_is_refused(self):
+        release = {"tag_name": "v1.2.4", "assets": [
+            {"name": "AutoFind-win.exe", "size": len(self.body),
+             "browser_download_url": "https://example.invalid/win.exe"},
+        ]}
+        with self.assertRaises(updater.UpdateError) as caught:
+            self._run(release, b"", None, self.public)
+        self.assertIn("no SHA256SUMS", str(caught.exception))
+
+    def test_an_empty_sums_file_is_refused(self):
+        # A file that exists but lists nothing is the same as no file: the
+        # hash lookup would silently return None and the download would be
+        # verified by size alone.
+        with self.assertRaises(updater.UpdateError) as caught:
+            self._run(self._release(), b"# no hashes here\n", self.signature, "")
+        self.assertIn("no hashes", str(caught.exception))
 
 
 if __name__ == "__main__":

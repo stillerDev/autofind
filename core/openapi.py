@@ -53,8 +53,6 @@ ROUTES: list[tuple[str, str, str, list[str], list[str]]] = [
     ("get", "/api/audit", "Privacy audit of what the index stores", [], []),
     ("get", "/api/export", "Export search results", ["q", "format"], []),
     ("get", "/api/symbols", "Symbol definitions in indexed code", ["q", "limit"], []),
-    ("get", "/api/open", "Open a file with its default app", ["id"], []),
-    ("get", "/api/reveal", "Reveal a file in Explorer", ["id"], []),
     ("get", "/api/duplicates", "Duplicate-file report", ["mode"], []),
     ("get", "/api/duplicates/stream", "Streaming newline-delimited duplicate report",
      ["mode"], []),
@@ -74,6 +72,9 @@ ROUTES: list[tuple[str, str, str, list[str], list[str]]] = [
     ("get", "/api/recent", "Recently opened or indexed files for the menu", ["limit"], []),
     ("get", "/api/privacy/categories", "Privacy category switches", [], []),
     ("get", "/api/openapi.json", "This document", [], []),
+    ("post", "/api/open", "Open a file with its default app (POST-only: a GET "
+     "would be reachable as <img src> from any page)", [], ["id"]),
+    ("post", "/api/reveal", "Reveal a file in Explorer (POST-only)", [], ["id"]),
     ("post", "/api/index", "Index the given roots", [], ["roots", "prune"]),
     ("post", "/api/reindex", "Re-crawl the roots of the current index", [], []),
     ("post", "/api/reindex-one", "Re-read one file", [], ["id"]),

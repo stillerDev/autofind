@@ -9,9 +9,10 @@ Screenpipe stores plaintext. This is a product mode, not a settings checkbox.
 Threat model (security-and-hardening skill):
   Assets      — captured screen text, the AES-256-GCM key.
   Boundary    — a capture arrives as untrusted OCR text (from the screen).
-  Controls    — key generated once with 0600, blob sealed before it touches
-                disk, SQL parameters only, bounded text/query sizes,
-                erase_all removes key + db + WAL + SHM + sidecars in order.
+  Controls    — key generated once, DPAPI-wrapped and 0600, blob sealed
+                before it touches disk, SQL parameters only, bounded
+                text/query sizes, erase_all removes key + db + WAL + SHM +
+                sidecars in order.
 """
 
 from __future__ import annotations
@@ -23,6 +24,8 @@ import time
 from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
+
+from . import secretfile
 
 MAGIC = b"SMEM1"
 DB_NAME = "screen-memory.db"
@@ -57,17 +60,21 @@ class ScreenMemory:
         self.db_path = self.home / DB_NAME
         self.key_path = self.home / KEY_NAME
         self._key: bytes | None = None
-        if self.key_path.exists():
-            raw = self.key_path.read_bytes()
-            if len(raw) == 32:
-                self._key = raw
+        # The key is DPAPI-wrapped, not raw: a copied home directory (backup,
+        # sync client, another disk) then holds ciphertext and a blob only
+        # this Windows account can unwrap. A legacy raw key is migrated in
+        # place on first use instead of being rejected.
+        key, legacy = secretfile.read_key(self.key_path)
+        if key is not None:
+            self._key = key
+            if legacy:
+                try:
+                    secretfile.write_private(self.key_path, secretfile.wrap(key))
+                except OSError:
+                    pass  # readable key still beats a failed migration
         if self._key is None and create:
             self._key = os.urandom(32)
-            self.key_path.write_bytes(self._key)
-            try:
-                self.key_path.chmod(0o600)
-            except OSError:
-                pass
+            secretfile.write_private(self.key_path, secretfile.wrap(self._key))
         if create:
             conn = self._connect()
             try:
@@ -80,6 +87,8 @@ class ScreenMemory:
         return sqlite3.connect(str(self.db_path), timeout=5)
 
     def _seal(self, text: str) -> bytes:
+        if self._key is None:
+            raise RuntimeError("screen memory key is unavailable")
         nonce = os.urandom(NONCE_BYTES)
         cipher = _aesgcm(self._key).encrypt(nonce, text.encode("utf-8"), None)
         return MAGIC + nonce + cipher
@@ -109,7 +118,7 @@ class ScreenMemory:
                 (label, self._seal(body), time.time()),
             )
             conn.commit()
-            return int(cursor.lastrowid)
+            return int(cursor.lastrowid or 0)
         finally:
             conn.close()
 

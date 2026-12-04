@@ -8,25 +8,30 @@ instead and pay the real import on first array access.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
 
-class _LazyNumpy:
-    __slots__ = ("_module",)
+if TYPE_CHECKING:
+    # Type checkers see the real module, so `np.ndarray` in an annotation
+    # resolves; at runtime they are not imported and the proxy below runs.
+    import numpy as np
+else:
+    class _LazyNumpy:
+        __slots__ = ("_module",)
 
-    def __init__(self) -> None:
-        self._module = None
+        def __init__(self) -> None:
+            self._module = None
 
-    def _load(self):
-        module = self._module
-        if module is None:
-            import numpy as module
-            self._module = module
-        return module
+        def _load(self):
+            module = self._module
+            if module is None:
+                import numpy as module
+                self._module = module
+            return module
 
-    def __getattr__(self, name):
-        return getattr(self._load(), name)
+        def __getattr__(self, name):
+            return getattr(self._load(), name)
 
-    def __dir__(self):
-        return dir(self._load())
+        def __dir__(self):
+            return dir(self._load())
 
-
-np = _LazyNumpy()
+    np = _LazyNumpy()

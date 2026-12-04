@@ -325,14 +325,14 @@ class ParsedQuery:
             # The boundary matters: `in:"C:\Docs"` must not admit
             # `C:\DocsOld\...`, so the next character must be a separator.
             if not (lowered == prefix
-                    or lowered.startswith(prefix)
-                    and lowered[len(prefix)] in "\\/"):
+                    or (lowered.startswith(prefix)
+                    and lowered[len(prefix)] in "\\/")):
                 return False
         for prefix in self.not_in_paths:
             prefix = prefix.lower().rstrip("\\/")
             if prefix and (
                 lowered == prefix
-                or lowered.startswith(prefix) and lowered[len(prefix)] in "\\/"
+                or (lowered.startswith(prefix) and lowered[len(prefix)] in "\\/")
             ):
                 return False
         for fragment in self.not_paths:

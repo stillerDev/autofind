@@ -1,17 +1,15 @@
 // Browser check: quick filter chips over the minimal grid.
 const { chromium } = require("playwright-core");
+const { BASE_URL, browserOptions } = require("./browser_env");
 
 (async () => {
-  const browser = await chromium.launch({
-    executablePath: "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-    headless: true,
-  });
+  const browser = await chromium.launch(browserOptions());
   const page = await browser.newPage({ viewport: { width: 1180, height: 760 } });
   const errors = [];
   page.on("pageerror", (e) => errors.push("pageerror: " + e.message));
   page.on("console", (m) => { if (m.type() === "error") errors.push("console: " + m.text()); });
 
-  await page.goto("http://127.0.0.1:9099/minimal.html", { waitUntil: "networkidle" });
+  await page.goto(`${BASE_URL}/minimal.html`, { waitUntil: "networkidle" });
   await page.evaluate(() => localStorage.setItem("autofind.minimal.onboarded", "1"));
   await page.reload({ waitUntil: "networkidle" });
 

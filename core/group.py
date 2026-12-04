@@ -18,10 +18,10 @@ from __future__ import annotations
 
 import bisect
 import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import count
-from dataclasses import dataclass, field
-from typing import Sequence
 
 # A burst is a run of screenshots of the same thing: same folder, close in time,
 # visually near-identical.

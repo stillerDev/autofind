@@ -109,18 +109,41 @@ def _sha256_lookup(release: dict) -> tuple[str, dict[str, str], str] | None:
     assets = {asset.get("name", "").strip().lower(): asset for asset in release.get("assets", [])}
     sums_asset = assets.get(SUMS_NAME.lower())
     if sums_asset is None:
-        return None
+        # Fail closed. A release without a checksum file cannot be verified at
+        # all, and "size matches" is not a check: any attacker who can replace
+        # the asset can also declare a matching size. Refusing costs an
+        # honest release nothing (the build signs and publishes one), while
+        # accepting it turns a compromised release into silent code execution.
+        raise UpdateError(
+            f"release {release.get('tag_name', '?')} publishes no {SUMS_NAME}; "
+            "refusing an unverifiable update — download it manually from "
+            f"https://github.com/{REPO}/releases"
+        )
     url = sums_asset.get("browser_download_url", "")
     if not url.startswith("https://"):
-        return None
+        raise UpdateError("checksum file URL is not https — refusing the update")
     try:
         raw = _get(url, timeout=TIMEOUT)
-    except OSError:
-        return None  # sums unreachable: size-check only, CLI warns
+    except OSError as exc:
+        # Same reasoning as a missing file: without the sums there is nothing
+        # to compare the download against.
+        raise UpdateError(f"checksum file could not be downloaded: {exc}") from exc
     sums = parse_sums(raw.decode("utf-8", "replace"))
+    if not sums:
+        raise UpdateError(f"{SUMS_NAME} from the release contains no hashes — refusing")
     state = "missing"
     sig_asset = assets.get(release_sign.SIG_NAME.lower())
-    if sig_asset is not None:
+    pinned = getattr(release_key, "PUBLIC_KEY_B64", "")
+    if sig_asset is None:
+        if pinned:
+            # A pinned key means this build was meant to verify every release.
+            # A release that omits the signature is either older than the
+            # signing policy or tampered with; neither is worth trusting.
+            raise UpdateError(
+                f"release has no {release_sign.SIG_NAME} but this build pins a "
+                "release key — refusing an unsigned update"
+            )
+    else:
         sig_url = sig_asset.get("browser_download_url", "")
         if not sig_url.startswith("https://"):
             raise UpdateError("release signature URL is not https — refusing the update")
@@ -128,7 +151,6 @@ def _sha256_lookup(release: dict) -> tuple[str, dict[str, str], str] | None:
             signature = _get(sig_url, timeout=TIMEOUT).decode("ascii", "replace").strip()
         except OSError as exc:
             raise UpdateError(f"release signature could not be downloaded: {exc}") from exc
-        pinned = getattr(release_key, "PUBLIC_KEY_B64", "")
         if not pinned:
             state = "unpinned"
         elif release_sign.verify_sums(raw, signature, pinned):
@@ -340,7 +362,11 @@ def apply_update(
     if current_exe.resolve() == staged.resolve():
         raise UpdateError("staged file and target are the same file")
     for label, path in (("staged update", staged), ("executable", current_exe)):
-        bad = [ch for ch in '"%' if ch in path.name]
+        # The whole path, not just the last component: a directory such as
+        # `C:\100%\AutoFind` or `C:\My "Apps"\...` breaks the quoted cmd line
+        # exactly the same way a file name would, and only the full string is
+        # ever interpolated.
+        bad = [ch for ch in '"%' if ch in str(path)]
         if bad:
             raise UpdateError(
                 f"the {label} path contains {bad!r}, which cmd would "

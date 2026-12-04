@@ -54,7 +54,7 @@ def process_rss_mb() -> float | None:
             return None
     try:
         # Linux/macOS fallback: the VmRSS line of /proc, in kB.
-        with open("/proc/self/status", "r") as handle:
+        with open("/proc/self/status") as handle:
             for line in handle:
                 if line.startswith("VmRSS:"):
                     return float(line.split()[1]) / 1024.0

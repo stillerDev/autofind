@@ -109,11 +109,11 @@ class ReadyEndpointTests(unittest.TestCase):
         self.assertGreaterEqual(state["uptime_ms"], 0)
 
     def test_ready_flips_after_the_warmup(self):
-        from core.api import READY
+        from core.api import STATE
 
-        READY["ready"] = True
+        STATE.ready["ready"] = True
         self.assertTrue(self._get("/api/ready")["ready"])
-        READY["ready"] = False
+        STATE.ready["ready"] = False
 
     def test_ocr_reports_languages_for_the_boot_screen(self):
         data = self._get("/api/ocr")

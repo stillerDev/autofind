@@ -136,11 +136,11 @@ class HttpFeatureTests(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
         cls.thread.join(timeout=5)
-        if api.MCP is not None:
-            api.MCP.close()
-            api.MCP = None
+        if api.STATE.mcp is not None:
+            api.STATE.mcp.close()
+            api.STATE.mcp = None
         api.close_write_store()
-        api.READ_STORES.close_all()
+        api.STATE.read_stores.close_all()
         cls.tmp.cleanup()
 
     def _request(self, method: str, path: str, payload=None, headers=None):
@@ -265,7 +265,7 @@ class HttpFeatureTests(unittest.TestCase):
         self.assertEqual(body["translation"]["rewritten"], "resume")
 
     def test_reindex_folder_uses_existing_job(self):
-        with patch.object(api.JOB, "start", return_value=True) as started:
+        with patch.object(api.STATE.job, "start", return_value=True) as started:
             status, body = self._request(
                 "POST", "/api/reindex-folder", {"folder": self.tmp.name}
             )

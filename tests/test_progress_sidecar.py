@@ -197,7 +197,7 @@ class ResealSkipTests(unittest.TestCase):
 
     def test_reseal_skips_when_the_corpus_is_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root, config, embedder, db, store = self._sealed_store(tmp)
+            _root, _config, embedder, db, store = self._sealed_store(tmp)
             sidecar = Path(str(db) + ".bm25seal")
             before = sidecar.read_bytes()
             try:
@@ -238,7 +238,7 @@ class ResealSkipTests(unittest.TestCase):
         # full postings must not stay in RAM after the reseal: the cache
         # serves the sidecar through the mapped reader, like a cold server
         with tempfile.TemporaryDirectory() as tmp:
-            root, config, embedder, db, store = self._sealed_store(tmp)
+            root, config, embedder, _db, store = self._sealed_store(tmp)
             (root / "new.txt").write_text(
                 "совершенно новый документ про бюджет", encoding="utf-8")
             self.assertIsNotNone(run_index([root], config, store, embedder))

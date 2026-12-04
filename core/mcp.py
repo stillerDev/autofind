@@ -23,8 +23,8 @@ from collections import Counter
 from pathlib import Path
 from urllib.parse import unquote
 
-from .__version__ import __version__
 from . import vault as vault_mod
+from .__version__ import __version__
 from .config import IndexConfig, read_index_rules
 from .embed import get_embedder
 from .personal import expand_aliases
@@ -728,7 +728,7 @@ _ACTING = {
             "openWorldHint": False},
 }
 for _tool in TOOLS:
-    _tool["annotations"] = dict(_ACTING.get(_tool["name"], _READ_ONLY))
+    _tool["annotations"] = dict(_ACTING.get(str(_tool["name"]), _READ_ONLY))
 
 
 # Prompts are the human-facing entry point: a client renders them as
@@ -1004,7 +1004,7 @@ class McpServer:
         uri = str(params.get("uri") or "")
         if uri == GUIDE_URI:
             result = self._guide({})
-        elif uri.startswith(MAP_PREFIX) or uri.startswith(OUTLINE_PREFIX):
+        elif uri.startswith((MAP_PREFIX, OUTLINE_PREFIX)):
             path = unquote(uri.split("/", 3)[-1])
             if not path:
                 return _bad_params(request_id, f"empty path in resource URI: {uri}")

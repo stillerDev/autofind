@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import argparse
 import json
-from collections import Counter
 import os
 import random
 import re
@@ -40,14 +39,15 @@ import statistics
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from core.config import IndexConfig  # noqa: E402
 from core import nameindex  # noqa: E402
 from core import vault as vault_mod  # noqa: E402
+from core.config import IndexConfig  # noqa: E402
 from core.embed import get_embedder  # noqa: E402
 from core.mcp import McpServer  # noqa: E402
 from core.store import Store  # noqa: E402
@@ -549,7 +549,7 @@ def baseline_answer(task: dict, roots: list[str]) -> dict:
             total += read_head(Path(first))
         elapsed = (time.perf_counter() - started) * 1000.0
         return {"ms": elapsed, "bytes": total, "tokens": int(total / 4),
-                "calls": 1 if hit else 1, "hit": hit, "paths": out.count(b"\n")}
+                "calls": 1, "hit": hit, "paths": out.count(b"\n")}
 
     if family == "name":
         _, out = run_rg(["--files", "-g", f"*{task['query']}*", *roots])
@@ -622,10 +622,10 @@ def cold_start(db: Path) -> dict:
     """Spawn the real stdio server and time the first usable answer."""
     script = (
         "import json,sys,time\n"
-        "sys.path.insert(0, r'%s')\n"
+        f"sys.path.insert(0, r'{ROOT}')\n"
         "from core.mcp import serve\n"
         "from core.config import IndexConfig\n"
-        "sys.exit(serve(r'%s', IndexConfig()))\n" % (ROOT, db)
+        f"sys.exit(serve(r'{db}', IndexConfig()))\n"
     )
     started = time.perf_counter()
     proc = subprocess.Popen(

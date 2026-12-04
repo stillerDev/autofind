@@ -1,17 +1,16 @@
 // Browser check: language chips on the setup screen switch all text live.
 const path = require("path");
 const { chromium } = require("playwright-core");
-
-const msedge = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe";
+const { BASE_URL, browserOptions } = require("./browser_env");
 
 (async () => {
-  const browser = await chromium.launch({ executablePath: msedge, headless: true });
+  const browser = await chromium.launch(browserOptions());
   const page = await browser.newPage({ viewport: { width: 1180, height: 760 } });
   const errors = [];
   page.on("pageerror", (e) => errors.push("pageerror: " + e.message));
   page.on("console", (m) => { if (m.type() === "error") errors.push("console: " + m.text()); });
 
-  await page.goto("http://127.0.0.1:9099/minimal.html", { waitUntil: "networkidle" });
+  await page.goto(`${BASE_URL}/minimal.html`, { waitUntil: "networkidle" });
   // Fresh visitor: force the setup screen by clearing the onboarding flag.
   await page.evaluate(() => localStorage.removeItem("autofind.minimal.onboarded"));
   await page.reload({ waitUntil: "networkidle" });

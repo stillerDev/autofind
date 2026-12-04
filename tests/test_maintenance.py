@@ -142,7 +142,7 @@ class ResetTests(unittest.TestCase):
             for pack in PACK_DIRS:
                 (home / pack).mkdir()
             (home / "index.db").write_bytes(b"i")
-            removed, _ = apply_reset(home, remove_packs=True)
+            _removed, _ = apply_reset(home, remove_packs=True)
             self.assertFalse((home / "models").exists())
             self.assertFalse((home / "ocr-indra").exists())
 

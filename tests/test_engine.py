@@ -12,7 +12,6 @@ from core.config import IndexConfig
 from core.embed import HashingEmbedder
 from core.indexer import run_index
 from core.mcp import McpServer
-from core.query import understand
 from core.search import (
     finalize_score,
     hybrid_search,

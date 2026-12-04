@@ -17,7 +17,7 @@ from core import store as store_mod
 from core.config import IndexConfig
 from core.embed import HashingEmbedder
 from core.indexer import run_index
-from core.mcp import _collapse_snippets, McpServer
+from core.mcp import McpServer, _collapse_snippets
 from core.store import Store
 
 PAD = "\n".join(f"# padding line {index}" for index in range(40))

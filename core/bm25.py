@@ -31,13 +31,12 @@ try:
     import zstandard as _zstd
 except ImportError:  # optional: uncompressed AFS2 stays valid
     _zstd = None
+import threading
 from collections import OrderedDict
 from collections.abc import Iterable
-import threading
-
-from .lazynp import np
 
 from .cjk import cjk_bigrams
+from .lazynp import np
 
 # unicode61 splits on everything that is not alphanumeric; \w adds underscore,
 # so subtract it. Both sides of the index use this one regex.
@@ -82,7 +81,7 @@ def tokenize(text: str) -> list[str]:
     return tokens
 
 
-def _narrow(arr: "np.ndarray") -> "np.ndarray":
+def _narrow(arr: np.ndarray) -> np.ndarray:
     """int64 -> int32 when every value fits: halves the CSR's private RAM.
 
     313k chunk ids, ~900k vocab offsets and ~900k indptr entries spend
@@ -102,7 +101,7 @@ class InRamBM25:
     """CSR-style postings over every chunk. Immutable once built; the store
     keeps one instance and rebuilds it when the chunk table changes."""
 
-    __slots__ = ("ids", "doc_len", "avgdl", "vocab_blob", "vocab_offsets", "indptr", "flat_pos", "flat_tfs", "built_in", "fingerprint")
+    __slots__ = ("avgdl", "built_in", "doc_len", "fingerprint", "flat_pos", "flat_tfs", "ids", "indptr", "vocab_blob", "vocab_offsets")
 
     def __init__(self, ids: np.ndarray, doc_len: np.ndarray, avgdl: float,
                  vocab_blob: bytes, vocab_offsets: np.ndarray, indptr: np.ndarray,
@@ -120,7 +119,7 @@ class InRamBM25:
         self.fingerprint = None  # (chunks count, max id) when a sealed sidecar carries it
 
     @classmethod
-    def build(cls, rows: Iterable[tuple[int, str]]) -> "InRamBM25":
+    def build(cls, rows: Iterable[tuple[int, str]]) -> InRamBM25:
         started = time.perf_counter()
         # `rows` may be a generator over the chunk table: consuming it lazily
         # keeps one document's text alive at a time instead of all 322 MB of
@@ -211,7 +210,7 @@ class InRamBM25:
         self.flat_tfs = np.load(prefix + ".tfs.npy", mmap_mode="r")
 
     @classmethod
-    def from_arrays(cls, arrays: dict) -> "InRamBM25":
+    def from_arrays(cls, arrays: dict) -> InRamBM25:
         index = cls.__new__(cls)
         index.ids = _narrow(arrays["ids"])
         index.doc_len = arrays["doc_len"]
@@ -231,7 +230,7 @@ class InRamBM25:
         lo, hi = self.vocab_offsets[index], self.vocab_offsets[index + 1]
         return self.vocab_blob[lo:hi].decode("utf-8")
 
-    def _exact_positions(self, token: str) -> "np.ndarray | None":
+    def _exact_positions(self, token: str) -> np.ndarray | None:
         """Chunk positions of the exact term, or None when it is not indexed."""
         n_terms = len(self.vocab_offsets) - 1
         lo, hi = 0, n_terms
@@ -360,7 +359,7 @@ class InRamBM25:
 
 
 
-def write_sealed_segments(path, index: "InRamBM25", vault, seg_postings: int = SEG_POSTINGS,
+def write_sealed_segments(path, index: InRamBM25, vault, seg_postings: int = SEG_POSTINGS,
                           retire=None) -> None:
     """Write `index` as an AFS2 sidecar: sealed JSON/npz header + sealed segments.
 
@@ -375,7 +374,7 @@ def write_sealed_segments(path, index: "InRamBM25", vault, seg_postings: int = S
     close between retries; by the time it is closed the search cache already
     serves the fresh RAM index, so no query reads from a closed mapping.
     """
-    total = int(len(index.flat_pos))
+    total = len(index.flat_pos)
     pos_bytes = np.ascontiguousarray(index.flat_pos).tobytes()
     tfs_bytes = np.ascontiguousarray(index.flat_tfs).tobytes()
     # Postings are highly repetitive; zstd cuts the sealed sidecar roughly in
@@ -490,8 +489,17 @@ class SealedSegmentBM25(InRamBM25):
     the store can hold either without caring.
     """
 
-    __slots__ = ("_map", "_file", "_vault", "_seg_postings", "_seg_sealed",
-                 "_segs_start", "_lru", "_compressed", "_decompressor")
+    __slots__ = (
+        "_compressed",
+        "_decompressor",
+        "_file",
+        "_lru",
+        "_map",
+        "_seg_postings",
+        "_seg_sealed",
+        "_segs_start",
+        "_vault",
+    )
 
     def __init__(self, header_arrays: dict, map_, file, vault, segs_start: int) -> None:
         self.ids = _narrow(header_arrays["ids"])
@@ -581,13 +589,13 @@ class SealedSegmentBM25(InRamBM25):
         )
 
     @classmethod
-    def open(cls, path, vault) -> "SealedSegmentBM25 | None":
+    def open(cls, path, vault) -> SealedSegmentBM25 | None:
         """Open an AFS2 sidecar, decrypting only the header. None on any
         mismatch — the caller falls back to the monolithic loader."""
         file = None
         map_ = None
         try:
-            file = open(path, "rb")  # noqa: SIM115 — lives with the index
+            file = open(path, "rb")
             map_ = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
             if map_[:8] != SEG_MAGIC:
                 map_.close()

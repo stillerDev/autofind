@@ -36,7 +36,7 @@ from core.privacy import match_reason, purge_indexed
 from core.query import ParsedQuery, understand
 from core.scanner import iter_entries, kind_for
 from core.search import build_match_query, hybrid_search, similar_images
-from core.store import Store, _best_copy, _simhash, SCHEMA_VERSION
+from core.store import SCHEMA_VERSION, Store, _best_copy, _simhash
 from core.watch import Watcher
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -822,7 +822,7 @@ class ArchiveEmailTests(unittest.TestCase):
 
             single = root / "lines.txt.gz"
             with gzip.open(single, "wb") as handle:
-                handle.write("сжатая строка с текстом".encode("utf-8"))
+                handle.write("сжатая строка с текстом".encode())
             self.assertIn("сжатая строка", extract_archive(single))
 
     def test_eml_reduces_html_to_readable_text(self):
@@ -835,7 +835,7 @@ class ArchiveEmailTests(unittest.TestCase):
                 "Content-Type: text/html; charset=utf-8\r\n"
                 "\r\n"
                 "<html><body><p>К оплате <b>1200</b> рублей.</p>"
-                "<style>.x{display:none}</style></body></html>\r\n".encode("utf-8")
+                "<style>.x{display:none}</style></body></html>\r\n".encode()
             )
             text = extract_eml(path)
             self.assertIn("Счёт за август", text)

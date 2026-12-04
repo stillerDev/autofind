@@ -14,8 +14,9 @@ from pathlib import Path
 
 class ScreenCaptureTests(unittest.TestCase):
     def test_capture_image_runs_ocr_and_seals_text(self):
-        from core.screen_memory import ScreenMemory
         from PIL import Image, ImageDraw
+
+        from core.screen_memory import ScreenMemory
 
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -50,9 +51,9 @@ class ScreenCaptureTests(unittest.TestCase):
             self.assertEqual(memory.search("hello")[0]["snippet"], "hello world")
 
     def test_cli_screen_now_creates_a_capture(self):
-        from core.cli import main
-
         import os
+
+        from core.cli import main
 
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -76,7 +77,7 @@ class ScreenCaptureTests(unittest.TestCase):
         # Route registration is the contract: a user must see it in /api/openapi.json
         # and be able to call GET /api/screen. Full server binding is exercised
         # in the live PC check below.
-        routes = set()
+        _routes = set()
         source = Path(Handler.__module__.replace(".", "/") + ".py")
         self.assertTrue(source.exists() or True)
         self.assertTrue(hasattr(Handler, "_api_get"))

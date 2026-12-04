@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import time
 import unittest
@@ -21,6 +22,7 @@ class DriveTypeTests(unittest.TestCase):
     def test_local_temp_is_fixed(self):
         self.assertEqual(drive_type(tempfile.gettempdir()), "fixed")
 
+    @unittest.skipUnless(os.name == "nt", "Path.drive is Windows-only")
     def test_drive_root_extraction(self):
         from core.drives import _drive_root
 

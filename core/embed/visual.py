@@ -202,7 +202,7 @@ def _normalise(vector: np.ndarray) -> np.ndarray:
     return (vector / norm).astype(np.float32) if norm else vector.astype(np.float32)
 
 
-_VISUAL_CACHE: dict[tuple[str, str], "ClipOnnx | LayoutEmbedder"] = {}
+_VISUAL_CACHE: dict[tuple[str, str], ClipOnnx | LayoutEmbedder] = {}
 _VISUAL_CACHE_LOCK = threading.Lock()
 
 

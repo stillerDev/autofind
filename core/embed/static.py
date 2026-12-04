@@ -20,8 +20,8 @@ from __future__ import annotations
 
 import mmap
 import struct
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable
 
 from ..lazynp import np
 
@@ -84,7 +84,7 @@ class StaticEmbedder:
         # added tokens) are handled at lookup time.
         self.vocab = vocab
 
-        self._file = open(table_path, "rb")  # noqa: SIM115 — lives with the embedder
+        self._file = open(table_path, "rb")
         self._map = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
         offset = HEADER.size
         self._scales = np.ndarray((vocab,), dtype=np.float32, buffer=self._map, offset=offset)
@@ -119,7 +119,7 @@ class StaticEmbedder:
             self._file.close()
             self._file = None
 
-    def __enter__(self) -> "StaticEmbedder":
+    def __enter__(self) -> StaticEmbedder:
         return self
 
     def __exit__(self, *exc_info) -> None:

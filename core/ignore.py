@@ -50,7 +50,7 @@ def _glob_to_regex(pattern: str, case_insensitive: bool = False) -> re.Pattern:
 
 
 class Rule:
-    __slots__ = ("pattern", "negated", "dir_only", "anchored", "regex")
+    __slots__ = ("anchored", "dir_only", "negated", "pattern", "regex")
 
     def __init__(
         self, pattern: str, negated: bool, dir_only: bool, anchored: bool,

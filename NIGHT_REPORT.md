@@ -1,5 +1,11 @@
 # AutoFind night-shift report
 
+> **Historical snapshot, not a current benchmark.** The commit hashes below
+> (f80c6fe, 9447111, 051d459, 2adb287, 052c9b6) are no longer in this
+> repository's history — it was rewritten after that night. The v9 numbers in
+> this file are kept for context only. Current measurements live in `BENCH.md`;
+> current changes live in `CHANGELOG.md`.
+
 **Date:** 2026-11-12
 **Session:** Performance vs Kensaku v1.0.17 → memory → encryption → UX → roadmap
 

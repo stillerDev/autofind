@@ -7,7 +7,6 @@ docs. All three live beside the index; none of them exist in kensaku.
 
 from __future__ import annotations
 
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -78,9 +77,10 @@ class NotesTagsMdTests(unittest.TestCase):
             store.close()
 
     def test_markdown_export_has_headers_and_snippets(self):
-        from core.cli import main
         import io
         from contextlib import redirect_stdout
+
+        from core.cli import main
         out_path = Path(self.tmp.name) / "out.md"
         buf = io.StringIO()
         with redirect_stdout(buf):

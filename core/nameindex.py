@@ -30,11 +30,10 @@ import hashlib
 import re
 import threading
 import time
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
 from .lazynp import np
-
 from .store import char_mask
 
 # Beyond this many survivors the Python scorer (non-ASCII fallback) sets the
@@ -128,14 +127,33 @@ class NameIndex:
     """
 
     __slots__ = (
-        "ids", "masks", "sizes", "mtimes", "build_seconds",
-        "blob", "blob_array", "offsets", "name_len", "name_chars",
-        "name_blob", "name_blob_array", "name_offsets",
-        "path_blob", "path_blob_array", "path_offsets",
-        "path_lower_blob", "path_lower_array", "path_lower_offsets",
-        "kind_codes", "kind_vocab",
-        "alpha_starts", "alpha_positions",
-        "_names_view", "_lowered_view", "_paths_view", "_kinds_view",
+        "_kinds_view",
+        "_lowered_view",
+        "_names_view",
+        "_paths_view",
+        "alpha_positions",
+        "alpha_starts",
+        "blob",
+        "blob_array",
+        "build_seconds",
+        "ids",
+        "kind_codes",
+        "kind_vocab",
+        "masks",
+        "mtimes",
+        "name_blob",
+        "name_blob_array",
+        "name_chars",
+        "name_len",
+        "name_offsets",
+        "offsets",
+        "path_blob",
+        "path_blob_array",
+        "path_lower_array",
+        "path_lower_blob",
+        "path_lower_offsets",
+        "path_offsets",
+        "sizes",
     )
 
     def __init__(
@@ -341,7 +359,7 @@ class NameIndex:
 
     @classmethod
     def from_arrays(cls, arrays: dict, build_seconds: float = 0.0,
-                    blobs: tuple | None = None) -> "NameIndex":
+                    blobs: tuple | None = None) -> NameIndex:
         """Rebuild from a sidecar's payloads. `blobs`, when given, are the four
         uint8 views of the mmapped `.nameidx.bin` companion file: the text
         stays file-backed instead of becoming ~25 MB of private RAM. Without
@@ -438,7 +456,7 @@ class NameIndex:
         return self._kinds_view
 
     @classmethod
-    def from_rows(cls, rows: Sequence, build_seconds: float = 0.0) -> "NameIndex":
+    def from_rows(cls, rows: Sequence, build_seconds: float = 0.0) -> NameIndex:
         count = len(rows)
         ids = np.empty(count, dtype=np.int64)
         masks = np.empty(count, dtype=np.int64)

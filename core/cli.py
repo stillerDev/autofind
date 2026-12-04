@@ -465,7 +465,13 @@ def main(argv: list[str] | None = None) -> int:
         return module.main()
 
     if args.command == "update":
-        from .updater import check_update, download_update, apply_update, UpdateError, current_version
+        from .updater import (
+            UpdateError,
+            apply_update,
+            check_update,
+            current_version,
+            download_update,
+        )
         try:
             info = check_update()
         except UpdateError as exc:
@@ -602,7 +608,7 @@ def _cmd_autostart(args) -> int:
     return 0
 
 
-def _shell_binary() -> "Path | None":
+def _shell_binary() -> Path | None:
     """The native WebView2 shell, when it has been built for this layout."""
     import sys as _sys
     from pathlib import Path as _Path
@@ -771,7 +777,6 @@ def _server_search(config: IndexConfig, db_path: Path, args) -> dict | None:
         return None
     query = " ".join(args.query)
     from urllib.parse import urlencode
-
     from urllib.request import urlopen
 
     params = {"q": query, "limit": str(max(args.limit, 1)), "offset": str(args.offset)}
@@ -1382,7 +1387,7 @@ def _cmd_backup(args, config: IndexConfig, db_path: Path) -> int:
     return 0
 
 
-def _cmd_restore(args, config: "IndexConfig") -> int:
+def _cmd_restore(args, config: IndexConfig) -> int:
     """Restore a backup with the same verified path the API/transfer layer uses."""
     from .transfer import import_index, import_status
 
@@ -1468,7 +1473,7 @@ def _cmd_open_top(args, config: IndexConfig, db_path: Path) -> int:
         print("no results", file=sys.stderr)
         return 1
     print(hit.path)
-    os.startfile(hit.path)  # noqa: S606 - a local indexed file, user-asked
+    os.startfile(hit.path)
     return 0
 
 

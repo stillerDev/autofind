@@ -261,9 +261,21 @@ class Pack:
     """
 
     __slots__ = (
-        "path", "dim", "count", "capacity", "orig_count", "_map",
-        "ids", "matrix", "sketches", "inverse", "orig_ids",
-        "_sketch_tries", "_sketch_accepts", "_sketch_mode", "_sketch_lock",
+        "_map",
+        "_sketch_accepts",
+        "_sketch_lock",
+        "_sketch_mode",
+        "_sketch_tries",
+        "capacity",
+        "count",
+        "dim",
+        "ids",
+        "inverse",
+        "matrix",
+        "orig_count",
+        "orig_ids",
+        "path",
+        "sketches",
     )
 
     def __init__(self, path: Path, dim: int, count: int, capacity: int,
@@ -302,7 +314,7 @@ class Pack:
         self._sketch_lock = threading.Lock()
 
     @classmethod
-    def open(cls, path: str | Path, dim: int) -> "Pack | None":
+    def open(cls, path: str | Path, dim: int) -> Pack | None:
         path = Path(path)
         try:
             with open(path, "rb") as handle:
@@ -776,17 +788,17 @@ class HotLayer:
     atomically while another process is loading it.
     """
 
-    __slots__ = ("ids", "matrix", "count", "dim", "max_id")
+    __slots__ = ("count", "dim", "ids", "matrix", "max_id")
 
     def __init__(self, ids: np.ndarray, matrix: np.ndarray, dim: int) -> None:
         self.ids = ids
         self.matrix = matrix
-        self.count = int(len(ids))
+        self.count = len(ids)
         self.dim = dim
         self.max_id = int(ids[-1]) if self.count else 0  # built ORDER BY id
 
     @classmethod
-    def open(cls, path: str | Path, dim: int) -> "HotLayer | None":
+    def open(cls, path: str | Path, dim: int) -> HotLayer | None:
         try:
             path = Path(path)
             raw = path.read_bytes()[:HOT_HEADER.size]
@@ -812,7 +824,7 @@ class HotLayer:
             return None
 
     @classmethod
-    def from_rows(cls, rows: list, dim: int) -> "HotLayer | None":
+    def from_rows(cls, rows: list, dim: int) -> HotLayer | None:
         """Build from `(id, vec blob)` rows straight out of SQLite."""
         if not rows:
             return None
@@ -883,7 +895,7 @@ class CompositePack:
     original row with its own id, which is what the full scan reports too).
     """
 
-    __slots__ = ("base", "hot", "count", "orig_count", "dim")
+    __slots__ = ("base", "count", "dim", "hot", "orig_count")
 
     def __init__(self, base: Pack, hot: HotLayer) -> None:
         self.base = base
@@ -917,9 +929,9 @@ class CompositePack:
 
 
 class _PackEntry:
-    __slots__ = ("stamps", "pack", "uses")
+    __slots__ = ("pack", "stamps", "uses")
 
-    def __init__(self, stamps: tuple, pack: "Pack") -> None:
+    def __init__(self, stamps: tuple, pack: Pack) -> None:
         self.stamps = stamps
         self.pack = pack
         self.uses = 0
@@ -1069,7 +1081,7 @@ class PackCache:
         return serve
 
     def _delta_locked(self, conn: sqlite3.Connection, db_path: str | Path, dim: int,
-                      base: Pack, table_key: tuple[int, int]) -> tuple["HotLayer | None", bool]:
+                      base: Pack, table_key: tuple[int, int]) -> tuple[HotLayer | None, bool]:
         """Load, validate or rebuild the delta on top of `base`.
 
         The delta is fully determined by the table — every chunk row with an
@@ -1107,7 +1119,7 @@ class PackCache:
         hot.save(hot_path(db_path))
         return hot, True
 
-    def release(self, db_path: str | Path, pack: "Pack") -> None:
+    def release(self, db_path: str | Path, pack: Pack) -> None:
         key = str(pack_path(db_path))
         with self._lock:
             entry = self._entries.get(key)

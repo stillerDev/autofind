@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from core.config import IndexConfig
+from core.embed import HashingEmbedder
 from core.importers import (
     Entry,
     detect_format,
@@ -15,10 +17,8 @@ from core.importers import (
     read_listary,
     seed_index,
 )
-from core.embed import HashingEmbedder
 from core.indexer import run_index
 from core.store import Store
-from core.config import IndexConfig
 
 EFU = (
     "Filename,Size,Date Modified,Date Created,Attributes\n"

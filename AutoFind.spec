@@ -9,7 +9,7 @@ from PyInstaller.utils.hooks import collect_all
 ROOT = Path(SPECPATH) if "SPECPATH" in globals() else Path.cwd()
 datas = [('web', 'web'), ('models/manifest.json', 'models')]
 binaries = []
-hiddenimports = ['clr', 'pypdf', 'docx', 'watchdog.observers']
+hiddenimports = ['clr', 'pypdf', 'docx']
 
 # Optional native hot path. Build it with `python native/build_native.py`
 # before packaging. If it is absent, core/indexer.py falls back to Python and

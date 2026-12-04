@@ -167,8 +167,8 @@ def self_test(db_path, sample: int = 20, model_dir: Path | None = None) -> dict:
     try:
         # The embedder name must match the index's, or Store._check_embedder
         # refuses the open and the check reports a false "cannot open".
-        from .embed import get_embedder as _get_embedder
         from .config import default_home as _default_home
+        from .embed import get_embedder as _get_embedder
 
         # A custom AUTOFIND_HOME/index must open with *its* embedder, not the
         # one in the default home — otherwise every check reports "cannot open".
@@ -289,7 +289,7 @@ def collect(config: IndexConfig, db_path: Path | None = None) -> dict:
         "app": _app_report(),
         "privacy": {"enabled": config.privacy, **describe_privacy()},
         "models_dir": str(config.model_dir),
-        "models": {path: size for path, size in _model_files(config.model_dir).items()},
+        "models": dict(_model_files(config.model_dir).items()),
         "bundle": estimate_bundle(config),
     }
 

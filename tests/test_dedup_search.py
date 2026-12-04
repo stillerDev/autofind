@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from core.vectors import Pack, build_pack
+from core.vectors import build_pack
 
 
 def make_rows(count: int, dup_ratio: float, dim: int = 384, seed: int = 7) -> tuple[np.ndarray, np.ndarray]:
@@ -96,7 +96,7 @@ class DedupEquivalenceTests(unittest.TestCase):
 
     def test_no_duplicates_degenerates_to_full_scan(self):
         rows, _ = make_rows(self.COUNT, dup_ratio=0.0)
-        rng = np.random.default_rng(9)
+        _rng = np.random.default_rng(9)
         with tempfile.TemporaryDirectory() as tmp:
             pack = make_pack(tmp, rows)
             try:
@@ -158,7 +158,7 @@ class MaxIdDuplicateTests(unittest.TestCase):
 class DedupSpeedTests(unittest.TestCase):
     def test_dedup_scan_is_faster_and_exact(self):
         rows, _ = make_rows(237_024, dup_ratio=0.28, seed=3)
-        rng = np.random.default_rng(4)
+        _rng = np.random.default_rng(4)
         with tempfile.TemporaryDirectory() as tmp:
             pack = make_pack(tmp, rows)
             try:

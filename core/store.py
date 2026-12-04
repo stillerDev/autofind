@@ -26,19 +26,20 @@ import zlib
 from array import array
 from bisect import bisect_right
 from collections import OrderedDict
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from functools import lru_cache, wraps
 from itertools import groupby
 from pathlib import Path
-from typing import Callable, Iterable, Iterator, Sequence
+from typing import Any
 
-from .config import MAX_TEXT_FIELD_CHARS
-from .lazynp import np
-
-from . import vectors as vecstore
-from . import vault as vault_mod
 from . import bm25 as bm25mod
 from . import filevec
+from . import vault as vault_mod
+from . import vectors as vecstore
 from .chunker import chunk_spans, normalize
+from .cjk import cjk_bigrams
+from .config import MAX_TEXT_FIELD_CHARS
+from .lazynp import np
 
 _BM25: dict = {"key": None, "index": None, "building_fp": None}
 # Reentrant: the sealed fallback rebuild runs while inram_bm25 still holds
@@ -68,7 +69,7 @@ def clear_bm25_cache() -> None:
 # AES-GCM opens plus zlib inflates, which measured at ~11 ms of a ~39 ms warm
 # query. The hash IS the content: the same hash always decrypts to the same
 # plaintext, so a bounded LRU here is safe for the life of the process.
-_DATA_CACHE: "OrderedDict[str, bytes]" = OrderedDict()
+_DATA_CACHE: OrderedDict[str, bytes] = OrderedDict()
 _DATA_CACHE_LOCK = threading.Lock()
 # A warm server re-decrypts a blob in ~0.2 ms, so a 12 MB plaintext window is
 # enough to absorb result pages without pinning tens of MB of document text.
@@ -138,7 +139,7 @@ def _data_cache_put(key: str, blob: bytes) -> None:
 # hit; the same hot documents keep paying their zlib inflate on every query
 # (~3 ms per page of results). The decoded block is the same every time the
 # hash is the same, so this is the same kind of safe LRU as `_DATA_CACHE`.
-_BLOCK_CACHE: "OrderedDict[tuple[str, int], str]" = OrderedDict()
+_BLOCK_CACHE: OrderedDict[tuple[str, int], str] = OrderedDict()
 _BLOCK_CACHE_MAX_ENTRIES = 256
 
 # One packed-bits array per database, shared process-wide: 4.8 MB at 100k
@@ -169,7 +170,6 @@ INRAM_BM25_MIN_CHUNKS = 1_000
 # degraded instead of pinning the request thread for the ~85 s a 763k-chunk
 # tokenization takes.
 BM25_QUERY_WAIT_S = 1.0
-from .cjk import cjk_bigrams
 
 SCHEMA = """
 -- The directory part of a path is stored once per distinct prefix: a corpus
@@ -775,7 +775,7 @@ def _quantize_vector_rows(conn: sqlite3.Connection, batch: int = 4000) -> None:
 TEXT_BLOCK_CHARS = 16384
 
 
-def _pack_text(text: str) -> tuple[str, int, int, bytes, bytes]:
+def _pack_text(text: str) -> tuple[bytes, int, int, bytes, bytes]:
     """(content hash, length, block size, block offsets, compressed blocks).
 
     zlib, not zstd: it is in the standard library, so the frozen build and a
@@ -1029,8 +1029,8 @@ def _fold_chunk_text(conn: sqlite3.Connection, batch: int = 2000) -> None:
         "SELECT id, file_id, ord, text FROM chunks ORDER BY file_id, ord"
     )
     chunk_rows: list[tuple[int, int, int, int, int]] = []
-    text_rows: dict[str, tuple[str, int, int, bytes, bytes]] = {}
-    hashes: dict[int, str] = {}
+    text_rows: dict[bytes, tuple[bytes, int, int, bytes, bytes]] = {}
+    hashes: dict[int, bytes] = {}
     file_id: int | None = None
     parts: list[str] = []
     ids: list[int] = []
@@ -1352,7 +1352,7 @@ class Store:
         embedder: str = "hashing-384",
         dim: int = 384,
         readonly: bool = False,
-        cache: "VectorCache | None" = None,
+        cache: VectorCache | None = None,
         vector_backend: str = "pack",
         ram_bm25: bool | None = None,
         cache_kb: int | None = None,
@@ -1512,7 +1512,7 @@ class Store:
 
     def self_test(self) -> dict:
         """Integrity check: counts, orphans, sealed state."""
-        report = {"ok": True, "issues": []}
+        report: dict[str, Any] = {"ok": True, "issues": []}
         try:
             for name, sql in (
                 ("files", "SELECT COUNT(*) FROM files"),
@@ -1652,7 +1652,7 @@ class Store:
                 "kind, doc_date, indexed_at) VALUES(?,?,?,?,?,?,?,?,?)",
                 values,
             )
-            return int(cursor.lastrowid)
+            return int(cursor.lastrowid or 0)
         self.conn.execute(
             "INSERT INTO file_rows(dir_id, name, char_mask, size, mtime, sha256, kind, doc_date, indexed_at) "
             "VALUES(?,?,?,?,?,?,?,?,?) "
@@ -1745,7 +1745,7 @@ class Store:
         text: str | Sequence[str],
         spans: Sequence[tuple[int, int]] | np.ndarray | None = None,
         vectors: np.ndarray | None = None,
-        packed: tuple[str, int, int, bytes, bytes] | None = None,
+        packed: tuple[bytes, int, int, bytes, bytes] | None = None,
         fresh: bool = False,
     ) -> int:
         """Write one document: its text once, its chunk spans, its vector.
@@ -2213,7 +2213,7 @@ class Store:
 
     _bm25_key: tuple | None = None
 
-    def inram_bm25(self, wait: float | None = None) -> "bm25mod.InRamBM25 | None":
+    def inram_bm25(self, wait: float | None = None) -> bm25mod.InRamBM25 | None:
         """The in-RAM BM25 index for this database, or None until ready.
 
         Off for one-shot CLI searches (`ram_bm25=False`): at 298k chunks the
@@ -2436,12 +2436,12 @@ class Store:
         row = self.conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM chunks").fetchone()
         return (int(bm25mod.BM25_LAYOUT), int(row[0]), int(row[1]))
 
-    def _bm25_sidecar_prefix(self, fp: tuple[int, int, int]) -> "Path":
+    def _bm25_sidecar_prefix(self, fp: tuple[int, int, int]) -> Path:
         from pathlib import Path as _Path
 
         return _Path(str(self.path) + f".bm25.{fp[1]}x{fp[2]}")
 
-    def _load_bm25_memmap(self, fp: tuple[int, int]):
+    def _load_bm25_memmap(self, fp: tuple[int, int, int]):
         """Restore the mmap-backed CSR from the fingerprinted sidecar, or None."""
         prefix = self._bm25_sidecar_prefix(fp)
         if not (os.path.exists(str(prefix) + ".pos.npy")
@@ -2468,7 +2468,7 @@ class Store:
             index.vocab_blob = meta["vocab_blob"].tobytes()
             index.vocab_offsets = bm25mod._narrow(meta["vocab_offsets"])
             index.indptr = bm25mod._narrow(meta["indptr"])
-            index.fingerprint = fp
+            index.fingerprint = fp  # type: ignore[assignment]
             index.built_in = float(meta["build_seconds"][0])
             if int(index.ids.shape[0]) != int(fp[1]):
                 return None  # a fingerprint collision must not serve lies
@@ -2637,7 +2637,7 @@ class Store:
         if self._sidecar_matches(fp):
             return False
         index = bm25mod.InRamBM25.build(_iter_chunk_texts(self.conn))
-        index.fingerprint = fp
+        index.fingerprint = fp  # type: ignore[assignment]
         self._write_sealed_bm25(index, fp)
         self._remember_sealed_fp(fp)
         return True
@@ -2679,7 +2679,8 @@ class Store:
         for row in rows:
             done += 1
             _tick(done, total, "seal")
-            sets, vals = [], []
+            sets: list[str] = []
+            vals: list[object] = []
             ocr = row["ocr_text"]
             if ocr and not vault.is_sealed(ocr if isinstance(ocr, bytes) else ocr.encode("utf-8")):
                 sets.append("ocr_text = ?")
@@ -2771,7 +2772,8 @@ class Store:
         for row in rows:
             done += 1
             _tick(done, total, "unseal")
-            sets, vals = [], []
+            sets: list[str] = []
+            vals: list[object] = []
             ocr = row["ocr_text"]
             if isinstance(ocr, (bytes, bytearray)) and vault.is_sealed(ocr):
                 sets.append("ocr_text = ?")
@@ -3167,8 +3169,8 @@ class Store:
         )
         out: list[dict] = []
         scanned = 0
-        for _, rows in groupby(cursor, key=lambda row: int(row["file_id"])):
-            rows = list(rows)
+        for _, group in groupby(cursor, key=lambda row: int(row["file_id"])):
+            rows = list(group)
             stored_row = stored.get(rows[0]["text_hash"] or "")
             text = _row_text(stored_row) if stored_row else ""
             if not text:
@@ -3631,7 +3633,7 @@ class Store:
         )
         return len(symbols)
 
-    def find_symbols(self, name: str, limit: int = 40, offset: int = 0) -> list[sqlite3.Row]:
+    def find_symbols(self, name: str, limit: int = 40, offset: int = 0) -> list[dict]:
         """Exact name first, then prefix, then substring — one query, one order.
 
         A symbol search is almost always a name you half-remember, so the
@@ -3686,7 +3688,7 @@ class Store:
             _reraises_unless_missing(exc)
             return []
 
-    def stats(self) -> dict[str, int]:
+    def stats(self) -> dict[str, object]:
         def scalar(sql: str) -> int:
             return int(self.conn.execute(sql).fetchone()[0])
 
@@ -3765,7 +3767,7 @@ class Store:
         vecstore.PACKS.unref(self.path)
         self.conn.close()
 
-    def __enter__(self) -> "Store":
+    def __enter__(self) -> Store:
         return self
 
     def __exit__(self, *exc_info) -> None:
@@ -3798,7 +3800,7 @@ class VectorCache:
         self._ids: np.ndarray | None = None
         self._matrix: np.ndarray | None = None
 
-    def get(self, store: "Store") -> tuple[np.ndarray, np.ndarray]:
+    def get(self, store: Store) -> tuple[np.ndarray, np.ndarray]:
         key = (str(store.path), _file_stamps(store.path))
         with self._lock:
             if key == self._key and self._ids is not None and self._matrix is not None:

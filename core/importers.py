@@ -65,7 +65,7 @@ def filetime_to_unix(ticks: int) -> float:
 def read_efu(path: str | Path) -> list[Entry]:
     """Everything's EFU export. Malformed rows are skipped, not fatal."""
     entries: list[Entry] = []
-    with open(path, "r", encoding="utf-8-sig", newline="") as handle:
+    with open(path, encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
         for row in reader:
             filename = (row.get("Filename") or row.get("filename") or "").strip()
@@ -85,9 +85,8 @@ def read_efu(path: str | Path) -> list[Entry]:
                 if re.fullmatch(r"\d{10,}", raw_time):
                     mtime = filetime_to_unix(int(raw_time))
                 elif raw_time:
-                    from email.utils import parsedate_to_datetime
-
                     import datetime
+                    from email.utils import parsedate_to_datetime
 
                     try:
                         mtime = datetime.datetime.fromisoformat(
@@ -104,7 +103,7 @@ def read_efu(path: str | Path) -> list[Entry]:
 def read_listary(path: str | Path) -> list[Entry]:
     """A Listary exported list: one absolute Windows path per line."""
     entries: list[Entry] = []
-    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+    with open(path, encoding="utf-8", errors="replace") as handle:
         for line in handle:
             line = line.strip().strip('"')
             if not line or not PATH_RE.match(line):
@@ -119,7 +118,7 @@ def read_listary(path: str | Path) -> list[Entry]:
 
 def detect_format(path: str | Path) -> str:
     """'efu' when the file starts with an EFU header, else 'listary'."""
-    with open(path, "r", encoding="utf-8-sig", errors="replace") as handle:
+    with open(path, encoding="utf-8-sig", errors="replace") as handle:
         head = handle.read(4096)
     if "Filename" in head and ("Date Modified" in head or "Size" in head):
         return "efu"
@@ -189,7 +188,7 @@ def _read_everything(path: Path) -> ImportedRules:
     roots: list[str] = []
     exclusions: list[str] = []
     fallback = ""
-    with open(path, "r", encoding="utf-8-sig", errors="replace") as handle:
+    with open(path, encoding="utf-8-sig", errors="replace") as handle:
         for line in handle:
             key, _, value = line.partition("=")
             key = key.strip().lower()
@@ -225,7 +224,7 @@ def _read_recoll(path: Path) -> ImportedRules:
     roots = [
         part for part in (p.strip() for p in values.get("topdirs", "").split()) if part
     ]
-    exclusions = []
+    exclusions: list[str] = []
     for key in ("skippedpaths", "skippednames"):
         raw = values.get(key, "")
         raw = raw.replace("(", " ").replace(")", " ")

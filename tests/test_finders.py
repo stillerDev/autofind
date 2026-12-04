@@ -119,11 +119,15 @@ class FinderTests(unittest.TestCase):
         self.assertEqual(after, before - 1)
 
     def test_top_ranks_by_opens(self):
-        store = Store(self.db, embedder_name := HashingEmbedder().name,
-                      embedder_dim := HashingEmbedder().dim)
+        store = Store(self.db, _embedder_name := HashingEmbedder().name,
+                      _embedder_dim := HashingEmbedder().dim)
         try:
+            # Clear usage first: this class shares one index across tests, and
+            # a row left by another finder must not decide the top rank.
+            store.conn.execute("DELETE FROM usage")
             row = store.conn.execute(
                 "SELECT id FROM files WHERE name = 'huge.bin'").fetchone()
+            self.assertIsNotNone(row, "the fixture must index huge.bin")
             store.conn.execute(
                 "INSERT INTO usage(file_id, opens, last_open) VALUES (?, 7, ?)",
                 (row[0], time.time()))

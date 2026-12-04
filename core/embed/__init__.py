@@ -14,16 +14,17 @@ import os
 import threading
 from pathlib import Path
 
+from ..config import DEFAULT_TEXT_EMBEDDER
+from .hashing import HashingEmbedder
+from .onnx_e5 import EmbedderUnavailable, OnnxE5
+from .static import StaticEmbedder, StaticUnavailable
+
 # Building the static pack parses a ~17 MB tokenizer and mmaps a ~96 MB table.
 # That is a one-time cost: the embedder is stateless per query, so servers and
 # repeated CLI calls must share one instance instead of paying it every request.
 _EMBEDDER_CACHE: dict[tuple[str, str], object] = {}
 _EMBEDDER_LOCK = threading.Lock()
 
-from ..config import DEFAULT_TEXT_EMBEDDER
-from .hashing import HashingEmbedder
-from .onnx_e5 import EmbedderUnavailable, OnnxE5
-from .static import StaticEmbedder, StaticUnavailable
 
 __all__ = [
     "ClipOnnx",

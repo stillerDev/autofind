@@ -75,7 +75,7 @@ class CleanupConfig:
     sidecar_max_age: float = _SIDECAR_MAX_AGE
 
     @classmethod
-    def from_env(cls) -> "CleanupConfig":
+    def from_env(cls) -> CleanupConfig:
         def seconds(name: str, default: float) -> float:
             raw = os.environ.get(name)
             if raw is None:

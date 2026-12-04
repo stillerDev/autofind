@@ -9,9 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import os
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Iterator
 
 from .config import MAX_FILE_BYTES
 from .ignore import IGNORE_FILES, IgnoreSet
@@ -84,8 +84,8 @@ VIDEO_EXT = {
 MEDIA_EXT = AUDIO_EXT | VIDEO_EXT
 
 KIND_BY_EXT = {
-    **{ext: "text" for ext in TEXT_EXT},
-    **{ext: "code" for ext in CODE_EXT},
+    **dict.fromkeys(TEXT_EXT, "text"),
+    **dict.fromkeys(CODE_EXT, "code"),
     ".pdf": "pdf",
     ".docx": "docx",
     ".pptx": "pptx",
@@ -98,10 +98,10 @@ KIND_BY_EXT = {
     ".rtf": "rtf",
     ".fb2": "fb2", ".mobi": "mobi", ".azw3": "mobi",
     ".ofd": "ofd", ".wps": "wps", ".et": "wps",
-    **{ext: "image" for ext in IMAGE_EXT},
-    **{ext: "archive" for ext in ARCHIVE_EXT},
-    **{ext: "email" for ext in EMAIL_EXT},
-    **{ext: "pst" for ext in PST_EXT},
+    **dict.fromkeys(IMAGE_EXT, "image"),
+    **dict.fromkeys(ARCHIVE_EXT, "archive"),
+    **dict.fromkeys(EMAIL_EXT, "email"),
+    **dict.fromkeys(PST_EXT, "pst"),
 }
 
 SUPPORTED_KINDS = frozenset({

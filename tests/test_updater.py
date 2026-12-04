@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from core import updater
+from core import release_key, updater
 
 
 class VersionGateTests(unittest.TestCase):
@@ -41,7 +41,10 @@ class VersionGateTests(unittest.TestCase):
         )
         with mock.patch.object(updater, "current_version", return_value="0.1.0"), \
                 mock.patch.object(updater, "urlopen", return_value=_FakeResponse(release)):
-            self.assertIsNone(updater.check_update())
+            # No SHA256SUMS at all: fail closed rather than fall back to a
+            # size-only check the attacker controls just as easily.
+            with self.assertRaises(updater.UpdateError):
+                updater.check_update()
 
 
 class _FakeResponse:
@@ -153,7 +156,8 @@ class RealReleaseFlowTests(unittest.TestCase):
 
         with mock.patch.object(updater, "urlopen", new=fake_urlopen), \
                 mock.patch.object(updater, "current_version",
-                                  return_value="1.2.3"):
+                                  return_value="1.2.3"), \
+                mock.patch.object(release_key, "PUBLIC_KEY_B64", ""):
             info = updater.check_update()
         self.assertIsNotNone(info)
         self.assertEqual(info["version"], "1.2.4")
@@ -191,6 +195,21 @@ class ReplaceTests(unittest.TestCase):
             percent.write_bytes(b"MZ new")
             with self.assertRaises(updater.UpdateError):
                 updater.apply_update(percent, current_exe=current, launch=False)
+
+    def test_refuses_a_percent_in_a_parent_directory_too(self):
+        # `C:\100%\AutoFind\AutoFind.exe` breaks the quoted cmd line exactly
+        # like a `%` in the file name does — the old check only looked at
+        # path.name and would have interpolated this straight into cmd.
+        with tempfile.TemporaryDirectory() as tmp:
+            holder = Path(tmp) / "100% done"
+            holder.mkdir()
+            current = holder / "current.exe"
+            current.write_bytes(b"MZ old")
+            staged = holder / "update.exe"
+            staged.write_bytes(b"MZ new")
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.apply_update(staged, current_exe=current, launch=False)
+            self.assertIn("%", str(caught.exception))
 
     def test_final_hash_check_gates_the_swap(self):
         with tempfile.TemporaryDirectory() as tmp:

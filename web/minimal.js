@@ -52,8 +52,18 @@ function searchSuspended() {
   return state.overSettings || !$("settings-panel").hidden;
 }
 
-async function api(path) {
-  const response = await fetch(path, { headers: { Accept: "application/json" } });
+// Per-boot CSRF token injected into <head> by the server (see app.js).
+function afToken() {
+  const meta = document.querySelector('meta[name="af-token"]');
+  return meta ? meta.content : "";
+}
+
+async function api(path, options) {
+  const init = { ...(options || {}) };
+  const token = afToken();
+  init.headers = { ...(init.headers || {}), Accept: "application/json" };
+  if (token) init.headers["X-AutoFind-Token"] = token;
+  const response = await fetch(path, init);
   let body = null;
   try { body = await response.json(); } catch (error) { body = null; }
   if (!response.ok) throw new Error((body && body.error) || `HTTP ${response.status}`);
@@ -248,7 +258,10 @@ setInterval(renderLastUpdate, FRESHNESS_POLL_MS);
 async function openFile(id, reveal) {
   if (!id) return;
   try {
-    await api(`/api/${reveal ? "reveal" : "open"}?id=${id}`);
+    await api(`/api/${reveal ? "reveal" : "open"}`, {
+      method: "POST",
+      body: JSON.stringify({ id: Number(id) }),
+    });
   } catch (error) {
     $("status").textContent = t("minimal.status.error", { error: error.message });
   }
@@ -274,7 +287,8 @@ async function showDetails() {
     if (seq !== state.detailsSeq) return;
     const shot = (data.image?.thumb || item.kind === "image")
       ? ocrShotMarkup(item.file_id, state.query,
-          data.image?.thumb || `/api/thumb?id=${item.file_id}`)
+          data.image?.thumb
+            || `/api/thumb?id=${item.file_id}&t=${encodeURIComponent(afToken())}`)
       : "";
     body.innerHTML = `<h2>${esc(data.name || item.name)}</h2>
       <p class="path">${esc(data.path || item.path)}</p>

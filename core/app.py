@@ -20,11 +20,10 @@ import threading
 import time
 from pathlib import Path
 
-from . import DEFAULT_PORT
-from . import applock
+from . import DEFAULT_PORT, applock
+from . import vault as _vault_mod
 from .config import mark_onboarding_done, onboarding_done
 from .hotkeys import read_hotkeys as _read_hotkeys
-from . import vault as _vault_mod
 
 APP_TITLE = "AutoFind"
 # The UI has three columns; below ~1280 the right one starts clipping its own
@@ -401,7 +400,7 @@ class _WindowApi:
     in a browser `window.pywebview` is undefined and the buttons stay hidden.
     """
 
-    def __init__(self, app: "_App") -> None:
+    def __init__(self, app: _App) -> None:
         self._app = app
 
     def hide(self) -> bool:
@@ -676,7 +675,7 @@ class _App:
             progress = step / steps
             eased = 1 - (1 - progress) ** 3
             rect = tuple(
-                int(round(begin + (end - begin) * eased))
+                round(begin + (end - begin) * eased)
                 for begin, end in zip(start, target)
             )
             place_window(hwnd, rect)  # type: ignore[arg-type]
@@ -769,7 +768,7 @@ def run_app(
     db_path: Path,
     config,
     port: int = DEFAULT_PORT,
-    hotkey: str | None | object = _HOTKEY_UNSET,
+    hotkey: str | object | None = _HOTKEY_UNSET,
     tray: bool = True,
     start_hidden: bool = False,
     borderless: bool = True,

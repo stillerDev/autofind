@@ -42,7 +42,7 @@ def sidecar_paths(db_path: str | Path) -> list[Path]:
     candidates = [pack_path(db_path), hot_path(db_path), Path(str(db_path) + ".nameidx")]
     # The name index companion carries a content fingerprint in its name.
     try:
-        candidates += [p for p in db_path.parent.glob(db_path.name + ".nameidx.*.bin")]
+        candidates += list(db_path.parent.glob(db_path.name + ".nameidx.*.bin"))
     except OSError:
         pass
     candidates += [Path(str(db_path) + ".bm25seal")]
@@ -180,7 +180,7 @@ def import_index(archive: str | Path, home: str | Path, force: bool = False) -> 
         backup.mkdir(exist_ok=True)
         # -wal and -shm must move with the db: leaving them beside a fresh
         # index.db lets SQLite apply a foreign WAL and corrupt the import.
-        stale = sidecar_paths(db_path) + [db_path,
+        stale = [*sidecar_paths(db_path), db_path,
                                           Path(str(db_path) + "-wal"),
                                           Path(str(db_path) + "-shm")]
         for existing in stale:

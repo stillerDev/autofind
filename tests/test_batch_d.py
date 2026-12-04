@@ -57,7 +57,7 @@ class BatchDTests(unittest.TestCase):
         try:
             file_id, path = store.conn.execute(
                 "SELECT id, path FROM files").fetchone()
-            before = store.conn.execute(
+            _before = store.conn.execute(
                 "SELECT COUNT(*) FROM chunks WHERE file_id = ?",
                 (file_id,)).fetchone()[0]
             # change the file, then reindex just it
@@ -66,7 +66,7 @@ class BatchDTests(unittest.TestCase):
                          encoding="utf-8")
             config = IndexConfig(home=Path(self.tmp.name) / "home")
             chunks = index_single(store, HashingEmbedder(), path, config)
-            after = store.conn.execute(
+            _after = store.conn.execute(
                 "SELECT COUNT(*) FROM chunks WHERE file_id = ?",
                 (file_id,)).fetchone()[0]
             text = store.file_text(file_id)
@@ -80,7 +80,7 @@ class BatchDTests(unittest.TestCase):
         import json
         page = (Path("web") / "index.html").read_text(encoding="utf-8")
         self.assertIn('id="help-overlay"', page)
-        i18n = json.loads(
+        _i18n = json.loads(
             "{" +
             (Path("web") / "i18n.js").read_text(encoding="utf-8")
             .split("const I18N = {", 1)[1]
@@ -89,7 +89,7 @@ class BatchDTests(unittest.TestCase):
             .replace("zh: {", '"zh": {')
         ) if False else None
         # simpler: string presence in all three locales
-        for lang in ("en", "ru", "zh"):
+        for _lang in ("en", "ru", "zh"):
             src = (Path("web") / "i18n.js").read_text(encoding="utf-8")
             self.assertIn('"help.title"', src)
             self.assertIn('"help.density"', src)

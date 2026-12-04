@@ -18,7 +18,6 @@ from PIL import Image, ImageDraw, ImageFont
 
 from core.extract import extract_text
 from core.extract.pdf import (
-    MAX_PAGE_PIXELS,
     SCANNED_MARKER,
     SCANNED_TEXT_CHARS,
     _ocr_page_cap,
@@ -109,7 +108,6 @@ class ScannedPdfTests(unittest.TestCase):
         self.assertEqual(text, "3\n\nocr text", "text layer kept, OCR appended")
 
     def test_ocr_unavailable_falls_back_to_the_marker(self):
-        from core.ocr import OcrUnavailable
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "scan.pdf"

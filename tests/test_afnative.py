@@ -43,10 +43,10 @@ class NativeTextTests(unittest.TestCase):
                     self.assertEqual(text or "", expected_text)
 
     def test_utf8(self):
-        self._check("hello мир\n".encode("utf-8"))
+        self._check("hello мир\n".encode())
 
     def test_utf8_bom(self):
-        self._check(b"\xef\xbb\xbf" + "BOM текст".encode("utf-8"))
+        self._check(b"\xef\xbb\xbf" + "BOM текст".encode())
 
     def test_cp1251(self):
         self._check("привет мир".encode("cp1251"))

@@ -23,16 +23,16 @@ import struct
 import sys
 import threading
 import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Sequence
 
+from . import vault as _vault_mod
 from .config import IndexConfig
 from .embed import get_embedder, get_visual_embedder
 from .idle import IDLE_THRESHOLD_S, IdleGate
 from .indexer import run_index
 from .scanner import iter_entries
-from . import vault as _vault_mod
 from .store import Store
 
 Snapshot = dict[str, tuple[int, float]]
@@ -202,7 +202,7 @@ class Watcher:
             except Exception as exc:  # a broken batch must not kill the watcher
                 self._note_error(f"{type(exc).__name__}: {exc}")
 
-    def _run_events(self, store, embedder, visual, fan: "EventFan") -> None:
+    def _run_events(self, store, embedder, visual, fan: EventFan) -> None:
         pending: dict[str, float] = {}  # path -> when the last event for it landed
         previous = self._snapshot()
         resync = max(self.interval * 15, 60.0)
@@ -301,7 +301,7 @@ class Watcher:
         for row in store.conn.execute("SELECT id, path FROM files").fetchall():
             path = row["path"]
             lowered = path.lower()
-            if not any(lowered == root or lowered.startswith(root + "\\") or lowered.startswith(root + "/") for root in roots):
+            if not any(lowered == root or lowered.startswith((root + "\\", root + "/")) for root in roots):
                 continue
             if path in known or Path(path).exists():
                 continue

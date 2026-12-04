@@ -26,8 +26,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from core import DEFAULT_PORT  # noqa: E402
-from core.config import IndexConfig  # noqa: E402
+from core import DEFAULT_PORT
+from core.config import IndexConfig
 
 # A token from this set anywhere in argv means "the caller wants the CLI".
 COMMANDS = {

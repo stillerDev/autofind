@@ -170,7 +170,7 @@ def download_pack(progress=None) -> Path:
                     raise RuntimeError(f"checksum mismatch after download ({total} bytes)")
                 tmp.replace(path)
                 break
-            except Exception as exc:  # noqa: BLE001 - try the next mirror
+            except Exception as exc:
                 errors.append(f"{url.split('/')[2]}: {exc}")
                 try:
                     path.with_name(path.name + ".part").unlink()
@@ -206,7 +206,9 @@ def gray_from_image(image) -> np.ndarray:
     white (a transparent screenshot would otherwise read as a black page)."""
     rgba = np.asarray(image.convert("RGBA"), dtype=np.uint32)
     alpha = rgba[..., 3]
-    over = lambda channel: (channel * alpha + 255 * (255 - alpha) + 127) // 255
+    def over(channel):
+        return (channel * alpha + 255 * (255 - alpha) + 127) // 255
+
     red = over(rgba[..., 0])
     green = over(rgba[..., 1])
     blue = over(rgba[..., 2])
@@ -445,17 +447,17 @@ def crop_line(
     pad_y = (window * (1.0 + 2.0 * PAD_Y) - 1.0) / 2.0
     height = height * window
     line_h = max(box.height, 1.0)
-    ix0 = int(math.floor(box.x0 - PAD_X * line_h))
-    iy0 = int(math.floor(box.y0 - pad_y * line_h))
-    ix1 = int(math.ceil(box.x1 + PAD_X * line_h))
-    iy1 = int(math.ceil(box.y1 + pad_y * line_h))
+    ix0 = math.floor(box.x0 - PAD_X * line_h)
+    iy0 = math.floor(box.y0 - pad_y * line_h)
+    ix1 = math.ceil(box.x1 + PAD_X * line_h)
+    iy1 = math.ceil(box.y1 + pad_y * line_h)
     cw, ch = max(ix1 - ix0, 1), max(iy1 - iy0, 1)
     crop = np.full((ch, cw), 0 if dark else 255, dtype=np.uint8)
     sy0, sy1 = max(iy0, 0), min(iy1, gray.shape[0])
     sx0, sx1 = max(ix0, 0), min(ix1, gray.shape[1])
     if sy0 < sy1 and sx0 < sx1:
         crop[sy0 - iy0 : sy1 - iy0, sx0 - ix0 : sx1 - ix0] = gray[sy0:sy1, sx0:sx1]
-    out_w = int(round(cw * height / ch))
+    out_w = round(cw * height / ch)
     out_w = min(max(out_w, WIDTH_MULTIPLE), 4096)
     resized = resize(crop, out_w, height)
     ink = resized.astype(np.float32) / 255.0
@@ -643,7 +645,7 @@ def flip(text: str, base_rtl: bool) -> str:
         spans: list[tuple[int, int]] = []
         start: int | None = None
         last = 0
-        for i in list(range(len(kinds))) + [len(kinds)]:
+        for i in [*range(len(kinds)), len(kinds)]:
             k = kinds[i] if i < len(kinds) else "#"
             if k == strong:
                 start = start if start is not None else i
@@ -664,7 +666,7 @@ def flip(text: str, base_rtl: bool) -> str:
         # the units reverse.
         units: list[str] = []
         i = 0
-        for a, b in runs("L", "R") + [(len(clusters), len(clusters))]:
+        for a, b in [*runs("L", "R"), (len(clusters), len(clusters))]:
             units.extend(mirror(cluster) for cluster in clusters[i:a])
             if a < b:
                 units.append("".join(clusters[a:b]))
@@ -823,7 +825,7 @@ def _best(ink: np.ndarray, angles: list[float]) -> float:
 
 
 def _steps(start: float, end: float, step: float) -> list[float]:
-    n = int(math.floor((end - start) / step + 1e-6))
+    n = math.floor((end - start) / step + 1e-6)
     return [start + i * step for i in range(n + 1)]
 
 
@@ -894,7 +896,7 @@ class _Spec:
     window: int
 
     @classmethod
-    def parse(cls, meta: dict) -> "_Spec":
+    def parse(cls, meta: dict) -> _Spec:
         script_groups = list(meta.get("script_groups") or ["base", "cjk", "rtl", "other"])
         vocabs: dict[str, Vocab] = {}
         for name in script_groups:
@@ -963,7 +965,7 @@ class Engine:
         self.script_groups = script_groups or []
 
     @classmethod
-    def load(cls, directory: Path, threads: int = 2) -> "Engine":
+    def load(cls, directory: Path, threads: int = 2) -> Engine:
         spec = _Spec.parse(json.loads((directory / "meta.json").read_text(encoding="utf-8")))
         # A pack without the bare "vocab" entry used to raise a bare KeyError here,
         # which _core() cached as "indra permanently unavailable" with no clue why.

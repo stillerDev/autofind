@@ -65,7 +65,7 @@ def _records(text: str, delimiter: str):
 def _sniff(text: str, hint: str) -> str:
     """The delimiter whose first records agree on the most fields; ties go to
     the earlier candidate, so the hint is tried first."""
-    order = (hint,) + tuple(c for c in _CANDIDATES if c != hint)
+    order = (hint, *(c for c in _CANDIDATES if c != hint))
     best = (hint, 0, 0)
     sample = text[:SNIFF_BYTES]
     for candidate in order:

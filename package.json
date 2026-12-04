@@ -1,0 +1,13 @@
+{
+  "name": "autofind-web-tests",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Dependency lock for the browser-facing checks. The plain tests/test_*.js scripts need no packages; the tests/verify_*.js browser checks need playwright-core.",
+  "scripts": {
+    "test": "node --test tests/test_*.js",
+    "verify:browser": "node tests/verify_grid_filters.js && node tests/verify_setup_lang.js && node tests/verify_setup_autostart.js && node tests/verify_watch_dot.js"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.49.0"
+  }
+}

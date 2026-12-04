@@ -16,9 +16,8 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
-from core.extract import extract_text
 from core.extract import docx as docx_module
-from core.extract import office
+from core.extract import extract_text, office
 from core.extract.office import Budget, BudgetExhausted, _BoundedReader
 
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
@@ -135,8 +134,8 @@ class XlsxBudgetTests(unittest.TestCase):
             with zipfile.ZipFile(path, "w") as archive:
                 _writestr_deflated(
                     archive, "xl/sharedStrings.xml",
-                    '<sst xmlns="%s">%s</sst>'
-                    % (S, "".join(f"<si><t>s{i}</t></si>" for i in range(10))),
+                    '<sst xmlns="{}">{}</sst>'.format(
+                        S, "".join(f"<si><t>s{i}</t></si>" for i in range(10))),
                 )
                 cells = "".join(
                     f'<row r="{i}"><c t="s"><v>{i}</v></c></row>' for i in range(10)

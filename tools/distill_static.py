@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import shutil
-import struct
 import sys
 import time
 from pathlib import Path
@@ -29,7 +28,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from core.embed.static import HEADER, MAGIC  # noqa: E402
+from core.embed.static import HEADER, MAGIC
 
 MODEL_SUBDIR = "e5-small"
 PACK_SUBDIR = "static-e5"

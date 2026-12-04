@@ -17,6 +17,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# One name per feature, so `pip install autofind[all]` and the frozen build
+# install exactly the same set. `requirements.txt` is the full-build mirror
+# and a test below checks that its names never drift from these extras.
 ocr-windows = [
   "winrt-runtime",
   "winrt-Windows.Foundation",
@@ -27,11 +30,26 @@ ocr-windows = [
   "winrt-Windows.Graphics.Imaging",
   "winrt-Windows.Media.Ocr",
 ]
+ocr = ["rapidocr>=3.0", "opencv-python-headless>=4.9,<5", "pymupdf>=1.24"]
+vault = ["argon2-cffi>=23", "zstandard>=0.22"]
 pdf = ["pypdf>=4.0", "pymupdf>=1.24"]
 docx = ["python-docx>=1.1"]
+email = ["extract-msg>=0.48"]
 onnx = ["onnxruntime>=1.18", "tokenizers>=0.15"]
-watch = ["watchdog>=4.0"]
-dev = ["pytest>=8.0"]
+vectors = ["sqlite-vec>=0.1.9", "onnxruntime-directml>=1.18; sys_platform == 'win32'"]
+extract = ["openpyxl>=3.1", "psutil>=5.9", "pytesseract>=0.3"]
+desktop = ["pywebview>=5.0; sys_platform == 'win32'", "pystray>=0.19; sys_platform == 'win32'", "pynput>=1.7; sys_platform == 'win32'"]
+dev = ["pytest>=8.0", "ruff>=0.6", "mypy>=1.11", "coverage[toml]>=7.5"]
+all = [
+  "rapidocr>=3.0", "opencv-python-headless>=4.9,<5", "pymupdf>=1.24",
+  "argon2-cffi>=23", "zstandard>=0.22", "pypdf>=4.0", "python-docx>=1.1",
+  "extract-msg>=0.48", "onnxruntime>=1.18", "tokenizers>=0.15",
+  "sqlite-vec>=0.1.9", "onnxruntime-directml>=1.18; sys_platform == 'win32'",
+  "openpyxl>=3.1", "psutil>=5.9", "pytesseract>=0.3",
+  "pywebview>=5.0; sys_platform == 'win32'",
+  "pystray>=0.19; sys_platform == 'win32'",
+  "pynput>=1.7; sys_platform == 'win32'",
+]
 
 [project.scripts]
 autofind = "core.cli:main"
@@ -42,3 +60,61 @@ packages = ["core", "core.extract", "core.embed", "core.ocr"]
 [tool.setuptools.dynamic]
 # core/__version__.py is the one version literal in the tree.
 version = {attr = "core.__version__.__version__"}
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["build", "dist", "node_modules", "models", "web"]
+
+[tool.ruff.lint]
+# A deliberately narrow set: correctness (E,F), import hygiene (I), modern
+# syntax (UP), likely bugs (B), simplifications (C4, PIE) and ruff's own
+# correctness rules (RUF). Formatting is not enforced — the tree predates it
+# and a mass reformat would bury every real change in noise.
+select = ["E", "F", "W", "I", "UP", "B", "C4", "PIE", "RUF"]
+ignore = [
+  "E501",    # long lines: comments and docstrings are the point here
+  "B905",    # zip(strict=) would change behaviour in tolerant parsers
+  "RUF001",  # Cyrillic in strings is the product, not a typo
+  "RUF002",  # ... and in docstrings
+  "RUF003",  # ... and in comments
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Test doubles carry mutable class attributes (fixture data);
+# that shape is the point, not an accident.
+"tests/*" = ["B011", "RUF012"]
+"_diag.py" = ["E402"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["core"]
+ignore_missing_imports = true
+warn_unused_ignores = false
+warn_redundant_casts = true
+# 172 errors in 26 legacy modules as of 2026-12-04. Every module below is a
+# ratchet tooth: it may leave this list once clean, and nothing may join it.
+# New code is checked from the first line.
+[[tool.mypy.overrides]]
+module = [
+  "core.mcp", "core.nameindex", "core.indexer", "core.ocr.engine",
+  "core.query", "core.scanner", "core.cli", "core.vectors", "core.search",
+  "core.bm25", "core.app", "core.extract.email", "core.embed.static",
+  "core.migrate", "core.extract.pdf", "core.maintenance", "core.images",
+  "core.extract.office", "core.embed", "core.doctor", "core.watch",
+  "core.shortcut", "core.personal", "core.ocr.indra", "core.extract.dates",
+  "core.extract.archive",
+]
+ignore_errors = true
+
+[tool.coverage.run]
+source = ["core"]
+branch = true
+omit = ["core/__init__.py"]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+# Measured on the Windows suite: 67% branch coverage. Leave headroom for the optional OCR
+# and desktop paths that CI cannot exercise, but fail on a real regression.
+fail_under = 65

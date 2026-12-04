@@ -13,15 +13,16 @@ raw path, so a page cannot ask us to open something we never scanned.
 from __future__ import annotations
 
 import base64
-import fnmatch
-import sqlite3
 import csv
+import fnmatch
+import hmac
 import io
 import json
 import mimetypes
 import os
 import re
 import secrets
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -31,16 +32,21 @@ from dataclasses import replace
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import cast
 from urllib.parse import parse_qs, unquote, urlparse
 
 import numpy as np
 
 from . import autostart, migrate, transfer
+from . import vault as vault_mod
+from .__version__ import __version__ as _APP_VERSION
+from .appstate import AppState
 from .config import (
-    IndexConfig,
     MAX_FILE_BYTES,
     MAX_PATH_CHARS,
     MAX_TEXT_FIELD_CHARS,
+    IndexConfig,
+    default_home,
     mark_onboarding_done,
     normalise_patterns,
     onboarding_done,
@@ -56,31 +62,34 @@ from .embed import get_embedder, get_visual_embedder
 from .filevec import from_bits
 from .hotkeys import (
     DEFAULTS as HOTKEY_DEFAULTS,
+)
+from .hotkeys import (
     coerce_hotkeys,
-    conflicts as hotkey_conflicts,
     read_hotkeys,
     save_hotkeys,
 )
+from .hotkeys import (
+    conflicts as hotkey_conflicts,
+)
 from .indexer import IndexStats, run_index
+from .logger import Logger
 from .mcp import McpServer
 from .memguard import SoftLimit
+from .nameindex import NAME_CACHE
 from .ocr import engine_report
 from .personal import expand_aliases
 from .privacy import describe as describe_privacy
+from .privacy import indexed_sensitive, purge_indexed
+from .query import Range, understand
 from .scanner import dedupe_roots
-from . import vault as vault_mod
+from .search import search_page, similar_images, visual_text_search
+from .store import Store, VectorCache
+from .watch import Watcher
 
 # Paranoid-mode job state: one (un)seal at a time, polled by /api/seal.
 _SEAL: dict = {"working": False, "action": None, "done": 0, "total": 0,
               "stage": "", "error": None}
 _SEAL_LOCK = threading.Lock()
-from .privacy import indexed_sensitive, purge_indexed
-from .query import Range, understand
-from .nameindex import NAME_CACHE
-from .search import search_page, similar_images, visual_text_search
-from .store import Store, VectorCache
-from .__version__ import __version__ as _APP_VERSION
-from .watch import Watcher
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
@@ -212,17 +221,17 @@ class IndexJob:
                 roots, config, store, embedder, visual, prune=prune, progress=progress
             )
             self.result = stats.as_dict()
-            LOG.write(
+            STATE.log.write(
                 f"index finished in {stats.seconds:.1f}s: "
                 f"{stats.indexed} indexed, {stats.skipped} skipped, {stats.pruned} pruned"
             )
         except Exception as exc:
             self.error = f"{type(exc).__name__}: {exc}"
-            LOG.write(f"index failed: {self.error}", level="error")
+            STATE.log.write(f"index failed: {self.error}", level="error")
         finally:
             if store is not None:
                 store.close()
-            # SEARCH_CACHE is keyed by the query string only. Without this the
+            # STATE.search_cache is keyed by the query string only. Without this the
             # same query keeps returning pre-index hits until some unrelated
             # write happens to clear it.
             clear_search_cache()
@@ -230,17 +239,11 @@ class IndexJob:
             self.finished_at = time.time()
 
 
-JOB = IndexJob()
-WATCHER: Watcher | None = None
-WATCH_LOCK = threading.Lock()
-CACHE = VectorCache()
 
 # Duplicate reports are expensive to recompute (the document fingerprint reads
 # the head of up to 4 000 files) and stay valid until the index file changes.
 # The key includes the Store's file stamps, so an index run or a delete makes
 # the entry unreachable and the next request scans again.
-DUP_CACHE: dict[tuple, list[dict]] = {}
-DUP_LOCK = threading.Lock()
 DUP_CACHE_SIZE = 16
 
 # Identical queries are common while a user refines a search (typing, paging,
@@ -253,8 +256,6 @@ DUP_CACHE_SIZE = 16
 # but it also evicted a query after 48 *distinct* later queries, turning a
 # 0.43 ms repeat into a 391 ms cold search. The byte cap still bounds RSS;
 # the larger count keeps a short refinement session alive.
-SEARCH_CACHE: dict[str, bytes] = {}
-SEARCH_LOCK = threading.Lock()
 SEARCH_CACHE_LIMIT = 256
 SEARCH_CACHE_MAX_BYTES = 4 * 1024 * 1024
 
@@ -262,22 +263,22 @@ SEARCH_CACHE_MAX_BYTES = 4 * 1024 * 1024
 def clear_search_cache() -> None:
     """Single place that drops the query cache on writes and eviction.
 
-    `prune_search_cache` iterates the same dict under SEARCH_LOCK, so a bare
+    `prune_search_cache` iterates the same dict under STATE.search_lock, so a bare
     clear() from a write thread can raise "dictionary changed size during
     iteration" in a concurrent search.
     """
-    with SEARCH_LOCK:
-        SEARCH_CACHE.clear()
+    with STATE.search_lock:
+        STATE.search_cache.clear()
 
 
 def prune_search_cache(cache: dict[str, bytes] | None = None) -> None:
     """Evict oldest entries until count and serialized-byte budgets both fit.
 
-    Caller holds `SEARCH_LOCK`. Values are JSON bytes: unpacking them as
+    Caller holds `STATE.search_lock`. Values are JSON bytes: unpacking them as
     ``_, evicted = ...`` raised "too many values to unpack" at the first
     eviction, turning every later search into HTTP 500.
     """
-    cache = SEARCH_CACHE if cache is None else cache
+    cache = STATE.search_cache if cache is None else cache
     total = sum(len(value) for value in cache.values())
     while len(cache) >= SEARCH_CACHE_LIMIT or total > SEARCH_CACHE_MAX_BYTES:
         if not cache:
@@ -340,46 +341,37 @@ class _ReadStores:
             store.close()
 
 
-READ_STORES = _ReadStores()
 # RAM soft limit (configurable via AUTOFIND_RAM_LIMIT_MB): when private memory
 # crosses it, rebuildable caches are dropped between requests. See
 # core.memguard — soft, cooldown-guarded, never touching a running job.
-SOFT_LIMIT = SoftLimit()
 
 # Server event log: index runs, watcher errors, boot. Written into the config
 # home so it travels with the index; rotated by size (core.logger).
-from .config import default_home
-from .logger import Logger
-
-LOG = Logger(default_home() / "autofind.log")
 
 
-_WRITE_STORE = None
-_WRITE_STORE_LOCK = threading.Lock()
 
 
 def close_write_store() -> None:
     """Drop the shared writable Store (eviction, shutdown, index swap)."""
-    global _WRITE_STORE
-    with _WRITE_STORE_LOCK:
-        if _WRITE_STORE is not None:
+    with STATE.write_store_lock:
+        if STATE.write_store is not None:
             try:
-                _WRITE_STORE.close()
+                STATE.write_store.close()
             except Exception:
                 pass
-            _WRITE_STORE = None
+            STATE.write_store = None
 
 
 def evict_caches(reason: str) -> None:
     """Drop every rebuildable cache. Costs seconds on the next query, frees MB now."""
-    CACHE.clear()
+    STATE.cache.clear()
     NAME_CACHE.clear()
     clear_search_cache()
-    with DUP_LOCK:
-        DUP_CACHE.clear()
-    READ_STORES.close_all()
+    with STATE.dup_lock:
+        STATE.dup_cache.clear()
+    STATE.read_stores.close_all()
     close_write_store()
-    SOFT_LIMIT.mark_evicted(reason)
+    STATE.soft_limit.mark_evicted(reason)
 
 
 def _json_text(value) -> str:
@@ -459,7 +451,6 @@ def _table_count(store, table: str) -> int:
         return 0
 
 
-_VAULT_TRIED = False
 
 
 def _ensure_vault(config) -> None:
@@ -471,10 +462,9 @@ def _ensure_vault(config) -> None:
     passphrase keys are left for `try_autoload`'s env-var path, and a request
     that still needs one fails with the normal seal-status instructions.
     """
-    global _VAULT_TRIED
-    if _VAULT_TRIED or vault_mod.current() is not None:
+    if STATE.vault_tried or vault_mod.current() is not None:
         return
-    _VAULT_TRIED = True
+    STATE.vault_tried = True
     if not vault_mod.is_enabled(config.home):
         return
     if vault_mod.key_mode(config.home) == "passphrase":
@@ -487,10 +477,10 @@ def _ensure_vault(config) -> None:
 
 def _maybe_evict() -> None:
     """Called between requests; eviction is skipped while a job is running."""
-    if not SOFT_LIMIT.exceeded() or JOB.running:
+    if not STATE.soft_limit.exceeded() or STATE.job.running:
         return
     try:
-        evict_caches(f"rss over {SOFT_LIMIT.limit_mb:.0f} MB")
+        evict_caches(f"rss over {STATE.soft_limit.limit_mb:.0f} MB")
     except Exception:
         pass  # a failed eviction must not fail the request that follows
 # What the boot screen polls. The server answers requests from the first
@@ -498,25 +488,200 @@ def _maybe_evict() -> None:
 # the difference between a window that opens and a window that can search.
 SERVER_STARTED = time.time()
 
-READY: dict = {
-    "ready": False,
-    "stage": "boot",
-    "warm_ms": None,
-    "at": None,
-    "error": None,
-    "started": time.time(),
-}
 # Set by serve(): the MCP handler keeps a warm Store between tool calls, and the
 # token is read once at startup rather than per request.
-MCP = None
-MCP_TOKEN = ""
+# Per-boot CSRF token for the browser UI. The page is served by this same
+# origin and carries the value in a <meta> tag; script on another origin
+# cannot read it (same-origin policy) and cannot set a request header
+# (no-cors), so a hostile page cannot reach /api/* even if a browser does
+# not send Sec-Fetch-* headers. Regenerated on every start, never on disk.
 # The resident read-only Store kept open by `_prewarm`; see there for why.
-_READER = None
+# All mutable server state in one place. Constants above are not state and
+# stay module-level; the fields here are reset by `start_server` and exposed
+# to tests as `api.STATE`.
+STATE = AppState(
+    job=IndexJob(),
+    job_lock=threading.Lock(),
+    watcher=None,
+    watch_lock=threading.Lock(),
+    cache=VectorCache(),
+    read_stores=_ReadStores(),
+    soft_limit=SoftLimit(),
+    log=Logger(default_home() / "autofind.log"),
+    ready={
+        "ready": False,
+        "stage": "boot",
+        "warm_ms": None,
+        "at": None,
+        "error": None,
+        "started": time.time(),
+    },
+    mcp=None,
+    mcp_token="",
+    session_token="",
+    reader=None,
+    vault_tried=False,
+    write_store=None,
+    write_store_lock=threading.Lock(),
+    dup_lock=threading.Lock(),
+    search_lock=threading.Lock(),
+    dup_cache={},
+    search_cache={},
+    search_cache_bytes=0,
+)
+
+# Routes that answer before any token check. `/api/health` is a liveness
+# probe with no index data; everything else needs the token once the caller
+# looks like a browser.
+TOKEN_EXEMPT_ROUTES = frozenset({"/api/health", "/mcp"})
+# Side-effect routes that are POST-only. Kept as a constant so the GET
+# dispatcher never mentions them: a GET is a no-cors request any page can
+# issue with an image tag, and these routes open an executable.
+POST_ONLY_ROUTES = frozenset({"/api/open", "/api/reveal"})
+
+# One table per verb is the source of truth for dispatch. Each entry is
+# (Handler method, argument kind): `query` = parse_qs dict, `payload` = decoded
+# JSON body, `none` = call with no argument. A route's whole policy lives in
+# one line here instead of a 150-line if/elif chain where an alias can be
+# added twice or not at all. openapi.ROUTES describes the same set for clients.
+GET_ROUTES: dict[str, tuple[str, str]] = {
+    "/api/search": ("_search", "query"),
+    "/api/stats": ("_stats", "none"),
+    "/api/status": ("_status", "none"),
+    "/api/progress": ("_progress", "none"),
+    "/api/ready": ("_ready", "none"),
+    "/api/ocr": ("_ocr_report", "none"),
+    "/api/log": ("_log", "query"),
+    "/api/onboarding": ("_onboarding", "none"),
+    "/api/import/kensaku": ("_kensaku_scan", "none"),
+    "/api/thumb": ("_thumb", "query"),
+    "/api/ocr-boxes": ("_ocr_boxes", "query"),
+    "/api/preview": ("_preview", "query"),
+    "/api/similar": ("_similar", "query"),
+    "/api/images": ("_images", "query"),
+    "/api/watch": ("_watch_get", "none"),
+    "/api/privacy": ("_privacy", "none"),
+    "/api/screen": ("_screen", "query"),
+    "/api/seal": ("_seal_status", "none"),
+    "/api/self-test": ("_self_test", "none"),
+    "/api/health": ("_health", "none"),
+    "/api/personal": ("_personal", "none"),
+    "/api/background": ("_background", "none"),
+    "/api/pins": ("_pins_get", "none"),
+    "/api/saved": ("_saved_get", "none"),
+    "/api/aliases": ("_aliases_get", "none"),
+    "/api/types": ("_types", "none"),
+    "/api/tags": ("_tags", "none"),
+    "/api/notes": ("_notes", "query"),
+    "/api/tag-colors": ("_tag_colors", "none"),
+    "/api/collections": ("_collections", "none"),
+    "/api/hotkeys": ("_hotkeys", "none"),
+    "/api/audit": ("_audit", "none"),
+    "/api/openapi.json": ("_openapi", "none"),
+    "/api/export": ("_export", "query"),
+    "/api/symbols": ("_symbols", "query"),
+    "/api/duplicates": ("_duplicates", "query"),
+    "/api/duplicates/stream": ("_duplicates_stream", "query"),
+    "/api/vault": ("_vault_status", "none"),
+    "/api/vault/status": ("_vault_status", "none"),
+    "/api/autostart": ("_autostart_get", "none"),
+    "/api/rules": ("_rules_get", "none"),
+    "/api/index-rules": ("_rules_get", "none"),
+    "/api/backup": ("_backup_status", "none"),
+    "/api/backup/status": ("_backup_status", "none"),
+    "/api/portable": ("_portable_get", "none"),
+    "/api/similar-files": ("_similar_files", "query"),
+    "/api/history": ("_history", "query"),
+    "/api/query-history": ("_history", "query"),
+    "/api/recent": ("_recent", "query"),
+    "/api/exclusions": ("_exclusions", "none"),
+    "/api/ignore": ("_exclusions", "none"),
+    "/api/privacy/categories": ("_privacy_categories", "none"),
+    # Opening a file is a side effect: a GET would be a no-cors <img src> any
+    # page can aim at this port. Answer 405 with Allow instead of running it.
+    "/api/open": ("_post_only", "none"),
+    "/api/reveal": ("_post_only", "none"),
+}
+
+POST_ROUTES: dict[str, tuple[str, str]] = {
+    "/api/open": ("_post_open", "payload"),
+    "/api/reveal": ("_post_reveal", "payload"),
+    "/api/index": ("_post_index", "payload"),
+    "/api/screen": ("_post_screen", "payload"),
+    "/mcp": ("_mcp", "payload"),
+    "/api/reindex": ("_reindex", "none"),
+    "/api/watch": ("_watch", "payload"),
+    "/api/delete": ("_delete_files", "payload"),
+    "/api/privacy": ("_set_privacy", "payload"),
+    "/api/seal": ("_set_seal", "payload"),
+    "/api/privacy/purge": ("_purge", "none"),
+    "/api/pin": ("_pin", "payload"),
+    "/api/saved": ("_save_search", "payload"),
+    "/api/saved/drop": ("_drop_search", "payload"),
+    "/api/alias": ("_set_alias", "payload"),
+    "/api/alias/drop": ("_drop_alias", "payload"),
+    "/api/types": ("_set_types", "payload"),
+    "/api/tag": ("_set_tags", "payload"),
+    "/api/reindex-one": ("_reindex_one", "payload"),
+    "/api/screenshot": ("_index_screenshot", "payload"),
+    "/api/note": ("_set_note", "payload"),
+    "/api/tag-color": ("_set_tag_color", "payload"),
+    "/api/collections": ("_set_collections", "payload"),
+    "/api/hotkeys": ("_set_hotkeys", "payload"),
+    "/api/background": ("_set_background", "payload"),
+    "/api/onboarding/done": ("_onboarding_done", "none"),
+    "/api/onboarding/reset": ("_onboarding_reset", "none"),
+    "/api/autostart": ("_autostart", "payload"),
+    "/api/import/kensaku": ("_kensaku_import", "none"),
+    "/api/focus": ("_post_focus", "none"),
+    "/api/vault": ("_set_vault", "payload"),
+    "/api/vault/passphrase": ("_set_vault", "payload"),
+    "/api/rules": ("_set_rules", "payload"),
+    "/api/index-rules": ("_set_rules", "payload"),
+    "/api/backup": ("_run_backup", "payload"),
+    "/api/exclusions": ("_set_exclusions", "payload"),
+    "/api/ignore": ("_set_exclusions", "payload"),
+    "/api/reindex-folder": ("_reindex_folder", "payload"),
+    "/api/reindex/folder": ("_reindex_folder", "payload"),
+    "/api/privacy/categories": ("_set_privacy_categories", "payload"),
+    "/api/note/drop": ("_drop_note", "payload"),
+}
+
+
+def _new_session_token() -> str:
+    return secrets.token_urlsafe(24)
+
+
+def _inject_session_token(body: bytes) -> bytes:
+    """Put the per-boot token into the page's <head> without editing the file.
+
+    The UI reads it once (`afToken()` in app.js) and sends it on every /api
+    call; a page on another origin cannot read this document at all.
+    """
+    if not STATE.session_token:
+        return body
+    at = body.find(b"<head>")
+    if at < 0:
+        return body
+    at += len(b"<head>")
+    tag = f'<meta name="af-token" content="{STATE.session_token}">'.encode("ascii")
+    return body[:at] + tag + body[at:]
+
+
+def _thumb_url(file_id: int) -> str:
+    """Thumbnail URL with the token in the query.
+
+    `<img src>` cannot set a header, and a query string is the only channel a
+    same-origin image request has. The value is per-boot and the response is
+    `no-store`, so it never lands in a cache another origin can read.
+    """
+    suffix = f"&t={STATE.session_token}" if STATE.session_token else ""
+    return f"/api/thumb?id={file_id}{suffix}"
 
 
 def _mcp_token_ok(header: str | None) -> bool:
     """Constant-time bearer check against the token on disk."""
-    expected = MCP_TOKEN
+    expected = STATE.mcp_token
     if not expected or not header:
         return False
     scheme, _, value = header.partition(" ")
@@ -753,6 +918,54 @@ class Handler(BaseHTTPRequestHandler):
                 return False
         return True
 
+    # ------------------------------------------------------- request origin
+
+    def _cross_site(self) -> bool:
+        """True when the browser itself labels this request cross-site.
+
+        `Sec-Fetch-Site` is a forbidden header: page script cannot set it, so
+        its value is the browser's own verdict about who initiated the
+        request. `same-origin` and `none` (typed URL, bookmark) are the only
+        values that can come from our own UI; `cross-site`, `same-site` and
+        `none`-less strangers are refused for every /api route.
+        """
+        site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        return bool(site) and site not in ("same-origin", "none")
+
+    def _browser_request(self) -> bool:
+        """A browser is on the other end, judged by headers it always sends.
+
+        Scripts and MCP clients (curl, urllib, the desktop shell's own fetch
+        wrapper before it gained a token) send none of these. A local process
+        that fakes the absence is not a new threat: it can read the index
+        file directly, which no HTTP token can prevent.
+        """
+        return any(
+            self.headers.get(name) is not None
+            for name in ("Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest", "Origin")
+        )
+
+    def _token_ok(self) -> bool:
+        """Per-boot CSRF token, from a header or (for <img>) the query string."""
+        supplied = (self.headers.get("X-AutoFind-Token") or "").strip()
+        if not supplied:
+            supplied = (parse_qs(urlparse(self.path).query).get("t") or [""])[0]
+        if not STATE.session_token or not supplied:
+            return False
+        return hmac.compare_digest(supplied, STATE.session_token)
+
+    def _api_gate(self, route: str) -> bool:
+        """One gate for every /api and /mcp request. True means "carry on"."""
+        if self._cross_site():
+            self._error("cross-site request refused", 403)
+            return False
+        if route in TOKEN_EXEMPT_ROUTES:
+            return True
+        if self._browser_request() and not self._token_ok():
+            self._error("missing or stale session token — reload the page", 403)
+            return False
+        return True
+
     def _send(self, status: int, body: bytes, content_type: str = "application/json; charset=utf-8",
               extra_headers: dict[str, str] | None = None) -> None:
         # Marks the response as sent so a late exception cannot start a second
@@ -785,12 +998,12 @@ class Handler(BaseHTTPRequestHandler):
     def _store(self, readonly: bool = True) -> Store:
         _ensure_vault(self.config)
         embedder = get_embedder("auto", self.config.model_dir)
-        return Store(self.db_path, embedder.name, embedder.dim, readonly=readonly, cache=CACHE,
+        return Store(self.db_path, embedder.name, embedder.dim, readonly=readonly, cache=STATE.cache,
                      vector_backend=self.config.vector_backend, ram_bm25=True)
 
     # ------------------------------------------------------------------ GET
 
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         _maybe_evict()
         # One handler instance serves several keep-alive requests; reset the
         # "response sent" flag so the error path cannot double-send.
@@ -804,7 +1017,7 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             if route == "/mcp":
-                # The MCP transport is POST-only; a GET here is usually a client
+                # The STATE.mcp transport is POST-only; a GET here is usually a client
                 # probing for the legacy SSE endpoint. RFC 9110 requires Allow
                 # on a 405 so clients can discover the real verb.
                 self._json({
@@ -813,139 +1026,86 @@ class Handler(BaseHTTPRequestHandler):
                     "endpoint": "/mcp",
                 }, 405, {"Allow": "POST"})
             elif route.startswith("/api/"):
+                if not self._api_gate(route):
+                    return
                 self._api_get(route, query)
             else:
                 self._static(route)
         except Exception as exc:
-            LOG.write(f"GET {self.path} failed: {type(exc).__name__}: {exc}", level="error")
+            STATE.log.write(f"GET {self.path} failed: {type(exc).__name__}: {exc}", level="error")
             if not self._replied:
                 self._error(f"{type(exc).__name__}: {exc}", 500)
 
     def _api_get(self, route: str, query: dict) -> None:
-        if route == "/api/search":
-            self._search(query)
-        elif route == "/api/stats":
-            self._stats()
-        elif route == "/api/status":
-            self._status()
-        elif route == "/api/progress":
-            self._json(JOB.snapshot())
-        elif route == "/api/ready":
-            self._json(
-                {
-                    **READY,
-                    "uptime_ms": round((time.time() - READY["started"]) * 1000.0, 1),
-                }
-            )
-        elif route == "/api/ocr":
-            self._json(engine_report(self.config.ocr_languages))
-        elif route == "/api/log":
-            # The event log, for reading inside the UI: last N lines of
-            # ~/.autofind/autofind.log (index runs, watcher errors, boot).
-            lines = _int_param(query, "lines", 200, 1, 1000)
-            self._json({"lines": _tail_lines(LOG.path, lines)})
-        elif route == "/api/onboarding":
-            self._onboarding()
-        elif route == "/api/import/kensaku":
-            self._kensaku_scan()
-        elif route == "/api/thumb":
-            self._thumb(query)
-        elif route == "/api/ocr-boxes":
-            self._ocr_boxes(query)
-        elif route == "/api/preview":
-            self._preview(query)
-        elif route == "/api/similar":
-            self._similar(query)
-        elif route == "/api/images":
-            self._images(query)
-        elif route == "/api/watch":
-            self._json(WATCHER.state.as_dict() if WATCHER else {"running": False})
-        elif route == "/api/privacy":
-            self._privacy()
-        elif route == "/api/screen":
-            self._screen(query)
-        elif route == "/api/seal":
-            self._seal_status()
-        elif route == "/api/self-test":
-            self._self_test()
-        elif route == "/api/health":
-            self._health()
-        elif route == "/api/personal":
-            self._personal()
-        elif route == "/api/background":
-            self._background()
-        elif route == "/api/pins":
-            self._json({"pins": self._pins()})
-        elif route == "/api/saved":
-            self._json({"saved": self._saved()})
-        elif route == "/api/aliases":
-            self._json({"aliases": self._aliases()})
-        elif route == "/api/types":
-            self._types()
-        elif route == "/api/tags":
-            self._tags()
-        elif route == "/api/notes":
-            self._notes(query)
-        elif route == "/api/tag-colors":
-            self._tag_colors()
-        elif route == "/api/collections":
-            self._collections()
-        elif route == "/api/hotkeys":
-            self._hotkeys()
-        elif route == "/api/audit":
-            self._audit()
-        elif route == "/api/openapi.json":
-            self._openapi()
-        elif route == "/api/export":
-            self._export(query)
-        elif route == "/api/symbols":
-            self._symbols(query)
-        elif route in ("/api/open", "/api/reveal"):
-            self._open_file(query, reveal=route.endswith("reveal"))
-        elif route == "/api/duplicates":
-            self._duplicates(query)
-        elif route == "/api/duplicates/stream":
-            self._duplicates_stream(query)
-        # Read-only status views the settings sheet polls. All of them share
-        # _host_ok above; none of them writes to the index.
-        elif route in ("/api/vault", "/api/vault/status"):
-            self._vault_status()
-        elif route == "/api/autostart":
-            self._json(autostart.status())
-        elif route in ("/api/rules", "/api/index-rules"):
-            self._json(read_index_rules(self.config.home))
-        elif route in ("/api/backup", "/api/backup/status"):
-            self._backup_status()
-        elif route == "/api/portable":
-            self._json(portable_status(self.config.home))
-        elif route == "/api/similar-files":
-            self._similar_files(query)
-        elif route in ("/api/history", "/api/query-history"):
-            self._history(query)
-        elif route == "/api/recent":
-            self._recent(query)
-        elif route in ("/api/exclusions", "/api/ignore"):
-            self._exclusions()
-        elif route == "/api/privacy/categories":
-            self._privacy_categories()
-        else:
+        """Table dispatch. Unknown paths and aliases live in GET_ROUTES only."""
+        entry = GET_ROUTES.get(route)
+        if entry is None:
             self._error("unknown route", 404)
+            return
+        method, argument = entry
+        handler = getattr(self, method)
+        if argument == "query":
+            handler(query)
+        else:
+            handler()
+
+    # ------------------------------------------------------- GET adapters
+
+    def _post_only(self) -> None:
+        self._json({"error": "use POST"}, 405, {"Allow": "POST"})
+
+    def _progress(self) -> None:
+        self._json(STATE.job.snapshot())
+
+    def _ready(self) -> None:
+        self._json({
+            **STATE.ready,
+            "uptime_ms": round((time.time() - STATE.ready["started"]) * 1000.0, 1),
+        })
+
+    def _ocr_report(self) -> None:
+        self._json(engine_report(self.config.ocr_languages))
+
+    def _log(self, query: dict) -> None:
+        lines = _int_param(query, "lines", 200, 1, 1000)
+        self._json({"lines": _tail_lines(STATE.log.path, lines)})
+
+    def _watch_get(self) -> None:
+        self._json(STATE.watcher.state.as_dict() if STATE.watcher else {"running": False})
+
+    def _pins_get(self) -> None:
+        self._json({"pins": self._pins()})
+
+    def _saved_get(self) -> None:
+        self._json({"saved": self._saved()})
+
+    def _aliases_get(self) -> None:
+        self._json({"aliases": self._aliases()})
+
+    def _autostart_get(self) -> None:
+        self._json(autostart.status())
+
+    def _rules_get(self) -> None:
+        self._json(read_index_rules(self.config.home))
+
+    def _portable_get(self) -> None:
+        self._json(portable_status(self.config.home))
 
     def _dup_groups(self, store: Store, mode: str) -> list[dict]:
         """Groups for one mode, memoised until the index file changes."""
         key = (str(self.db_path), mode, store.index_stamp())
-        with DUP_LOCK:
-            cached = DUP_CACHE.get(key)
+        with STATE.dup_lock:
+            cached = STATE.dup_cache.get(key)
         if cached is not None:
             return cached
         if mode == "docs":
             groups = store.duplicate_documents()
         else:
             groups = store.duplicate_images()
-        with DUP_LOCK:
-            if len(DUP_CACHE) >= DUP_CACHE_SIZE:
-                DUP_CACHE.clear()
-            DUP_CACHE[key] = groups
+        with STATE.dup_lock:
+            if len(STATE.dup_cache) >= DUP_CACHE_SIZE:
+                STATE.dup_cache.clear()
+            STATE.dup_cache[key] = groups
         return groups
 
     def _duplicates(self, query: dict | None = None) -> None:
@@ -995,17 +1155,17 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if mode == "docs":
                     key = (str(self.db_path), mode, store.index_stamp())
-                    with DUP_LOCK:
-                        cached = DUP_CACHE.get(key)
+                    with STATE.dup_lock:
+                        cached = STATE.dup_cache.get(key)
                     if cached is not None:
                         self._dup_event({"type": "progress", "done": 1, "total": 1})
                         groups = cached
                     else:
                         groups = store.duplicate_documents(progress=self._dup_progress)
-                        with DUP_LOCK:
-                            if len(DUP_CACHE) >= DUP_CACHE_SIZE:
-                                DUP_CACHE.clear()
-                            DUP_CACHE[key] = groups
+                        with STATE.dup_lock:
+                            if len(STATE.dup_cache) >= DUP_CACHE_SIZE:
+                                STATE.dup_cache.clear()
+                            STATE.dup_cache[key] = groups
                 else:
                     groups = self._dup_groups(store, mode)
                 self._dup_event({"type": "done", "mode": mode, "groups": groups})
@@ -1067,9 +1227,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _reindex_one(self, payload: dict) -> None:
         """Re-read exactly one file: the right-click fix for a stale row."""
-        file_id = payload.get("id")
+        raw_id = payload.get("id")
         try:
-            file_id = int(file_id)
+            file_id = int(raw_id) if raw_id is not None else 0
         except (TypeError, ValueError):
             self._error("id required")
             return
@@ -1107,7 +1267,7 @@ class Handler(BaseHTTPRequestHandler):
         if size > MAX_FILE_BYTES:
             self._error("screenshot is too large", 413)
             return
-        if JOB.running:
+        if STATE.job.running:
             self._error("indexing is already running", 409)
             return
         embedder = get_embedder("auto", self.config.model_dir)
@@ -1117,8 +1277,9 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"path": str(path), "chunks": count, "ok": True})
 
     def _set_note(self, payload: dict) -> None:
+        raw_id = payload.get("id")
         try:
-            file_id = int(payload.get("id"))
+            file_id = int(raw_id) if raw_id is not None else 0
         except (TypeError, ValueError):
             self._error("id required")
             return
@@ -1252,8 +1413,9 @@ class Handler(BaseHTTPRequestHandler):
         """
         from .openapi import document
 
+        port = int(cast("tuple[object, int]", self.server.server_address)[1])
         body = json.dumps(
-            document(self.server.server_address[1]),
+            document(port),
             ensure_ascii=False, indent=2,
         ).encode("utf-8")
         self._replied = True
@@ -1374,7 +1536,7 @@ class Handler(BaseHTTPRequestHandler):
             parsed.modified = Range(since_ts, None)
 
         embedder = get_embedder("auto", self.config.model_dir)
-        store = READ_STORES.acquire(self._store)
+        store = STATE.read_stores.acquire(self._store)
         started = time.perf_counter()
         suggestion = None
         try:
@@ -1418,7 +1580,7 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     suggestion = None  # a broken suggestion must not fail the query
         finally:
-            READ_STORES.release(store)
+            STATE.read_stores.release(store)
         elapsed = (time.perf_counter() - started) * 1000
         # "Was the query translated?" has one honest answer on this stack: the
         # personal dictionary rewrote it before the embedder saw it. No core
@@ -1443,8 +1605,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _search(self, query: dict) -> None:
         cache_key = json.dumps(query, sort_keys=True, default=str)
-        with SEARCH_LOCK:
-            cached = SEARCH_CACHE.get(cache_key)
+        with STATE.search_lock:
+            cached = STATE.search_cache.get(cache_key)
         if cached is not None:
             self._send(200, cached)
             return
@@ -1506,7 +1668,7 @@ class Handler(BaseHTTPRequestHandler):
                         "opens": hit.opens,
                         "last_open": hit.last_open,
                         "tags": tags.get(hit.file_id, []),
-                        "thumb": f"/api/thumb?id={hit.file_id}" if hit.is_image else None,
+                        "thumb": _thumb_url(hit.file_id) if hit.is_image else None,
                     }
                     for hit in page.hits
                 ],
@@ -1516,14 +1678,14 @@ class Handler(BaseHTTPRequestHandler):
                         "path": image.path,
                         "name": image.name,
                         "score": image.score,
-                        "thumb": f"/api/thumb?id={image.file_id}",
+                        "thumb": _thumb_url(image.file_id),
                     }
                     for image in result["images"]
                 ],
         }
-        with SEARCH_LOCK:
+        with STATE.search_lock:
             blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            SEARCH_CACHE[cache_key] = blob
+            STATE.search_cache[cache_key] = blob
             prune_search_cache()
         self._send(200, blob)
 
@@ -1631,7 +1793,7 @@ class Handler(BaseHTTPRequestHandler):
                 "visual_supports_text": bool(getattr(visual, "supports_text", False)),
                 "ocr": engine_report(self.config.ocr_languages),
                 "privacy": {"enabled": self.config.privacy, "patterns": len(describe_privacy()["sensitive_dirs"])},
-                "watching": bool(WATCHER and WATCHER.state.running),
+                "watching": bool(STATE.watcher and STATE.watcher.state.running),
                 "db": str(self.db_path),
                 "default_roots": _default_roots(),
                 "portable": portable_status(self.config.home)["portable"],
@@ -1674,7 +1836,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _kensaku_import(self) -> None:
         """Copy pins, saved searches and dictionary words from a kensaku install."""
-        if JOB.running:
+        if STATE.job.running:
             self._error("indexing is running; try again when it finishes", 409)
             return
         try:
@@ -1763,9 +1925,12 @@ class Handler(BaseHTTPRequestHandler):
         if not match:
             self._error("expected a base64 image data URL")
             return
-        mime, encoded = match.group(1).lower(), match.group(2)
-        extension = BACKGROUND_TYPES.get(mime)
-        if extension is None:
+        # group() is typed as str | bytes | tuple; this pattern has two
+        # groups, so both are plain strings.
+        mime = str(match.group(1)).lower()
+        encoded = str(match.group(2))
+        suffix = BACKGROUND_TYPES.get(mime)
+        if suffix is None:
             self._error(f"unsupported image type: {mime}")
             return
         try:
@@ -1785,7 +1950,7 @@ class Handler(BaseHTTPRequestHandler):
         # both on disk and the reader picking whichever extension it tries first.
         for other in BACKGROUND_EXTENSIONS:
             (self.config.home / f"background{other}").unlink(missing_ok=True)
-        target = self.config.home / f"background{extension}"
+        target = self.config.home / f"background{suffix}"
         temporary = target.with_suffix(target.suffix + ".part")
         temporary.write_bytes(raw)
         temporary.replace(target)
@@ -1826,7 +1991,7 @@ class Handler(BaseHTTPRequestHandler):
                 "mtime": float(row["mtime"] or 0.0),
                 "added_at": float(row["added_at"] or 0.0),
                 "is_image": row["kind"] == "image",
-                "thumb": f"/api/thumb?id={row['id']}" if row["kind"] == "image" else None,
+                "thumb": _thumb_url(row["id"]) if row["kind"] == "image" else None,
             }
             for row in rows
         ]
@@ -1912,19 +2077,18 @@ class Handler(BaseHTTPRequestHandler):
         doing that per request measured 3.7 s of wall time and 3.7 GB of
         allocation churn on the 100k corpus.
         """
-        with _WRITE_STORE_LOCK:
-            global _WRITE_STORE
-            if _WRITE_STORE is None:
+        with STATE.write_store_lock:
+            if STATE.write_store is None:
                 embedder = get_embedder("auto", self.config.model_dir)
-                _WRITE_STORE = Store(
+                STATE.write_store = Store(
                     self.db_path, embedder.name, embedder.dim, readonly=False,
                     vector_backend=self.config.vector_backend, ram_bm25=False,
                     # Serving recent searches and pins never touches the hot
                     # vocabulary; the indexer keeps its own big-cache store.
                     cache_kb=-1000,
                 )
-            result = action(_WRITE_STORE)
-            _WRITE_STORE.commit()
+            result = action(STATE.write_store)
+            STATE.write_store.commit()
             if invalidate:
                 clear_search_cache()
             return result
@@ -2086,7 +2250,7 @@ class Handler(BaseHTTPRequestHandler):
                         "name": row["path"].rsplit("\\", 1)[-1].rsplit("/", 1)[-1],
                         "width": row["width"],
                         "height": row["height"],
-                        "thumb": f"/api/thumb?id={row['file_id']}",
+                        "thumb": _thumb_url(row["file_id"]),
                         "ocr": _json_text(row["ocr_text"])[:180],
                     }
                     for row in rows
@@ -2111,7 +2275,7 @@ class Handler(BaseHTTPRequestHandler):
                         "path": hit.path,
                         "name": hit.name,
                         "score": hit.score,
-                        "thumb": f"/api/thumb?id={hit.file_id}",
+                        "thumb": _thumb_url(hit.file_id),
                     }
                     for hit in hits
                 ]
@@ -2133,7 +2297,7 @@ class Handler(BaseHTTPRequestHandler):
             "uptime_s": round(time.time() - SERVER_STARTED, 1),
             "files": files,
             "last_index_age_s": round(time.time() - newest, 1) if newest else None,
-            "working": JOB.running,
+            "working": STATE.job.running,
         })
 
     def _self_test(self) -> None:
@@ -2173,7 +2337,7 @@ class Handler(BaseHTTPRequestHandler):
         if action not in ("on", "off"):
             self._error("action must be on or off")
             return
-        if JOB.running:
+        if STATE.job.running:
             self._error("indexing is running; try again when it finishes", 409)
             return
         # A seal rewrites blobs and VACUUMs; stale cache entries and open
@@ -2471,7 +2635,7 @@ class Handler(BaseHTTPRequestHandler):
                     "name": info["name"],
                     "kind": info["kind"],
                     "score": round(float(score), 4),
-                    "thumb": f"/api/thumb?id={other_id}" if info["kind"] == "image" else None,
+                    "thumb": _thumb_url(other_id) if info["kind"] == "image" else None,
                 })
                 if len(files) >= limit:
                     break
@@ -2572,7 +2736,7 @@ class Handler(BaseHTTPRequestHandler):
                 "mtime": float(row["mtime"] or 0.0),
                 "seen_at": float(row["seen_at"] or 0.0),
                 "ext": suffix[:12],
-                "thumb": f"/api/thumb?id={row['file_id']}" if row["kind"] == "image" else None,
+                "thumb": _thumb_url(row["file_id"]) if row["kind"] == "image" else None,
             })
             if len(recent) >= limit:
                 break
@@ -2638,7 +2802,7 @@ class Handler(BaseHTTPRequestHandler):
         self._privacy_categories()
 
     def _reindex_folder(self, payload: dict) -> None:
-        if JOB.running:
+        if STATE.job.running:
             self._error("indexing is running; try again when it finishes", 409)
             return
         raw = payload.get("folders")
@@ -2659,12 +2823,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             roots.append(str(folder))
         roots = dedupe_roots(roots)
-        started = JOB.start(roots, self.config, self.db_path, bool(payload.get("prune")))
+        started = STATE.job.start(roots, self.config, self.db_path, bool(payload.get("prune")))
         self._json({"started": started, "roots": roots}, 202 if started else 409)
 
     def _drop_note(self, payload: dict) -> None:
+        raw_id = payload.get("id")
         try:
-            file_id = int(payload.get("id"))
+            file_id = int(raw_id) if raw_id is not None else 0
         except (TypeError, ValueError):
             self._error("id required")
             return
@@ -2727,7 +2892,7 @@ class Handler(BaseHTTPRequestHandler):
                 else {
                     "width": image["width"],
                     "height": image["height"],
-                    "thumb": f"/api/thumb?id={file_id}",
+                    "thumb": _thumb_url(file_id),
                     "ocr": _json_text(image["ocr_text"])[:limit],
                 },
             }
@@ -2735,6 +2900,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _open_file(self, query: dict, reveal: bool) -> None:
         file_id = _int_param(query, "id", 0, 0)
+        if not file_id:
+            self._error("id required")
+            return
         store = self._store()
         try:
             row = store.file_by_id(file_id)
@@ -2757,7 +2925,7 @@ class Handler(BaseHTTPRequestHandler):
                 if reveal:
                     subprocess.Popen(["explorer", "/select,", str(Path(path))])
                 else:
-                    os.startfile(path)  # noqa: S606
+                    os.startfile(path)
             elif sys.platform == "darwin":
                 subprocess.Popen(["open", "-R", path] if reveal else ["open", path])
             else:
@@ -2790,11 +2958,16 @@ class Handler(BaseHTTPRequestHandler):
             self._error("not found", 404)
             return
         content_type, _ = mimetypes.guess_type(str(target))
-        self._send(200, target.read_bytes(), content_type or "application/octet-stream")
+        body = target.read_bytes()
+        if content_type == "text/html":
+            # Only a page served from this origin can read the token out of
+            # its own DOM; another origin sees an opaque document.
+            body = _inject_session_token(body)
+        self._send(200, body, content_type or "application/octet-stream")
 
     # ----------------------------------------------------------------- POST
 
-    def do_POST(self) -> None:  # noqa: N802
+    def do_POST(self) -> None:
         # Unlike GET, POST used to let any handler exception escape: the client
         # got a reset connection instead of a JSON error. Keep the transport
         # boundary consistent for both verbs.
@@ -2803,13 +2976,19 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._do_post()
         except Exception as exc:
-            LOG.write(f"POST {self.path} failed: {type(exc).__name__}: {exc}", level="error")
+            STATE.log.write(f"POST {self.path} failed: {type(exc).__name__}: {exc}", level="error")
             if not self._replied:
                 self._error(f"{type(exc).__name__}: {exc}", 500)
 
     def _do_post(self) -> None:
         if not self._host_ok():
             self._error("bad host", 403)
+            return
+        parsed = urlparse(self.path)
+        if not self._api_gate(parsed.path):
+            # The body is still unread; close so keep-alive does not parse the
+            # next request out of these bytes.
+            self.close_connection = True
             return
         content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
         if content_type != "application/json" and not self.headers.get("Origin"):
@@ -2821,7 +3000,6 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self._error("Content-Type must be application/json", 415)
             return
-        parsed = urlparse(self.path)
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except (TypeError, ValueError):
@@ -2841,129 +3019,94 @@ class Handler(BaseHTTPRequestHandler):
             self._error("invalid json")
             return
 
-        if parsed.path == "/api/screen":
-            from .screen_memory import ScreenMemory
-
-            action = str(payload.get("action") or "status")
-            memory = ScreenMemory(self.config.home)
-            if action == "erase":
-                self._json(memory.erase_all())
-            elif action == "capture":
-                self._json(memory.capture_screen(config=self.config))
-            elif action == "capture_text":
-                text = str(payload.get("text") or "")
-                if not text.strip():
-                    self._error("text required")
-                    return
-                self._json({"id": memory.capture_text("api", text), "text": text})
-            else:
-                self._error("unknown screen action")
-            return
-        if parsed.path == "/api/index":
-            roots = dedupe_roots(payload.get("roots") or [])
-            if not roots:
-                self._error("roots required")
-                return
-            # Per-root rules are real, not decorative: a disabled root is not
-            # walked and its extra excluded_dirs travel with this job only.
-            rules = read_index_rules(self.config.home)
-
-            def rule_for(root: str) -> dict:
-                expanded = Path(root).expanduser()
-                return (rules["roots"].get(str(expanded))
-                        or rules["roots"].get(str(expanded.resolve())) or {})
-
-            roots = [root for root in roots if rule_for(root).get("enabled", True)]
-            if not roots:
-                self._error("all requested roots are disabled by indexing rules", 409)
-                return
-            extra_dirs: set[str] = set()
-            for root in roots:
-                extra_dirs.update(rule_for(root).get("excluded_dirs") or [])
-            config = self.config
-            if extra_dirs:
-                config = replace(
-                    config, excluded_dirs=config.excluded_dirs | frozenset(extra_dirs)
-                )
-            prune = bool(payload.get("prune"))
-            started = JOB.start(roots, config, self.db_path, prune)
-            self._json({"started": started, "roots": roots}, 202 if started else 409)
-        elif parsed.path == "/mcp":
-            self._mcp(payload)
-        elif parsed.path == "/api/reindex":
-            self._reindex()
-        elif parsed.path == "/api/watch":
-            self._watch(payload)
-        elif parsed.path == "/api/delete":
-            self._delete_files(payload)
-        elif parsed.path == "/api/privacy":
-            self._set_privacy(payload)
-        elif parsed.path == "/api/seal":
-            self._set_seal(payload)
-        elif parsed.path == "/api/privacy/purge":
-            self._purge()
-        elif parsed.path == "/api/pin":
-            self._pin(payload)
-        elif parsed.path == "/api/saved":
-            self._save_search(payload)
-        elif parsed.path == "/api/saved/drop":
-            self._drop_search(payload)
-        elif parsed.path == "/api/alias":
-            self._set_alias(payload)
-        elif parsed.path == "/api/alias/drop":
-            self._drop_alias(payload)
-        elif parsed.path == "/api/types":
-            self._set_types(payload)
-        elif parsed.path == "/api/tag":
-            self._set_tags(payload)
-        elif parsed.path == "/api/reindex-one":
-            self._reindex_one(payload)
-        elif parsed.path == "/api/screenshot":
-            self._index_screenshot(payload)
-        elif parsed.path == "/api/note":
-            self._set_note(payload)
-        elif parsed.path == "/api/tag-color":
-            self._set_tag_color(payload)
-        elif parsed.path == "/api/collections":
-            self._set_collections(payload)
-        elif parsed.path == "/api/hotkeys":
-            self._set_hotkeys(payload)
-        elif parsed.path == "/api/background":
-            self._set_background(payload)
-        elif parsed.path == "/api/onboarding/done":
-            self._onboarding_done()
-        elif parsed.path == "/api/onboarding/reset":
-            self._onboarding_reset()
-        elif parsed.path == "/api/autostart":
-            self._autostart(payload)
-        elif parsed.path == "/api/import/kensaku":
-            self._kensaku_import()
-        elif parsed.path == "/api/focus":
-            # A second launch asks the running app to come forward instead of
-            # starting a rival instance with its own port and its own index.
-            if Handler.focus_hook is None:
-                self._error("not running as an app", 404)
-            else:
-                Handler.focus_hook()
-                self._json({"focused": True})
-        # New write routes go through the same Host/Origin and JSON checks as
-        # every route above; nothing here bypasses the transport boundary.
-        elif parsed.path in ("/api/vault", "/api/vault/passphrase"):
-            self._set_vault(payload)
-        elif parsed.path in ("/api/rules", "/api/index-rules"):
-            self._set_rules(payload)
-        elif parsed.path == "/api/backup":
-            self._run_backup(payload)
-        elif parsed.path in ("/api/exclusions", "/api/ignore"):
-            self._set_exclusions(payload)
-        elif parsed.path in ("/api/reindex-folder", "/api/reindex/folder"):
-            self._reindex_folder(payload)
-        elif parsed.path == "/api/privacy/categories":
-            self._set_privacy_categories(payload)
-        elif parsed.path == "/api/note/drop":
-            self._drop_note(payload)
-        else:
+        entry = POST_ROUTES.get(parsed.path)
+        if entry is None:
             self._error("unknown route", 404)
+            return
+        method, argument = entry
+        handler = getattr(self, method)
+        if argument == "payload":
+            handler(payload)
+        else:
+            handler()
+
+    # ------------------------------------------------------- POST adapters
+
+    def _open_payload(self, payload, reveal: bool) -> None:
+        """The only way in: a JSON POST.
+
+        A cross-site form cannot produce that content type, and a cross-site
+        fetch cannot reach it without the session token — so the
+        download→execute chain that started with
+        `<img src=".../api/open?id=1">` is closed twice over.
+        """
+        if not isinstance(payload, dict):
+            self._error("object body required")
+            return
+        self._open_file({"id": [str(payload.get("id") or 0)]}, reveal=reveal)
+
+    def _post_open(self, payload) -> None:
+        self._open_payload(payload, reveal=False)
+
+    def _post_reveal(self, payload) -> None:
+        self._open_payload(payload, reveal=True)
+
+    def _post_screen(self, payload) -> None:
+        from .screen_memory import ScreenMemory
+
+        action = str(payload.get("action") or "status")
+        memory = ScreenMemory(self.config.home)
+        if action == "erase":
+            self._json(memory.erase_all())
+        elif action == "capture":
+            self._json(memory.capture_screen(config=self.config))
+        elif action == "capture_text":
+            text = str(payload.get("text") or "")
+            if not text.strip():
+                self._error("text required")
+                return
+            self._json({"id": memory.capture_text("api", text), "text": text})
+        else:
+            self._error("unknown screen action")
+
+    def _post_index(self, payload) -> None:
+        roots = dedupe_roots(payload.get("roots") or [])
+        if not roots:
+            self._error("roots required")
+            return
+        # Per-root rules are real, not decorative: a disabled root is not
+        # walked and its extra excluded_dirs travel with this job only.
+        rules = read_index_rules(self.config.home)
+
+        def rule_for(root: str) -> dict:
+            expanded = Path(root).expanduser()
+            return (rules["roots"].get(str(expanded))
+                    or rules["roots"].get(str(expanded.resolve())) or {})
+
+        roots = [root for root in roots if rule_for(root).get("enabled", True)]
+        if not roots:
+            self._error("all requested roots are disabled by indexing rules", 409)
+            return
+        extra_dirs: set[str] = set()
+        for root in roots:
+            extra_dirs.update(rule_for(root).get("excluded_dirs") or [])
+        config = self.config
+        if extra_dirs:
+            config = replace(
+                config, excluded_dirs=config.excluded_dirs | frozenset(extra_dirs)
+            )
+        prune = bool(payload.get("prune"))
+        started = STATE.job.start(roots, config, self.db_path, prune)
+        self._json({"started": started, "roots": roots}, 202 if started else 409)
+
+    def _post_focus(self) -> None:
+        # A second launch asks the running app to come forward instead of
+        # starting a rival instance with its own port and its own index.
+        if Handler.focus_hook is None:
+            self._error("not running as an app", 404)
+        else:
+            Handler.focus_hook()
+            self._json({"focused": True})
 
     # ------------------------------------------------------------------- MCP
 
@@ -2978,7 +3121,7 @@ class Handler(BaseHTTPRequestHandler):
         if not _mcp_token_ok(self.headers.get("Authorization")):
             self._json({"error": "unauthorized"}, 401)
             return
-        if MCP is None:
+        if STATE.mcp is None:
             self._json({"error": "mcp not enabled"}, 503)
             return
 
@@ -2992,7 +3135,7 @@ class Handler(BaseHTTPRequestHandler):
                 # is off, but that removes the error, not the race. Serialize
                 # tool calls so two HTTP requests cannot use it at once.
                 with MCP_LOCK:
-                    response = MCP.handle(message)
+                    response = STATE.mcp.handle(message)
             except Exception as exc:  # a bad call must not drop the session
                 response = {
                     "jsonrpc": "2.0",
@@ -3030,12 +3173,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _watch(self, payload: dict) -> None:
-        global WATCHER
         if not payload.get("enabled", True):
-            with WATCH_LOCK:
-                if WATCHER is not None:
-                    WATCHER.stop()
-                    WATCHER = None
+            with STATE.watch_lock:
+                if STATE.watcher is not None:
+                    STATE.watcher.stop()
+                    STATE.watcher = None
             self._json({"running": False, "roots": []})
             return
 
@@ -3051,23 +3193,23 @@ class Handler(BaseHTTPRequestHandler):
         idle_only = bool(payload.get("idle_only"))
         allow_remote = bool(payload.get("allow_remote"))
 
-        with WATCH_LOCK:
-            if WATCHER is not None and WATCHER.state.running and WATCHER.roots == wanted \
-                    and WATCHER.idle_only == idle_only \
-                    and WATCHER.allow_remote == allow_remote:
-                self._json(WATCHER.state.as_dict())
+        with STATE.watch_lock:
+            if STATE.watcher is not None and STATE.watcher.state.running and STATE.watcher.roots == wanted \
+                    and STATE.watcher.idle_only == idle_only \
+                    and STATE.watcher.allow_remote == allow_remote:
+                self._json(STATE.watcher.state.as_dict())
                 return
-            if WATCHER is not None:
-                WATCHER.stop()
-            WATCHER = Watcher(
+            if STATE.watcher is not None:
+                STATE.watcher.stop()
+            STATE.watcher = Watcher(
                 wanted, self.config, self.db_path,
-                pause_when=lambda: JOB.running,
+                pause_when=lambda: STATE.job.running,
                 idle_only=idle_only,
                 allow_remote=allow_remote,
             )
-            WATCHER.log = LOG.write
-            WATCHER.start()
-            snapshot = WATCHER.state.as_dict()
+            STATE.watcher.log = STATE.log.write  # type: ignore[assignment]
+            STATE.watcher.start()
+            snapshot = STATE.watcher.state.as_dict()
         self._json(snapshot)
 
     def _delete_files(self, payload: dict) -> None:
@@ -3077,7 +3219,7 @@ class Handler(BaseHTTPRequestHandler):
         something the user never scanned. A file already gone from disk is still
         removed from the index, so the duplicate report converges on reality.
         """
-        if JOB.running:
+        if STATE.job.running:
             self._error("indexing is running; try again when it finishes", 409)
             return
         raw = payload.get("ids") or []
@@ -3115,7 +3257,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"deleted": deleted, "missing": missing, "failed": failed})
 
     def _purge(self) -> None:
-        if JOB.running:
+        if STATE.job.running:
             self._error("indexing is running; try again when it finishes", 409)
             return
         embedder = get_embedder("auto", self.config.model_dir)
@@ -3139,7 +3281,7 @@ class Handler(BaseHTTPRequestHandler):
         if not roots:
             self._error("index is empty", 409)
             return
-        started = JOB.start(roots, self.config, self.db_path, False)
+        started = STATE.job.start(roots, self.config, self.db_path, False)
         self._json({"started": started, "roots": roots}, 202 if started else 409)
 
 
@@ -3190,7 +3332,7 @@ def _known_folder_path(folder_id: str) -> str | None:
         try:
             return str(out.value) if out.value else None
         finally:
-            ctypes.windll.ole32.CoTaskMemFree(ctypes.c_void_p(out.value))
+            ctypes.windll.ole32.CoTaskMemFree(out)  # type: ignore[arg-type]
     except Exception:
         return None
 
@@ -3230,10 +3372,9 @@ def start_server(
     would mean two ports, two caches and two copies of the index open — the
     window must own the server, not sit next to it.
     """
-    global MCP, MCP_TOKEN
     Handler.config = config
     Handler.db_path = db_path
-    READY.update(
+    STATE.ready.update(
         {
             "ready": False,
             "stage": "boot",
@@ -3257,8 +3398,11 @@ def start_server(
     # bind. Either way the URL must describe the socket we actually own.
     bound_port = server.server_address[1]
 
-    MCP = McpServer(db_path, config)
-    MCP_TOKEN = mcp_token(config)
+    STATE.mcp = McpServer(db_path, config)
+    STATE.mcp_token = mcp_token(config)
+    # A fresh CSRF token per boot: a stale page from a previous run (or one
+    # left open across a restart) must not keep working.
+    STATE.session_token = _new_session_token()
     return server, f"http://{host}:{bound_port}/"
 
 
@@ -3282,7 +3426,7 @@ def _startup_self_test(db_path: Path) -> None:
         if not result["ok"]:
             for problem in result["problems"]:
                 print(f"index self-test: {problem}", flush=True)
-                LOG.write(f"index self-test: {problem}", level="error")
+                STATE.log.write(f"index self-test: {problem}", level="error")
             print(
                 "run `autofind doctor` for the full report; "
                 "re-index (`autofind index <folder> --prune`) to rebuild",
@@ -3349,7 +3493,7 @@ def _reclassify_kinds_quietly(db_path: Path) -> None:
 
         changed = reclassify_kinds(db_path)
         if changed:
-            LOG.write(f"reclassified {changed} file(s) with current extractors")
+            STATE.log.write(f"reclassified {changed} file(s) with current extractors")
     except Exception:
         pass
 
@@ -3361,7 +3505,6 @@ def serve(
     port: int = DEFAULT_PORT,
     open_browser: bool = False,
 ) -> None:
-    global _READER
     try:
         vault_mod.try_autoload(config.home)
     except vault_mod.VaultError:
@@ -3387,7 +3530,7 @@ def serve(
         target=_prewarm_query_cache, args=(bound_port,),
         name="autofind-query-cache", daemon=True,
     ).start()
-    LOG.write(f"server started at {url}, index {db_path}")
+    STATE.log.write(f"server started at {url}, index {db_path}")
     threading.Thread(
         target=_startup_self_test, args=(db_path,), name="autofind-selftest", daemon=True
     ).start()
@@ -3398,9 +3541,9 @@ def serve(
         while True:
             time.sleep(WAL_CHECKPOINT_INTERVAL_S)
             try:
-                with _WRITE_STORE_LOCK:
-                    if _WRITE_STORE is not None:
-                        _WRITE_STORE.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                with STATE.write_store_lock:
+                    if STATE.write_store is not None:
+                        STATE.write_store.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
             except Exception:
                 pass
 
@@ -3414,20 +3557,20 @@ def serve(
     except KeyboardInterrupt:
         print("\nstopping")
     finally:
-        LOG.write("server stopped")
-        READ_STORES.close_all()
+        STATE.log.write("server stopped")
+        STATE.read_stores.close_all()
         server.server_close()
-        if MCP is not None:
-            MCP.close()
+        if STATE.mcp is not None:
+            STATE.mcp.close()
         # `_prewarm` keeps this reader open for the life of the server so the
         # pack matrix stays mapped; without closing it the index file stays
         # locked on Windows after shutdown.
-        if _READER is not None:
+        if STATE.reader is not None:
             try:
-                _READER.close()
+                STATE.reader.close()
             except Exception:
                 pass
-            _READER = None
+            STATE.reader = None
         close_write_store()
 
 
@@ -3441,13 +3584,12 @@ def _prewarm(db_path: Path, config: IndexConfig) -> None:
     live reader the pack cache would unmap the matrix between requests and the
     next query would fault the pages in again.
     """
-    global _READER
     started = time.perf_counter()
-    READY["stage"] = "vectors"
+    STATE.ready["stage"] = "vectors"
     try:
         embedder = get_embedder("auto", config.model_dir)
         store = Store(db_path, embedder.name, embedder.dim, readonly=True,
-                      cache=CACHE, vector_backend=config.vector_backend)
+                      cache=STATE.cache, vector_backend=config.vector_backend)
         if store.vector_backend == "pack":
             pack = store.pack()
             if pack is not None:
@@ -3474,16 +3616,16 @@ def _prewarm(db_path: Path, config: IndexConfig) -> None:
         # replace the file. The pack itself stays cached and warm — the checkout
         # only protected it from being closed mid-search.
         store.release_pack()
-        _READER = store  # held, never closed: the resident reader
+        STATE.reader = store  # held, never closed: the resident reader
     except Exception as exc:
-        READY["error"] = str(exc)[:MAX_TEXT_FIELD_CHARS]
+        STATE.ready["error"] = str(exc)[:MAX_TEXT_FIELD_CHARS]
     finally:
-        READY["stage"] = "ready"
-        READY["warm_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
-        READY["at"] = time.time()
-        READY["ready"] = True
+        STATE.ready["stage"] = "ready"
+        STATE.ready["warm_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
+        STATE.ready["at"] = time.time()
+        STATE.ready["ready"] = True
 
-    # After READY, not before: the window opens on time and this runs behind it.
+    # After STATE.ready, not before: the window opens on time and this runs behind it.
     # An index built before the `symbols` table existed would otherwise answer
     # `sym:` with nothing until the next re-index, which looks like a broken
     # feature rather than a migration that has not run yet.
@@ -3513,7 +3655,7 @@ def _backfill_symbols(db_path: Path, config: IndexConfig) -> None:
 def _open_browser(url: str) -> None:
     try:
         if sys.platform == "win32":
-            os.startfile(url)  # noqa: S606
+            os.startfile(url)
         elif sys.platform == "darwin":
             subprocess.Popen(["open", url])
         else:

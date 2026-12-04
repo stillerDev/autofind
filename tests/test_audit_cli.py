@@ -10,6 +10,7 @@ import argparse
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -17,7 +18,8 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from core import DEFAULT_PORT, __version__ as public_version
+from core import DEFAULT_PORT
+from core import __version__ as public_version
 from core.__version__ import __version__
 from core.config import IndexConfig
 from core.embed.hashing import HashingEmbedder
@@ -305,6 +307,35 @@ class DoctorAndVersionTests(unittest.TestCase):
         self.assertNotIn("collect_data_files('rapidocr_onnxruntime')", spec)
         reqs = (ROOT / "requirements.txt").read_text(encoding="utf-8")
         self.assertIn("pywin32>=306", reqs)
+
+    def test_pyproject_and_requirements_describe_the_same_packages(self):
+        # The frozen build reads requirements.txt; `pip install autofind[all]`
+        # reads pyproject. A package present in only one of them gave users a
+        # "works at home, broken in the installer" product, so make the drift
+        # a test failure instead of a support ticket.
+        import tomllib
+
+        pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        declared: set[str] = set()
+        for spec in pyproject["project"]["dependencies"]:
+            declared.add(re.split(r"[<>=!;\[]", spec)[0].strip().lower())
+        for specs in pyproject["project"]["optional-dependencies"].values():
+            for spec in specs:
+                declared.add(re.split(r"[<>=!;\[]", spec)[0].strip().lower())
+
+        required: set[str] = set()
+        for line in (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            required.add(re.split(r"[<>=!;\[]", line)[0].strip().lower())
+
+        self.assertEqual(sorted(required - declared), [],
+                         "requirements.txt installs packages pyproject forgot")
+        self.assertTrue(required & declared,
+                        "the two manifests must not be empty")
+        # The reverse direction is allowed: extras need not all be in the
+        # full-build list (dev tools, for instance, are deliberately absent).
 
 
 class AppTests(unittest.TestCase):

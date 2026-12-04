@@ -181,7 +181,7 @@ def download_pack(pack: str, progress=None) -> Path:
                     raise RuntimeError(f"checksum mismatch after download ({total} bytes)")
                 tmp.replace(path)
                 break
-            except Exception as exc:  # noqa: BLE001 - try the next mirror
+            except Exception as exc:
                 errors.append(f"{url.split('/')[2]}: {exc}")
                 try:
                     path.with_name(path.name + ".part").unlink()

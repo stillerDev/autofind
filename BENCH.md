@@ -1,5 +1,10 @@
 # Benchmarks: AutoFind v12 vs Kensaku-new 1.0.17
 
+This is the **single canonical benchmark log**. README, README.ru and the
+release notes quote this file instead of keeping their own tables. Every row
+names its corpus and generator; numbers from different generators are never
+mixed into one table.
+
 Same machine, same generated corpora (synthetic text: word + index + extension
 over ~100 folders, ~1 in 8 Cyrillic names, 6 extractable extensions, 2 large
 files per 1000 so content search has substance). Kensaku built from source,
@@ -54,6 +59,26 @@ file-backed) wins clearly. At 1M their 341 MiB beats our 565 MiB: the
 remaining fat on our side is per-query Python state at that scale (a
 1M-entry usage map, the packed-bits vector cache), which is the next
 optimisation target.
+
+## 1M hardening run (2026-12-04, `tools/make_corpus.py`)
+
+The head-to-head table above uses the shared Kensaku corpus generator. This
+second run used the deterministic generator written for the 1M regression,
+so **do not compare its absolute numbers with the table above** — it measures a
+different corpus (uniform synthetic text, no PDF/DOCX/OCR). It is kept because
+it exposed two real scale cliffs and verifies they are gone.
+
+| Metric | Before the fixes | After |
+|---|---|---|
+| Indexing 1M files | — | 510.3 s (1 960 files/s), 0 errors |
+| Index on disk | — | 636.6 MB (668 B/file) |
+| Fuzzy name query | 956 ms | 118 ms (bloom mask pushed into SQL) |
+| First query without a name sidecar | 14.93 s / 1 507 MB peak | ~165 ms (SQL path above 200k files) |
+| Cold CLI on 1M | — | 0.43 s, of which the search itself is 165 ms |
+
+20 000 files on the same generator: 1 598 files/s, 661 B/file — throughput does
+not fall at 1M. Still unmeasured: incremental update at 1M, and a real corpus
+with PDF/DOCX/OCR (the generator writes only uniform text files).
 
 ## Where each engine wins
 

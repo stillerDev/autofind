@@ -58,7 +58,7 @@ class ConnectTests(unittest.TestCase):
 
     def test_write_backs_up_and_is_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp:
-            config = self._config(tmp)
+            _config = self._config(tmp)
             target = connect.Target("cursor", "Cursor", Path(tmp) / "mcp.json")
             target.path.write_text('{"mcpServers": {"other": {"command": "x"}}}', encoding="utf-8")
             changed, _ = connect.write(target, {"command": "autofind"})

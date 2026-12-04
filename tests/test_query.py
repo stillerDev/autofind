@@ -7,7 +7,6 @@ import unittest
 
 from core.query import parse, understand
 
-
 DAY = 86_400.0
 
 

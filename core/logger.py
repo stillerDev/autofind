@@ -63,7 +63,7 @@ class Logger:
 
     def tail(self, lines: int = 200) -> list[str]:
         try:
-            with open(self.path, "r", encoding="utf-8", errors="replace") as handle:
+            with open(self.path, encoding="utf-8", errors="replace") as handle:
                 return handle.readlines()[-lines:]
         except OSError:
             return []

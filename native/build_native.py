@@ -10,8 +10,8 @@ written to the project root next to run.py; if it is missing, every caller
 falls back to the pure-Python implementation and nothing changes.
 """
 
-from pathlib import Path
 import sys
+from pathlib import Path
 
 from setuptools import Extension, setup
 

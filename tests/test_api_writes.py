@@ -26,7 +26,7 @@ from core.filevec import to_bits
 from core.store import Store
 
 
-class WriteRouteTests(unittest.TestCase):
+class ApiFixture(unittest.TestCase):
     """One throwaway index whose rows point at files that really exist."""
 
     @classmethod
@@ -72,11 +72,11 @@ class WriteRouteTests(unittest.TestCase):
         cls.server.shutdown()
         cls.server.server_close()
         cls.thread.join(timeout=5)
-        if api.MCP is not None:
-            api.MCP.close()
-            api.MCP = None
+        if api.STATE.mcp is not None:
+            api.STATE.mcp.close()
+            api.STATE.mcp = None
         api.close_write_store()
-        api.READ_STORES.close_all()
+        api.STATE.read_stores.close_all()
         cls.tmp.cleanup()
 
     def _request(self, method, path, payload=None, headers=None, body=None):
@@ -94,6 +94,9 @@ class WriteRouteTests(unittest.TestCase):
                 return response.status, json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as caught:
             return caught.code, json.loads(caught.read().decode("utf-8"))
+
+class WriteRouteTests(ApiFixture):
+    """The routes that change state or the disk."""
 
     # -------------------------------------------------- transport boundary
 
@@ -248,6 +251,128 @@ class WriteRouteTests(unittest.TestCase):
         )
         self.assertEqual(status, 400)
         self.assertTrue(Path(self.paths[0]).exists())
+
+
+class BrowserOriginTests(ApiFixture):
+    """The drive-by chain: a page the user visits must not reach /api at all.
+
+    A page on another origin can point an image at a loopback port with no
+    CORS, no preflight and no Origin header — the classic way a local service
+    gets driven from the outside. Three independent barriers are checked here:
+    the verb (open is POST-only), the browser's own `Sec-Fetch-Site` verdict,
+    and the per-boot token the UI carries.
+    """
+
+    def _browser(self, method, path, *, token=None, site="same-origin", payload=None):
+        headers = {"Sec-Fetch-Site": site, "Sec-Fetch-Mode": "cors"}
+        if token is not None:
+            headers["X-AutoFind-Token"] = token
+        return self._request(method, path, payload, headers=headers)
+
+    # ----------------------------------------------------------- the verb
+
+    def test_open_is_not_reachable_by_get(self):
+        # <img src="http://127.0.0.1:PORT/api/open?id=1"> is exactly this.
+        status, body = self._request("GET", "/api/open?id=1")
+        self.assertEqual(status, 405)
+        self.assertEqual(body["error"], "use POST")
+
+    def test_reveal_is_not_reachable_by_get(self):
+        status, _ = self._request("GET", "/api/reveal?id=1")
+        self.assertEqual(status, 405)
+
+    def test_open_by_post_still_works_for_the_ui(self):
+        # The launch itself is patched: a test that really starts Notepad on
+        # the fixture file leaves it locked and the temp dir unremovable.
+        with unittest.mock.patch.object(api.os, "startfile", create=True) as launch:
+            status, body = self._browser(
+                "POST", "/api/open", token=api.STATE.session_token, payload={"id": 1},
+            )
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        if launch.called:
+            self.assertEqual(Path(launch.call_args.args[0]).name, "alpha.txt")
+
+    def test_open_without_an_id_is_a_client_error(self):
+        status, body = self._browser("POST", "/api/open", token=api.STATE.session_token, payload={})
+        self.assertEqual(status, 400)
+        self.assertIn("id", body["error"])
+
+    # ------------------------------------------------------ cross-site fetch
+
+    def test_cross_site_get_is_refused_even_with_a_valid_token(self):
+        # A token can only leak through a bug; the origin verdict is the
+        # barrier that does not depend on us getting anything else right.
+        status, body = self._browser(
+            "GET", "/api/stats", token=api.STATE.session_token, site="cross-site",
+        )
+        self.assertEqual(status, 403)
+        self.assertIn("cross-site", body["error"])
+
+    def test_cross_site_post_is_refused(self):
+        status, _ = self._browser(
+            "POST", "/api/delete", token=api.STATE.session_token, site="cross-site",
+            payload={"ids": [1]},
+        )
+        self.assertEqual(status, 403)
+
+    def test_same_site_is_not_same_origin(self):
+        # evil.example and app.example share a site; they do not share an
+        # origin. A sibling subdomain must not inherit trust here.
+        status, _ = self._browser("GET", "/api/stats", token=api.STATE.session_token,
+                                  site="same-site")
+        self.assertEqual(status, 403)
+
+    # ----------------------------------------------------------- the token
+
+    def test_browser_read_without_the_token_is_refused(self):
+        status, body = self._browser("GET", "/api/stats")
+        self.assertEqual(status, 403)
+        self.assertIn("token", body["error"])
+
+    def test_browser_read_with_a_stale_token_is_refused(self):
+        status, _ = self._browser("GET", "/api/stats", token="not-the-token")
+        self.assertEqual(status, 403)
+
+    def test_browser_read_with_the_token_is_served(self):
+        status, body = self._browser("GET", "/api/stats", token=api.STATE.session_token)
+        self.assertEqual(status, 200)
+        self.assertIn("files", body)
+
+    def test_browser_write_without_the_token_is_refused(self):
+        before = self._request("GET", "/api/stats")[1]["files"]
+        status, _ = self._browser("POST", "/api/delete", payload={"ids": [1]})
+        self.assertEqual(status, 403)
+        self.assertEqual(self._request("GET", "/api/stats")[1]["files"], before)
+
+    def test_health_needs_no_token_so_a_probe_can_run(self):
+        status, body = self._browser("GET", "/api/health")
+        self.assertEqual(status, 200)
+        self.assertIn("ok", body)
+
+    def test_thumb_accepts_the_token_in_the_query_because_img_cannot_send_headers(self):
+        status, _ = self._browser(
+            "GET", f"/api/thumb?id=1&t={api.STATE.session_token}", site="same-origin",
+        )
+        self.assertIn(status, (200, 404), "authorized, even if this row has no image")
+
+    def test_thumb_without_the_token_is_refused(self):
+        status, _ = self._browser("GET", "/api/thumb?id=1")
+        self.assertEqual(status, 403)
+
+    # --------------------------------------------------- token distribution
+
+    def test_the_served_page_carries_the_token(self):
+        with urllib.request.urlopen(self.base + "index.html", timeout=10) as resp:
+            html = resp.read().decode("utf-8")
+        self.assertIn(f'<meta name="af-token" content="{api.STATE.session_token}">', html)
+
+    def test_the_token_is_regenerated_per_boot(self):
+        # A page left open across a restart must not keep working: the value
+        # is generated in start_server, not read from disk.
+        self.assertTrue(api.STATE.session_token)
+        self.assertNotEqual(api.STATE.session_token, "autofind")
+        self.assertGreaterEqual(len(api.STATE.session_token), 24)
 
 
 if __name__ == "__main__":

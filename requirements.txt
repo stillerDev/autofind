@@ -48,3 +48,15 @@ pywin32>=306; sys_platform == "win32"
 pywebview>=5.0; sys_platform == "win32"
 pystray>=0.19; sys_platform == "win32"
 pynput>=1.7; sys_platform == "win32"
+
+# Optional accelerators declared in pyproject extras (vectors, extract,
+# pdf/docx, onnx). Listed here so the frozen Windows build and `pip install
+# -r requirements.txt` carry the same search capabilities; a test in
+# test_audit_cli.py checks that no name exists in only one manifest.
+tokenizers>=0.15
+pypdf>=4.0
+python-docx>=1.1
+openpyxl>=3.1
+psutil>=5.9
+pytesseract>=0.3
+sqlite-vec>=0.1.9
