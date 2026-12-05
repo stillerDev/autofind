@@ -9,8 +9,7 @@ The window is branded **AutoFind** — the folder the project lives in. The Pyth
 package, the CLI and the data directory are still `autofind`; renaming those would
 break every path in the docs for no functional gain.
 
-<img width="1046" height="692" alt="AutoFind vs Kensaku, 100k-file corpus"
-     src="https://github.com/user-attachments/assets/1de83f46-b6d7-4c39-9b0a-ca0a7c5894a7" />
+
 
 ## What you get
 
