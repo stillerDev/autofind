@@ -107,6 +107,16 @@ svg { display: block; }
   padding: 8px 0 2px;
 }
 
+/* Borderless shell: these call the native window bridge. In a browser they
+   are harmless no-ops, so the same page works in every host. */
+.window-controls { display: flex; align-items: center; gap: 2px; }
+.window-controls .icon-btn {
+  min-width: 30px;
+  height: 30px;
+  font-size: 18px;
+  line-height: 1;
+}
+
 .search-wrap {
   position: relative;
   display: flex;

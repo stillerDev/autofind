@@ -235,7 +235,7 @@ def main(argv: list[str] | None = None) -> int:
     register_url = sub.add_parser("register-url", help="handle autofind:// links (search from anywhere)")
     register_url.add_argument("--remove", action="store_true")
 
-    start_min = sub.add_parser("config", help="show or set a preference (start_minimized, content_skip_over_mb)")
+    start_min = sub.add_parser("config", help="show or set a preference (start_minimized, content_skip_over_mb, excluded_dirs)")
     start_min.add_argument("key", nargs="?")
     start_min.add_argument("value", nargs="?")
 
@@ -499,7 +499,8 @@ def main(argv: list[str] | None = None) -> int:
             # Both checks live inside the updater behind `if expected_sha256`;
             # without forwarding the hash from check_update() they are dead.
             sha256 = info.get("sha256")
-            staged = download_update(info["url"], info.get("size", 0), sha256)
+            suffix = Path(info.get("name", "update.exe")).suffix.lower() or ".exe"
+            staged = download_update(info["url"], info.get("size", 0), sha256, suffix=suffix)
             apply_update(staged, expected_sha256=sha256)
             print("update installed — restarting")
         except (UpdateError, OSError) as exc:
@@ -527,7 +528,7 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_sym(args, config, db_path)
     if args.command == "import":
         return _cmd_import(args, config, db_path)
-    return _cmd_stats(config, db_path)
+    return _cmd_stats(config, db_path, getattr(args, "verbose", False))
 
 
 def _cmd_shortcut(args) -> int:
@@ -1297,7 +1298,7 @@ def _cmd_privacy(args, config: IndexConfig, db_path: Path) -> int:
     return 0
 
 
-def _cmd_stats(config: IndexConfig, db_path: Path) -> int:
+def _cmd_stats(config: IndexConfig, db_path: Path, verbose: bool = False) -> int:
     from .ocr import engine_report
     from .store import Store
 
@@ -1307,10 +1308,13 @@ def _cmd_stats(config: IndexConfig, db_path: Path) -> int:
     embedder = get_embedder("auto", config.model_dir)
     visual = get_visual_embedder(config.model_dir)
     store = Store(db_path, embedder.name, embedder.dim, readonly=True, vector_backend=config.vector_backend)
+    verbose_rows = []
     try:
         stats = store.stats()
         symbols = store.symbol_count()
         pins = len(store.pinned_ids())
+        if verbose:
+            verbose_rows = store.conn.execute("SELECT kind, name FROM files").fetchall()
     finally:
         store.close()
     print(f"db             {db_path}")
@@ -1324,6 +1328,20 @@ def _cmd_stats(config: IndexConfig, db_path: Path) -> int:
     print(f"definitions    {symbols}")
     print(f"pinned         {pins}")
     print(f"size           {stats['db_bytes'] / 1024 / 1024:.1f} MB")
+    if verbose:
+        from collections import Counter
+
+        rows = verbose_rows
+        by_kind = Counter(str(row["kind"]) for row in rows)
+        by_ext = Counter(
+            Path(row["name"]).suffix.lower() or "(none)" for row in rows
+        )
+        print("kinds:")
+        for kind, count in by_kind.most_common():
+            print(f"  {kind:<16} {count}")
+        print("top extensions:")
+        for ext, count in by_ext.most_common(20):
+            print(f"  {ext:<16} {count}")
     return 0
 
 
@@ -1574,10 +1592,16 @@ def _cmd_register_url(args) -> int:
     key_path = r"Software\Classes\autofind"
     if args.remove:
         try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key_path + r"\shell\open\command")
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key_path + r"\shell\open")
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key_path + r"\shell")
             winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key_path)
             print("autofind:// handler removed")
         except FileNotFoundError:
             print("no handler registered")
+        except PermissionError:
+            print("could not remove the handler: another process holds the key", file=sys.stderr)
+            return 1
         return 0
     command = f'"{sys.executable}" "{Path(__file__).resolve().parent.parent / "run.py"}" --url "%1"'
     with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path) as key:
@@ -1604,32 +1628,82 @@ def _cmd_changelog(args) -> int:
 
 
 def _cmd_config(args, config: IndexConfig) -> int:
-    """Show or set a preference: start_minimized, content_skip_over_mb."""
-    prefs_path = config.home / "prefs.json"
-    try:
-        prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        prefs = {}
+    """Show or set a preference the app actually reads.
+
+    `prefs.json` had no readers: the command printed success while nothing
+    changed. Settings now go to settings.json (read by IndexConfig) and the
+    window flag goes to window.json (read by the native shell).
+    """
+    from .config import read_settings, save_settings
+
+    settings = read_settings(config.home)
+
+    def window_start_minimized(value: bool | None = None) -> bool | None:
+        path = config.home / "window.json"
+        try:
+            parts = path.read_text(encoding="utf-8").strip().split()
+        except OSError:
+            parts = []
+        parts += ["0"] * (7 - len(parts))
+        if value is None:
+            return parts[5] in ("1", "true", "True")
+        parts[5] = "1" if value else "0"
+        config.ensure_home()
+        path.write_text(" ".join(parts[:7]), encoding="utf-8")
+        return value
+
     if not args.key:
-        print(json.dumps(prefs, indent=2, ensure_ascii=False))
+        settings["start_minimized"] = window_start_minimized()
+        print(json.dumps(settings, indent=2, ensure_ascii=False))
         return 0
-    config.ensure_home()
+    if args.key not in ("start_minimized", "content_skip_over_mb", "excluded_dirs"):
+        print(f"unknown setting: {args.key} "
+              "(start_minimized, content_skip_over_mb, excluded_dirs)",
+              file=sys.stderr)
+        return 2
     if args.value is None:
-        print(json.dumps(prefs.get(args.key), indent=2, ensure_ascii=False))
+        value = (window_start_minimized() if args.key == "start_minimized"
+                 else settings.get(args.key, [] if args.key == "excluded_dirs" else 0))
+        print(json.dumps(value, indent=2, ensure_ascii=False))
         return 0
-    value: object = args.value
-    if args.value.lower() in ("on", "true", "1"):
+    raw = args.value
+    if args.key == "excluded_dirs":
+        # A JSON array replaces the built-in list. An empty array means "index
+        # even build/dist/node_modules" — useful only for a deliberate crawl.
+        try:
+            names = json.loads(raw)
+        except ValueError:
+            print("excluded_dirs expects a JSON array of directory names", file=sys.stderr)
+            return 2
+        if not isinstance(names, list) or any(
+            not isinstance(name, str) or not name or "/" in name or "\\" in name
+            for name in names
+        ):
+            print("excluded_dirs expects plain directory names, not paths", file=sys.stderr)
+            return 2
+        value: object = names
+    elif raw.lower() in ("on", "true", "1"):
         value = True
-    elif args.value.lower() in ("off", "false", "0"):
+    elif raw.lower() in ("off", "false", "0"):
         value = False
+    elif args.key == "start_minimized":
+        print("start_minimized expects on/off", file=sys.stderr)
+        return 2
     else:
         try:
-            value = int(args.value)
+            value = int(raw)
         except ValueError:
-            pass
-    prefs[args.key] = value
+            print(f"{args.key} expects an integer number of MB", file=sys.stderr)
+            return 2
+        if value < 0:
+            print(f"{args.key} cannot be negative", file=sys.stderr)
+            return 2
     config.ensure_home()
-    prefs_path.write_text(json.dumps(prefs, indent=2, ensure_ascii=False), encoding="utf-8")
+    if args.key == "start_minimized":
+        window_start_minimized(bool(value))
+    else:
+        settings[args.key] = value
+        save_settings(config.home, settings)
     print(f"{args.key} = {value!r}")
     return 0
 
@@ -1641,7 +1715,9 @@ def _cmd_finder(args, config: IndexConfig, db_path: Path) -> int:
     if not db_path.exists():
         print(f"no index at {db_path}", file=sys.stderr)
         return 2
-    store = _open_store(config, db_path)
+    # `dead --prune` writes; the default read-only store made it fail with
+    # "attempt to write a readonly database" after printing the report.
+    store = _open_store(config, db_path, readonly=not getattr(args, "prune", False))
     try:
         if args.command == "big":
             rows = finders.biggest(store.conn, min_mb=args.min_mb, limit=args.limit)
@@ -1873,7 +1949,8 @@ def _cmd_sym(args, config: IndexConfig, db_path: Path) -> int:
 
 
 def _cmd_import(args, config: IndexConfig, db_path: Path) -> int:
-    if args.source in ("list", "everything", "recoll", "anytxt", "auto"):
+    if args.source in ("list", "everything", "recoll", "anytxt", "auto",
+                       "docfetcher", "agentransack", "copernic", "listary"):
         if args.source == "list":
             return _import_file_list(args, config, db_path)
         return _import_rules(args, config)
@@ -1945,6 +2022,9 @@ def _import_file_list(args, config: IndexConfig, db_path: Path) -> int:
     store = _open_store(config, db_path, readonly=False)
     try:
         report = seed_index(store, entries)
+        # The connection has no autocommit: without this close() rolled every
+        # seeded name back while the command still printed "seeded N names".
+        store.commit()
     finally:
         store.close()
     if args.json:
@@ -2256,8 +2336,23 @@ def _cmd_uninstall(args, config: IndexConfig) -> int:
     # because tests and older callers pass it directly.
     if getattr(args, "confirm", False) or getattr(args, "yes", False):
         import shutil
+        # Downloaded models and the release key are expensive to replace and
+        # are not index data. Keep them; remove everything the app writes.
+        preserve = {"models", "release-key.pem", "import-backup"}
         try:
-            shutil.rmtree(home)
+            entries = list(home.iterdir()) if home.exists() else []
+            if any(entry.name in preserve for entry in entries):
+                for entry in entries:
+                    if entry.name in preserve:
+                        continue
+                    if entry.is_dir() and not entry.is_symlink():
+                        shutil.rmtree(entry)
+                    else:
+                        entry.unlink()
+                if not any(home.iterdir()):
+                    home.rmdir()
+            else:
+                shutil.rmtree(home)
         except OSError as exc:
             print(f"failed to remove {home}: {exc}", file=sys.stderr)
             return 1

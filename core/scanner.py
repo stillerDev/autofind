@@ -210,6 +210,7 @@ def iter_entries(
     skipped: list[tuple[str, str]] | None = None,
     respect_ignore: bool = True,
     categories: frozenset[str] | set[str] | None = None,
+    extra_ignore: IgnoreSet | None = None,
 ) -> Iterator[FileEntry]:
     """Yield supported files under every root, skipping noise directories.
 
@@ -233,6 +234,8 @@ def iter_entries(
     for root in roots:
         base = Path(root).expanduser()
         if base.is_file():
+            if extra_ignore is not None and extra_ignore.is_ignored(str(base), False):
+                continue
             entry = _entry_for(base, max_bytes, min_bytes)
             if entry and entry.path not in seen and _passes_privacy(
                 entry.path, privacy, skipped, categories
@@ -264,6 +267,8 @@ def iter_entries(
                     if name in excluded_dirs:
                         continue
                     subdir = os.path.join(dirpath, name)
+                    if extra_ignore is not None and extra_ignore.is_ignored(subdir, True):
+                        continue
                     if privacy and name.lower() in blocked:
                         if skipped is not None:
                             skipped.append((subdir, f"directory '{name.lower()}'"))
@@ -274,6 +279,8 @@ def iter_entries(
                     continue
                 path = os.path.join(dirpath, name)
                 if respect_ignore and ignore.is_ignored(path, False):
+                    continue
+                if extra_ignore is not None and extra_ignore.is_ignored(path, False):
                     continue
                 # Same classification as the single-file path: an unknown
                 # extension is sniffed here too, instead of being labelled

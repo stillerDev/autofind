@@ -20,6 +20,36 @@
 #include <string.h>
 #include <wchar.h>
 
+/* One shared default with core/config.py MAX_FILE_BYTES. */
+#define AF_DEFAULT_CAP (20 * 1024 * 1024)
+
+#ifdef _WIN32
+/* Opt into extended-length paths: without \\?\ Windows caps paths at 260
+   characters even though the index happily stores much longer names. */
+static wchar_t *af_wide_path(PyObject *obj, Py_ssize_t *len_out) {
+    Py_ssize_t n = 0;
+    wchar_t *p = PyUnicode_AsWideCharString(obj, &n);
+    if (!p) return NULL;
+    int absolute = (n >= 3 && p[1] == L':' && p[2] == L'\\')
+                || (n >= 2 && p[0] == L'\\' && p[1] == L'\\');
+    if (!absolute || (n >= 4 && p[0] == L'\\' && p[1] == L'\\' && p[2] == L'?' && p[3] == L'\\')) {
+        *len_out = n;
+        return p;
+    }
+    wchar_t *q = (wchar_t*)PyMem_Malloc((size_t)(n + 5) * sizeof(wchar_t));
+    if (!q) { PyMem_Free((void*)p); PyErr_NoMemory(); return NULL; }
+    memcpy(q, L"\\\\?\\", 4 * sizeof(wchar_t));
+    memcpy(q + 4, p, (size_t)(n + 1) * sizeof(wchar_t));
+    PyMem_Free((void*)p);
+    *len_out = n + 4;
+    return q;
+}
+#else
+static wchar_t *af_wide_path(PyObject *obj, Py_ssize_t *len_out) {
+    return PyUnicode_AsWideCharString(obj, len_out);
+}
+#endif
+
 /* ------------------------------------------------------------------ SHA-256 */
 typedef struct { uint32_t h[8]; uint64_t bits; unsigned char block[64]; size_t used; } SHA;
 
@@ -158,11 +188,11 @@ static int af_bad_cap(Py_ssize_t cap) {
 /* CRT reader — the portable baseline. */
 static PyObject *af_read_text_digest(PyObject *self, PyObject *args) {
     PyObject *path_obj = NULL;
-    Py_ssize_t cap = 20 * 1024 * 1024;
+    Py_ssize_t cap = AF_DEFAULT_CAP;
     if (!PyArg_ParseTuple(args, "U|n", &path_obj, &cap)) return NULL;
     if (af_bad_cap(cap)) return NULL;
     Py_ssize_t path_len = 0;
-    const wchar_t *path = PyUnicode_AsWideCharString(path_obj, &path_len);
+    wchar_t *path = af_wide_path(path_obj, &path_len);
     if (!path) return NULL;
     FILE *f = _wfopen(path, L"rb");
     PyMem_Free((void*)path);
@@ -175,17 +205,28 @@ static PyObject *af_read_text_digest(PyObject *self, PyObject *args) {
     /* The read is the slow part. Let other threads run while the disk works;
        a ThreadPool can then overlap I/O instead of paying for process IPC. */
     Py_BEGIN_ALLOW_THREADS
-    n = fread(buf, 1, first, f);
-    if (n == first && cap > (Py_ssize_t)first) {
+    /* A short fread is not EOF: pipes and network files can return less than
+       requested. Loop until the cap is filled or the stream really ends. */
+    while (n < first) {
+        size_t got = fread(buf + n, 1, first - n, f);
+        if (!got) { if (ferror(f)) oom = 2; break; }
+        n += got;
+    }
+    if (!oom && n == first && cap > (Py_ssize_t)first) {
         unsigned char *grown = (unsigned char*)realloc(buf, (size_t)cap);
         if (!grown) { oom = 1; }
         else {
             buf = grown;
-            n += fread(buf + n, 1, (size_t)cap - n, f);
+            while (n < (size_t)cap) {
+                size_t got = fread(buf + n, 1, (size_t)cap - n, f);
+                if (!got) { if (ferror(f)) oom = 2; break; }
+                n += got;
+            }
         }
     }
     fclose(f);
     Py_END_ALLOW_THREADS
+    if (oom == 2) { free(buf); return PyErr_SetFromErrno(PyExc_OSError); }
     if (oom) { free(buf); return PyErr_NoMemory(); }
     return af_finish(buf, n);
 }
@@ -194,11 +235,11 @@ static PyObject *af_read_text_digest(PyObject *self, PyObject *args) {
    corpus of small files this avoids the CRT FILE object layer entirely. */
 static PyObject *af_read_text_digest_win32(PyObject *self, PyObject *args) {
     PyObject *path_obj = NULL;
-    Py_ssize_t cap = 20 * 1024 * 1024;
+    Py_ssize_t cap = AF_DEFAULT_CAP;
     if (!PyArg_ParseTuple(args, "U|n", &path_obj, &cap)) return NULL;
     if (af_bad_cap(cap)) return NULL;
     Py_ssize_t path_len = 0;
-    const wchar_t *path = PyUnicode_AsWideCharString(path_obj, &path_len);
+    wchar_t *path = af_wide_path(path_obj, &path_len);
     if (!path) return NULL;
     HANDLE h = CreateFileW(path, GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -212,17 +253,24 @@ static PyObject *af_read_text_digest_win32(PyObject *self, PyObject *args) {
     size_t n = 0;
     int oom = 0, failed = 0;
     Py_BEGIN_ALLOW_THREADS
-    if (!ReadFile(h, buf, (DWORD)first, &got, NULL)) { failed = 1; }
-    else {
-        n = got;
-        if (n == first && cap > (Py_ssize_t)first) {
-            unsigned char *grown = (unsigned char*)realloc(buf, (size_t)cap);
-            if (!grown) { oom = 1; }
-            else {
-                buf = grown;
+    /* ReadFile may legally return fewer bytes than requested; treat that as
+       EOF only when it returns zero with no error, never as a short file. */
+    while (n < first) {
+        got = 0;
+        if (!ReadFile(h, buf + n, (DWORD)(first - n), &got, NULL)) { failed = 1; break; }
+        if (!got) break;
+        n += got;
+    }
+    if (!failed && n == first && cap > (Py_ssize_t)first) {
+        unsigned char *grown = (unsigned char*)realloc(buf, (size_t)cap);
+        if (!grown) { oom = 1; }
+        else {
+            buf = grown;
+            while (n < (size_t)cap) {
                 got = 0;
-                if (!ReadFile(h, buf + n, (DWORD)((size_t)cap - n), &got, NULL)) failed = 1;
-                else n += got;
+                if (!ReadFile(h, buf + n, (DWORD)((size_t)cap - n), &got, NULL)) { failed = 1; break; }
+                if (!got) break;
+                n += got;
             }
         }
     }

@@ -1218,11 +1218,14 @@ class McpServer:
         if not isinstance(queries, list) or not 1 <= len(queries) <= 5:
             return _text({"hint": "batch accepts between one and five queries"})
         cap = max(200, min(int(arguments.get("max_chars") or 1200), 4000))
+        # The cap is for the whole batch: five answers of 1200 characters each
+        # ignored the caller's budget. Split it, with a readable floor.
+        per_answer = max(200, min(1200, cap // len(queries)))
         rows: list[list] = []
         sources: list[str] = []
         source_index: dict[str, int] = {}
         for raw in queries:
-            result = self._answer({"query": str(raw).strip(), "max_chars": min(cap, 1200)})
+            result = self._answer({"query": str(raw).strip(), "max_chars": per_answer})
             try:
                 payload = json.loads(result["content"][0]["text"])
             except (KeyError, TypeError, ValueError):
@@ -1282,7 +1285,7 @@ class McpServer:
     def _read_snippet(self, arguments: dict) -> dict:
         path = self._resolve_path(arguments.get("path"))
         query = str(arguments.get("query") or "")
-        budget = min(int(arguments.get("max_chars") or SNIPPET_BUDGET), 8000)
+        budget = max(1, min(int(arguments.get("max_chars") or SNIPPET_BUDGET), 8000))
         if not path:
             return _error("path is required")
         store = self._open()
@@ -1751,6 +1754,13 @@ class McpServer:
         path = self._resolve_path(arguments.get("path"))
         if not path:
             return _error("path is required")
+        # An indexed file is not automatically safe to execute: .bat/.cmd/.exe
+        # and shortcuts would run arbitrary content from a tool call. The
+        # explicit `open` tool stays available for documents and folders.
+        suffix = Path(path).suffix.lower()
+        if suffix in {".bat", ".cmd", ".exe", ".msi", ".scr", ".ps1", ".vbs",
+                      ".js", ".jar", ".lnk", ".url", ".reg", ".hta"}:
+            return _error(f"refusing to launch an executable file: {path}")
         store = self._open()
         if store.get_file(path) is None:
             return _error(f"not in the index: {path}")
@@ -1813,6 +1823,12 @@ class McpServer:
     # ----------------------------------------------------------------- loop
 
     def run(self) -> int:
+        # JSON-RPC text is UTF-8 on every platform; an OEM codepage on Windows
+        # turned Cyrillic queries into mojibake before json.loads ever saw them.
+        try:
+            sys.stdin.reconfigure(encoding="utf-8")
+        except (AttributeError, OSError, ValueError):
+            pass
         for line in sys.stdin:
             line = line.strip()
             if not line:

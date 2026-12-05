@@ -88,7 +88,7 @@ class ReadyEndpointTests(unittest.TestCase):
         self.config = IndexConfig(home=Path(self.tmp.name) / "home")
         self.config.ensure_home()
         self.server, self.url = start_server(
-            self.config.db_path, self.config, port=8791
+            self.config.db_path, self.config, port=0
         )
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()

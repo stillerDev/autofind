@@ -510,12 +510,14 @@ def parse(raw: str, now: float | None = None) -> ParsedQuery:
             query.terms.append(Term(token.text))
         elif token.kind == "phrase":
             query.terms.append(Term(token.text, phrase=True))
-        elif token.kind == "negated_word":
+        elif token.kind in ("negated_word", "negated_phrase"):
+            # `-word` must exclude documents containing the word, not just
+            # paths whose name happens to contain it. Keep the path check for
+            # backwards compatibility and add a text exclusion as well.
+            source = f"-{token.text}" if token.kind == "negated_word" else f'-"{token.text}"'
             query.not_paths.append(token.text)
-            query.chips.append(Chip("exclude", token.text, f"-{token.text}", token.text))
-        elif token.kind == "negated_phrase":
-            query.not_paths.append(token.text)
-            query.chips.append(Chip("exclude", token.text, f'-"{token.text}"', token.text))
+            query.not_contents.append(token.text.lower())
+            query.chips.append(Chip("exclude", token.text, source, token.text))
         elif token.kind == "regex":
             if token.negated:
                 query.not_regexes.append(token.text)
@@ -622,7 +624,10 @@ def _apply_key(query: ParsedQuery, token: Token, now: float | None) -> None:
         return
 
     if key == "path":
-        query.terms.append(Term(value, field="path", phrase=token.quoted))
+        # A path term had no consumer in any retrieval channel. Treat it as a
+        # folder scope, exactly like `in:`, so `path:projects` narrows results.
+        query.in_paths.append(value)
+        query.chips.append(Chip("place", value, literal, literal))
         return
 
     if key == "name":
@@ -930,6 +935,6 @@ def cheat_sheet() -> list[tuple[str, str]]:
         ("tag:работа", "файлы с меткой"),
         ("-node_modules", "исключить"),
         ('"exact phrase"', "фраза целиком"),
-        ("mode:exhaustive", "все совпадения по пути"),
+        ("mode:exhaustive", "все совпадения по всему индексу"),
         ("sort:newest", "сортировка"),
     ]

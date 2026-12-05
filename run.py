@@ -41,6 +41,9 @@ COMMANDS = {
     "tag", "watch-status", "changelog", "register-url", "config", "verify",
     "update", "compact", "big", "stale", "dupes", "dead", "top", "note",
     "model", "vault",
+    # CLI-only commands registered by core.cli but missing here used to fall
+    # through to the launcher and fail with an argparse error.
+    "screen", "restore",
 }
 
 
@@ -64,6 +67,8 @@ def launcher_parser() -> argparse.ArgumentParser:
     parser.add_argument("--wait", action="store_true",
                         help="stay attached to the GUI process (console stays open)")
     parser.add_argument("--debug", action="store_true")
+    # Registered by `autofind register-url` for autofind://search?q=… links.
+    parser.add_argument("--url", default=None, help=argparse.SUPPRESS)
     return parser
 
 
@@ -121,6 +126,22 @@ def main(argv: list[str] | None = None) -> int:
     config.ensure_home()
     db_path = args.db or config.db_path
 
+    if args.url:
+        # autofind://search?q=… from the Run dialog or a browser link. Open
+        # the UI with the query prefilled instead of ignoring the argument.
+        from urllib.parse import parse_qs, quote, urlparse
+
+        link = urlparse(args.url)
+        if link.scheme.lower() != "autofind":
+            print(f"unsupported link scheme: {link.scheme}", file=sys.stderr)
+            return 2
+        query = (parse_qs(link.query).get("q") or [""])[0].strip()
+        from core.api import serve
+
+        serve(db_path, config, port=args.port, open_browser=True,
+              url_path=f"/?q={quote(query)}" if query else "/")
+        return 0
+
     # Native WebView2 shell: the exact web UI, no Python GUI stack on the
     # hot path. It stays resident (like the kensaku tray app), so a second
     # launch only raises the existing window. It falls back to pywebview when
@@ -153,10 +174,25 @@ def main(argv: list[str] | None = None) -> int:
             env = os.environ.copy()
             env["PYTHON"] = sys.executable
             env["AUTOFIND_HOME"] = str(home)
+            # The shell's notification uses the same language rule as the UI.
+            from core.app import _ui_language
+            env["AUTOFIND_LANG"] = os.environ.get("AUTOFIND_LANG") or _ui_language()
             if getattr(sys, "frozen", False):
                 # The shell must spawn `AutoFind.exe serve`, not `-m core.cli`.
                 env["AUTOFIND_FROZEN"] = "1"
             env["AUTOFIND_PORT"] = str(args.port)
+            # The shell reads these itself: without them its frameless window
+            # had no drag surface and ignored the launch flags below.
+            env["AUTOFIND_HIDDEN"] = "1" if args.hidden else "0"
+            env["AUTOFIND_WINDOWED"] = "1" if args.windowed else "0"
+            env["AUTOFIND_NO_TRAY"] = "1" if args.no_tray else "0"
+            env["AUTOFIND_NO_HOTKEY"] = "1" if args.no_hotkey else "0"
+            if args.debug:
+                env["AUTOFIND_SHELL_DEBUG"] = "1"
+            if args.hotkey:
+                env["AUTOFIND_HOTKEY"] = args.hotkey
+            if args.db:
+                env["AUTOFIND_DB"] = str(args.db)
             flags = 0
             if os.name == "nt":
                 # Closing the terminal that launched run.py must not take the

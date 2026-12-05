@@ -551,6 +551,26 @@ function statusLabel(status) {
 
 let hideProgressTimer = 0;
 
+// The card is repainted every poll; writing the same string again still costs a
+// layout pass on a window that is already sharing the CPU with the index run.
+// Keep the last rendered value per node and touch the DOM only on a real change.
+const lastProgress = new Map();
+
+function paint(id, value) {
+  if (lastProgress.get(id) === value) return;
+  lastProgress.set(id, value);
+  const node = $(id);
+  if (node) node.textContent = value;
+}
+
+function paintWidth(id, value) {
+  const key = `${id}:width`;
+  if (lastProgress.get(key) === value) return;
+  lastProgress.set(key, value);
+  const node = $(id);
+  if (node) node.style.width = value;
+}
+
 function hideProgressSoon() {
   clearTimeout(hideProgressTimer);
   hideProgressTimer = setTimeout(() => { $("idx-progress").hidden = true; }, PROGRESS_HIDE_MS);
@@ -563,24 +583,27 @@ function setProgress(position, total, elapsed, status, running) {
   if (!all) {
     // The filesystem walk runs before any percent can be honest: show found
     // files instead of a bar racing to 100%.
-    $("idx-percent").textContent = "…";
-    $("idx-bar").style.width = "24%";
-    $("idx-count").textContent = t("minimal.progress.found", { n: done.toLocaleString(dateLocale()) });
-    $("idx-eta").textContent = "~ —";
-    $("idx-status").textContent = label;
+    paint("idx-percent", "…");
+    paintWidth("idx-bar", "24%");
+    paint("idx-count", t("minimal.progress.found", { n: done.toLocaleString(dateLocale()) }));
+    paint("idx-eta", "~ —");
+    paint("idx-status", label);
     return;
   }
   // 100% means the job is really done; the finalize tail (commit, backfills,
   // sealed sidecar) holds the bar at 99% instead of claiming completion.
   const pct = running ? Math.min(99, Math.round((done / all) * 100)) : 100;
-  $("idx-percent").textContent = `${pct}%`;
-  $("idx-count").textContent = t("minimal.progress.count", {
-    done: done.toLocaleString(dateLocale()), all: all.toLocaleString(dateLocale()),
-  });
-  $("idx-bar").style.width = `${pct}%`;
+  paint("idx-percent", `${pct}%`);
+  // The template names its placeholders {done} and {total}; passing `all` left
+  // the literal "{total}" on screen, which is what "55 499 / (total) файлов"
+  // was.
+  paint("idx-count", t("minimal.progress.count", {
+    done: done.toLocaleString(dateLocale()), total: all.toLocaleString(dateLocale()),
+  }));
+  paintWidth("idx-bar", `${pct}%`);
   const rate = done > 0 ? (Number(elapsed) || 0) / done : 0;
-  $("idx-eta").textContent = fmtEta(all > done ? rate * (all - done) : 0);
-  $("idx-status").textContent = label;
+  paint("idx-eta", fmtEta(all > done ? rate * (all - done) : 0));
+  paint("idx-status", label);
 }
 
 async function startIndex(advance = false) {
@@ -602,8 +625,8 @@ async function startIndex(advance = false) {
       setProgress(job.position || 0, job.total || 0, job.elapsed || 0, job.status || "", job.running);
       if (!job.running) {
         clearInterval(progressTimer);
-        $("idx-bar").style.width = "100%";
-        $("idx-percent").textContent = "100%";
+        paintWidth("idx-bar", "100%");
+        paint("idx-percent", "100%");
         if (job.error) {
           $("idx-status").textContent = t("minimal.progress.error", { error: job.error });
         } else {

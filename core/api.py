@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import csv
 import fnmatch
+import hashlib
 import hmac
 import io
 import json
@@ -33,11 +34,16 @@ from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import cast
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import numpy as np
 
-from . import autostart, migrate, transfer
+from . import (
+    DEFAULT_PORT,  # one definition in core/__init__.py, re-exported
+    autostart,
+    migrate,
+    transfer,
+)
 from . import vault as vault_mod
 from .__version__ import __version__ as _APP_VERSION
 from .appstate import AppState
@@ -53,6 +59,7 @@ from .config import (
     portable_status,
     read_index_rules,
     reset_onboarding,
+    rules_for_roots,
     save_index_rules,
     save_privacy_prefs,
 )
@@ -93,17 +100,41 @@ _SEAL_LOCK = threading.Lock()
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
-# One port constant for the CLI/UI defaults. bind may fall back to a nearby
-# free port; callers must use server.server_address[1], never this default.
-DEFAULT_PORT = 8765
+# bind may fall back to a nearby free port; callers must use
+# server.server_address[1], never the DEFAULT_PORT constant.
 MCP_LOCK = threading.Lock()
 # index.html needs one inline boot script (the wallpaper must be set before the
 # first paint). Its hash is the only script allowed inline; everything else must
 # come from the same origin. Inline styles stay allowed: the UI sets CSS custom
 # properties and positions OCR boxes through style attributes.
+def _inline_script_hashes() -> str:
+    """Allow exactly the inline scripts shipped in index.html.
+
+    The hash must be taken from the bytes we serve: a checkout with
+    core.autocrlf=true stores the HTML as CRLF, while a LF checkout stores the
+    same script with LF. A single pinned hash therefore blocks the theme
+    script on half of the supported installations. Hashing both forms of the
+    shipped script keeps CSP strict without depending on git settings.
+    """
+    hashes: set[str] = set()
+    try:
+        body = (WEB_DIR / "index.html").read_bytes()
+        for script in re.findall(rb"<script>(.*?)</script>", body, re.S):
+            for variant in (script, script.replace(b"\r\n", b"\n")):
+                hashes.add(base64.b64encode(hashlib.sha256(variant).digest()).decode())
+    except OSError:
+        pass
+    if not hashes:  # file missing: keep the two known-good hashes as fallback
+        hashes = {
+            "EBAKEmcFyIZ+Zr0CjGibsJ5/CpYnCYUUm2GSRQQe1Js=",  # LF
+            "hV8nSnunfNCW8o8ir1tin5HSPAr1YF3byNiEs72cuPU=",  # CRLF
+        }
+    return " ".join(f"'sha256-{digest}'" for digest in sorted(hashes))
+
+
 CSP = (
     "default-src 'self'; "
-    "script-src 'self' 'sha256-EBAKEmcFyIZ+Zr0CjGibsJ5/CpYnCYUUm2GSRQQe1Js='; "
+    f"script-src 'self' {_inline_script_hashes()}; "
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data: blob:; font-src 'self' data:; "
     "connect-src 'self'; object-src 'none'; base-uri 'none'; "
@@ -218,7 +249,11 @@ class IndexJob:
                 self.path = path
 
             stats: IndexStats = run_index(
-                roots, config, store, embedder, visual, prune=prune, progress=progress
+                roots, config, store, embedder, visual, prune=prune, progress=progress,
+                # Started from the window, so the window keeps its cores: the
+                # extractors run below normal and the pool leaves headroom.
+                # `autofind index` from a terminal stays at full speed.
+                interactive=True,
             )
             self.result = stats.as_dict()
             STATE.log.write(
@@ -736,7 +771,7 @@ def _trash_path(path: Path) -> None:
 def store_sealed(db_path) -> bool:
     """Paranoid mode on this index: meta flag `sealed`."""
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"file:{quote(str(db_path))}?mode=ro", uri=True)
         try:
             row = conn.execute("SELECT value FROM meta WHERE key = 'sealed'").fetchone()
         finally:
@@ -1246,8 +1281,10 @@ class Handler(BaseHTTPRequestHandler):
             embedder = get_embedder("auto", self.config.model_dir)
             from .indexer import index_single
             count = index_single(store, embedder, path, self.config)
+            store.commit()
         finally:
             store.close()
+        clear_search_cache()
         self._json({"id": file_id, "chunks": count, "ok": True})
 
     def _index_screenshot(self, payload: dict) -> None:
@@ -1611,7 +1648,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, cached)
             return
         text = (query.get("q") or [""])[0].strip()
-        if text and len(text) > 2:
+        # The boot warm-up replays searches on behalf of the app; those must
+        # not appear in the user's own recent-search history.
+        warmup = (query.get("warmup") or [""])[0] in ("1", "true", "True")
+        if text and len(text) > 2 and not warmup:
             try:
                 # recent searches are a write; on a read-only connection the
                 # table would silently stay empty forever
@@ -1856,6 +1896,7 @@ class Handler(BaseHTTPRequestHandler):
             report = migrate.apply(store, sources, write=True)
         finally:
             store.close()
+        clear_search_cache()
         missing = report.get("missing") or []
         self._json({
             "found": True,
@@ -2087,8 +2128,18 @@ class Handler(BaseHTTPRequestHandler):
                     # vocabulary; the indexer keeps its own big-cache store.
                     cache_kb=-1000,
                 )
-            result = action(STATE.write_store)
-            STATE.write_store.commit()
+            try:
+                result = action(STATE.write_store)
+                STATE.write_store.commit()
+            except Exception:
+                # The writable Store lives for the whole process: leaving a
+                # failed action's transaction open poisons every later write
+                # and can commit half of the failed action by accident.
+                try:
+                    STATE.write_store.rollback()
+                except Exception:
+                    pass
+                raise
             if invalidate:
                 clear_search_cache()
             return result
@@ -2183,8 +2234,9 @@ class Handler(BaseHTTPRequestHandler):
         """Return OCR bounding boxes that match the search term for a given
         screenshot. The frontend overlays these as highlight boxes on the
         thumbnail image — the same visual kensaku gives."""
-        file_id = _int_param(query, "id", 0, 1)
-        if not file_id:
+        # No lower clamp here: an absent id must not silently become file 1.
+        file_id = _int_param(query, "id", 0)
+        if file_id < 1:
             self._error("id required")
             return
         q = (query.get("q") or [""])[0].lower()
@@ -2207,7 +2259,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         import json as _json
         try:
-            boxes = _json.loads(row["ocr_boxes"])
+            boxes = _json.loads(store._unseal_text(row["ocr_boxes"]))
         except (ValueError, TypeError):
             self._json({"boxes": [], "width": row["width"], "height": row["height"]})
             return
@@ -2915,6 +2967,15 @@ class Handler(BaseHTTPRequestHandler):
         if not Path(path).exists():
             self._error("file is gone from disk", 410)
             return
+        # "Reveal in folder" uses explorer and is safe; "Open" uses the OS
+        # shell association, which would execute a .bat/.exe from a search
+        # result. An index entry is not proof that the user meant to run it.
+        if not reveal and Path(path).suffix.lower() in {
+            ".bat", ".cmd", ".exe", ".msi", ".scr", ".ps1", ".vbs",
+            ".js", ".jar", ".lnk", ".url", ".reg", ".hta",
+        }:
+            self._error("refusing to launch an executable file; use 'show in folder'")
+            return
         # Snapshot the windows before the spawn: the one that appears next is the
         # one to bring forward. This is why the open endpoint knows the HWND at
         # all — Windows gives the foreground to the browser it already had.
@@ -3076,20 +3137,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         # Per-root rules are real, not decorative: a disabled root is not
         # walked and its extra excluded_dirs travel with this job only.
-        rules = read_index_rules(self.config.home)
-
-        def rule_for(root: str) -> dict:
-            expanded = Path(root).expanduser()
-            return (rules["roots"].get(str(expanded))
-                    or rules["roots"].get(str(expanded.resolve())) or {})
-
-        roots = [root for root in roots if rule_for(root).get("enabled", True)]
+        rules = rules_for_roots(self.config.home, roots)
+        roots = list(rules)
         if not roots:
             self._error("all requested roots are disabled by indexing rules", 409)
             return
         extra_dirs: set[str] = set()
-        for root in roots:
-            extra_dirs.update(rule_for(root).get("excluded_dirs") or [])
+        for rule in rules.values():
+            extra_dirs.update(rule["excluded_dirs"])
         config = self.config
         if extra_dirs:
             config = replace(
@@ -3254,6 +3309,7 @@ class Handler(BaseHTTPRequestHandler):
             store.commit()
         finally:
             store.close()
+        clear_search_cache()
         self._json({"deleted": deleted, "missing": missing, "failed": failed})
 
     def _purge(self) -> None:
@@ -3266,6 +3322,7 @@ class Handler(BaseHTTPRequestHandler):
             result = purge_indexed(store, categories=self.config.privacy_categories)
         finally:
             store.close()
+        clear_search_cache()
         self._json(result)
 
     def _reindex(self) -> None:
@@ -3460,7 +3517,7 @@ def _prewarm_query_cache(port: int) -> None:
             query = query.strip()
             if not query:
                 continue
-            params = {"q": query, "limit": "12"}
+            params = {"q": query, "limit": "12", "warmup": "1"}
             url = f"{base}/api/search?" + urllib.parse.urlencode(params)
             try:
                 with urllib.request.urlopen(url, timeout=20) as response:
@@ -3470,7 +3527,7 @@ def _prewarm_query_cache(port: int) -> None:
         # Folder scope is a separate cache key. Use this machine's real roots
         # instead of a hardcoded developer path (which also leaked a username).
         for folder in _default_roots()[:2]:
-            params = {"q": "report", "limit": "12", "folder": folder}
+            params = {"q": "report", "limit": "12", "folder": folder, "warmup": "1"}
             try:
                 url = f"{base}/api/search?" + urllib.parse.urlencode(params)
                 with urllib.request.urlopen(url, timeout=20) as response:
@@ -3504,6 +3561,7 @@ def serve(
     host: str = "127.0.0.1",
     port: int = DEFAULT_PORT,
     open_browser: bool = False,
+    url_path: str = "/",
 ) -> None:
     try:
         vault_mod.try_autoload(config.home)
@@ -3551,7 +3609,8 @@ def serve(
         target=_checkpoint_loop, name="autofind-wal-checkpoint", daemon=True
     ).start()
     if open_browser:
-        threading.Timer(0.6, lambda: _open_browser(url)).start()
+        target = url.rstrip("/") + "/" + str(url_path).lstrip("/")
+        threading.Timer(0.6, lambda: _open_browser(target)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

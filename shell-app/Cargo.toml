@@ -12,6 +12,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
     # Screen capture for the Ctrl+Alt+S hotkey: GDI BitBlt -> DIB -> PNG.
     "Win32_Graphics_Gdi",
+    # UI language for the tray notification.
+    "Win32_Globalization",
     # GetLocalTime for collision-free screenshot names.
     "Win32_System_SystemInformation"
 ] }

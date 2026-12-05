@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import vault as _vault_mod
-from .config import IndexConfig
+from .config import IndexConfig, eligible_roots
 from .embed import get_embedder, get_visual_embedder
 from .idle import IDLE_THRESHOLD_S, IdleGate
 from .indexer import run_index
@@ -84,7 +84,8 @@ class Watcher:
         idle_min: float = IDLE_THRESHOLD_S,
         allow_remote: bool = False,
     ) -> None:
-        self.roots = [str(Path(root).expanduser()) for root in roots]
+        # A root disabled in index-rules.json must not be watched either.
+        self.roots = eligible_roots(config.home, [str(Path(root).expanduser()) for root in roots])
         self.config = config
         self.db_path = Path(db_path)
         self.interval = interval if interval is not None else config.watch_interval

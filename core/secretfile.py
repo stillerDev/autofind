@@ -88,10 +88,10 @@ def wrap(data: bytes) -> bytes:
 
     try:
         return DPAPI_MAGIC + dpapi_protect(data, _ENTROPY)
-    except Exception:
-        # A broken DPAPI must not make the feature unusable; the caller still
-        # gets a key, just not a portable-proof one.
-        return data
+    except Exception as exc:
+        # Writing a raw AES key to disk when DPAPI fails silently downgrades
+        # the guarantee. Fail closed instead: the caller can report the error.
+        raise OSError(f"could not protect the key with DPAPI: {exc}") from exc
 
 
 def unwrap(blob: bytes) -> bytes | None:

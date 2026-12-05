@@ -74,7 +74,7 @@ def make_screenshot(path: Path, text: str, dark: bool = True) -> None:
     try:
         font = ImageFont.truetype("arial.ttf", 34)
     except OSError:
-        font = ImageFont.load_default()
+        font = ImageFont.load_default()  # CI machines have no Windows fonts
     draw.text((40, 60), text, font=font, fill=foreground)
     image.save(path)
 

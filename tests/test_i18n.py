@@ -22,6 +22,8 @@ WEB = Path(__file__).resolve().parents[1] / "web"
 I18N = WEB / "i18n.js"
 APP = WEB / "app.js"
 PAGE = WEB / "index.html"
+MINIMAL = WEB / "minimal.js"
+SCREENS = WEB / "minimal-screens.js"
 
 # Keys that are built by concatenation, so no literal `t("…")` call mentions
 # them: `plural(n, "group.snapshot")` and friends.
@@ -43,6 +45,66 @@ def keys(lang: str) -> set[str]:
 
 
 LANGS = ("en", "ru", "zh")
+
+
+def _object_block(source: str, name: str) -> str:
+    """The `{...}` body of `const NAME = { ... }`, braces balanced."""
+    start = source.index(f"const {name} = {{")
+    opening = source.index("{", start)
+    depth = 0
+    for index in range(opening, len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[opening:index + 1]
+    raise AssertionError(f"unterminated {name}")
+
+
+def _pairs(block: str) -> dict[str, str]:
+    """`"key": "value"` pairs, double- or single-quoted.
+
+    Values that hold a double quote are written with single quotes (the
+    typographic quotes around `{value}` in `hint.did_you_mean` are one such
+    case), so a double-quote-only pattern silently drops real keys.
+    """
+    found = re.findall(
+        r'"([\w.]+)":\s*(?:"((?:[^"\\]|\\.)*)"|\'((?:[^\'\\]|\\.)*)\')',
+        block,
+    )
+    return {key: double or single for key, double, single in found}
+
+
+def english_strings() -> dict[str, str]:
+    """The dictionary as the browser sees it, not as the file spells it.
+
+    The base `I18N.en` block holds 520 keys and three `Object.assign` calls at
+    the bottom of the file add the rest — the classic extras and the whole
+    minimal menu. Reading only the base block undercounts the dictionary by
+    about a third and hides every minimal string from every check here, which
+    is how a broken `{total}` reached the setup screen.
+    """
+    source = I18N.read_text(encoding="utf-8")
+    merged = _pairs(_block(source, "en"))
+    for name in ("I18N_EXTRA_EN", "I18N_EXTRA_MINIMAL_EN"):
+        merged.update(_pairs(_object_block(source, name)))
+    return merged
+
+
+def _t_calls_with_object(source: str):
+    """Yield (key, object body) for every `t("key", { ... })` call."""
+    for match in re.finditer(r'\bt\(\s*"([\w.]+)"\s*,\s*\{', source):
+        opening = match.end() - 1
+        depth = 0
+        for index in range(opening, len(source)):
+            if source[index] == "{":
+                depth += 1
+            elif source[index] == "}":
+                depth -= 1
+                if depth == 0:
+                    yield match.group(1), source[opening + 1:index]
+                    break
 
 
 class DictionaryTests(unittest.TestCase):
@@ -98,11 +160,35 @@ class MarkupTests(unittest.TestCase):
 
 class CodeTests(unittest.TestCase):
     def test_every_literal_t_call_names_a_real_key(self):
-        english = keys("en")
-        source = APP.read_text(encoding="utf-8")
-        used = set(re.findall(r'\bt\("([\w.]+)"', source))
-        self.assertTrue(used)
-        self.assertEqual(sorted(used - english), [])
+        english = set(english_strings())
+        used_any = set()
+        for path in (APP, MINIMAL, SCREENS):
+            used = set(re.findall(r'\bt\("([\w.]+)"', path.read_text(encoding="utf-8")))
+            used_any |= used
+            self.assertEqual(sorted(used - english), [], path.name)
+        self.assertTrue(used_any)
+
+    def test_every_t_call_fills_the_placeholders_its_string_has(self):
+        # The setup screen showed "55 499 / {total} файлов" because the caller
+        # passed `all` where the string said `{total}`. Nothing caught it: the
+        # key existed, the call compiled, and t() leaves an unknown placeholder
+        # verbatim. Every placeholder must be given a value, in every script.
+        strings = english_strings()
+        for path in (APP, MINIMAL, SCREENS):
+            source = path.read_text(encoding="utf-8")
+            for key, body in _t_calls_with_object(source):
+                template = strings.get(key)
+                self.assertIsNotNone(template, f"{path.name}: unknown key {key}")
+                wanted = set(re.findall(r"\{(\w+)\}", template))
+                given = set(re.findall(r"(\w+)\s*:", body))
+                given |= {
+                    part.strip() for part in body.split(",")
+                    if re.fullmatch(r"\s*\w+\s*", part)
+                }
+                self.assertEqual(
+                    sorted(wanted - given), [],
+                    f'{path.name}: t("{key}", {{…}}) leaves {template!r} unfilled',
+                )
 
     def test_no_russian_is_left_in_the_script(self):
         # Cyrillic outside of a comment means a string that was never extracted.

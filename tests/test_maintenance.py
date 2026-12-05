@@ -85,37 +85,39 @@ class CleanupTests(unittest.TestCase):
             self.assertTrue(fresh.exists(), "a download running now keeps its staging")
 
     def test_updater_temp_dirs_of_dead_pids_are_removed(self):
-        temp = Path(tempfile.gettempdir())
-        dead = temp / "autofind-update-999999-deadbeef"
-        dead.mkdir(exist_ok=True)
-        (dead / "update.exe").write_bytes(b"staged")
-        _old(dead, seconds=48 * 3600)
-        try:
-            done = cleanup_stale_artifacts(Path(tempfile.gettempdir()) / "no-home")
+        # maintenance scans os.environ["TEMP"], so redirect it before creating
+        # anything: the previous version left fake stages in the real %TEMP%
+        # and could delete a genuine stale stage belonging to another run.
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as sandbox, \
+                mock.patch.dict(os.environ, {"TEMP": sandbox}):
+            temp = Path(sandbox)
+            dead = temp / "autofind-update-999999-deadbeef"
+            dead.mkdir(exist_ok=True)
+            (dead / "update.exe").write_bytes(b"staged")
+            _old(dead, seconds=48 * 3600)
+            done = cleanup_stale_artifacts(temp / "no-home")
             self.assertFalse(dead.exists())
             self.assertTrue(any("autofind-update" in item for item in done))
-        finally:
-            import shutil
-
-            shutil.rmtree(dead, ignore_errors=True)
 
     def test_current_pids_temp_dir_is_kept(self):
-        temp = Path(tempfile.gettempdir())
-        mine = temp / f"autofind-update-{os.getpid()}-cafe"
-        mine.mkdir(exist_ok=True)
-        _old(mine, seconds=48 * 3600)
-        try:
-            cleanup_stale_artifacts(Path(tempfile.gettempdir()) / "no-home")
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as sandbox, \
+                mock.patch.dict(os.environ, {"TEMP": sandbox}):
+            temp = Path(sandbox)
+            mine = temp / f"autofind-update-{os.getpid()}-cafe"
+            mine.mkdir(exist_ok=True)
+            _old(mine, seconds=48 * 3600)
+            cleanup_stale_artifacts(temp / "no-home")
             self.assertTrue(mine.exists(), "this process's stage dir is not touched")
-        finally:
-            import shutil
-
-            shutil.rmtree(mine, ignore_errors=True)
 
     def test_cleanup_on_a_missing_home_is_a_no_op(self):
-        self.assertEqual(
-            cleanup_stale_artifacts(Path(tempfile.gettempdir()) / "autofind-nope-xyz"), []
-        )
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as sandbox, \
+                mock.patch.dict(os.environ, {"TEMP": sandbox}):
+            self.assertEqual(
+                cleanup_stale_artifacts(Path(sandbox) / "autofind-nope-xyz"), []
+            )
 
 
 class ResetTests(unittest.TestCase):

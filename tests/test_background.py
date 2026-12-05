@@ -49,7 +49,7 @@ class BackgroundTests(unittest.TestCase):
         run_index([root], cls.config, store, embedder)
         store.close()
 
-        cls.server, cls.base = api.start_server(cls.db, cls.config, port=8790)
+        cls.server, cls.base = api.start_server(cls.db, cls.config, port=0)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
 

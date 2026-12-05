@@ -133,9 +133,13 @@ class GrammarTests(unittest.TestCase):
                 self.assertEqual(understand(f"{spelling}parse").symbols, ["parse"])
 
     def test_symbol_is_not_a_listing(self):
-        # `sym:x` must not fall into the "pure filter, list everything" path.
+        # `sym:x` is a filter plus a dedicated symbol channel: free text must
+        # stay empty and the symbol must be present, so search.py cannot fall
+        # into the "list everything" branch.
         query = understand("sym:parse")
-        self.assertFalse(query.mode == "exhaustive" and not query.symbols)
+        self.assertEqual(query.symbols, ["parse"])
+        self.assertEqual(query.text, "")
+        self.assertTrue(query.has_filters)
 
 
 class PersonalBase(unittest.TestCase):

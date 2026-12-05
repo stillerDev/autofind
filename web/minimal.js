@@ -46,6 +46,14 @@ const state = {
   order: "desc", // date direction for the recents feed and search sort
 };
 
+// Borderless native shell controls. The bridge is injected by shell-app;
+// in a plain browser these buttons simply do nothing.
+function shellAction(action) {
+  try { window.pywebview?.api?.[action]?.(); } catch (error) { /* not in a shell */ }
+}
+$("win-hide")?.addEventListener("click", () => shellAction("hide"));
+$("win-quit")?.addEventListener("click", () => shellAction("quit"));
+
 // While the settings pane is open (or under the pointer) the result grid must
 // stay still: no requests, no repaint, no wheel scrolling through it.
 function searchSuspended() {
@@ -409,15 +417,13 @@ const prefs = {
 };
 
 async function postJSON(path, payload) {
-  const response = await fetch(path, {
+  // Every write goes through api(): it attaches the per-boot CSRF token, so
+  // this pane works in WebView2/Chrome just like the classic interface.
+  return api(path, {
     method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  let body = null;
-  try { body = await response.json(); } catch (error) { body = null; }
-  if (!response.ok) throw new Error((body && body.error) || `HTTP ${response.status}`);
-  return body || {};
 }
 
 function openSettings(open) {

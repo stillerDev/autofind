@@ -43,6 +43,14 @@ function afToken() {
   return meta ? meta.content : "";
 }
 
+// <img>, CSS backgrounds, EventSource and downloads cannot set a header, so
+// their /api URLs carry the same per-boot token in the query string.
+function tokenUrl(url) {
+  const token = afToken();
+  if (!token || !String(url).startsWith("/api/")) return url;
+  return url + (url.includes("?") ? "&" : "?") + "t=" + encodeURIComponent(token);
+}
+
 async function api(path, options) {
   const init = { ...(options || {}) };
   const token = afToken();
@@ -68,10 +76,7 @@ function toast(message) {
 
 function downloadUrl(url, name) {
   // A navigation cannot carry a header, so the export URL carries the token.
-  const token = afToken();
-  if (token && url.startsWith("/api/")) {
-    url += (url.includes("?") ? "&" : "?") + "t=" + encodeURIComponent(token);
-  }
+  url = tokenUrl(url);
   const a = document.createElement("a");
   a.href = url;
   a.download = name;
@@ -618,12 +623,19 @@ function applyLook() {
   root.style.setProperty("--radius", `${look.radius}px`);
 }
 
+// Custom wallpapers are stored as a plain /api/background URL. The token is
+// per-boot, so it is added when the theme is applied, never persisted.
+function wallWithToken(wall) {
+  const match = /^url\("(.*)"\)$/.exec(String(wall || ""));
+  return match ? `url("${tokenUrl(match[1])}")` : wall;
+}
+
 function applyTheme(next) {
   theme = next;
   const fx = clamp01(next.fx ?? 0.5);
   const fy = clamp01(next.fy ?? 0.5);
   const root = document.documentElement;
-  root.style.setProperty("--wall", next.wall);
+  root.style.setProperty("--wall", wallWithToken(next.wall));
   root.style.setProperty("--hue", String(Math.round(next.hue)));
   root.style.setProperty("--sat", `${next.sat}%`);
   root.style.setProperty("--wall-pos", `${fx * 100}% ${fy * 100}%`);
@@ -725,7 +737,7 @@ function renderWalls() {
   if (!custom) return;
   const active = theme.id === "custom";
   custom.classList.toggle("on", active);
-  custom.style.backgroundImage = active ? theme.wall : "";
+  custom.style.backgroundImage = active ? wallWithToken(theme.wall) : "";
   renderWallEdit();
 }
 
@@ -819,7 +831,7 @@ async function useWallFile(file) {
     });
     let hue = DEFAULT_HUE;
     try {
-      hue = hueOfImage(await loadImage(saved.url)) ?? DEFAULT_HUE;
+      hue = hueOfImage(await loadImage(tokenUrl(saved.url))) ?? DEFAULT_HUE;
     } catch (error) {
       hue = DEFAULT_HUE; // the picture is fine, only the measuring failed
     }
@@ -843,7 +855,7 @@ const editor = {
 
 function wallImageUrl() {
   const match = theme.wall.match(/^url\("(.*)"\)$/);
-  return match ? match[1] : null;
+  return match ? tokenUrl(match[1]) : null;
 }
 
 async function openWallEditor() {
@@ -1785,7 +1797,11 @@ async function loadDuplicates(mode, force) {
   const controller = new AbortController();
   state.dupStream = controller;
   try {
-    const response = await fetch(`/api/duplicates/stream?mode=${mode}`, { signal: controller.signal });
+    const response = await fetch(tokenUrl(`/api/duplicates/stream?mode=${encodeURIComponent(mode)}`), {
+      headers: { Accept: "application/x-ndjson" },
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";

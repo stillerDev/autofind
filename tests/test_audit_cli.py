@@ -64,7 +64,7 @@ class UpdateFlowTests(unittest.TestCase):
                            return_value=Path("staged.exe")) as download, \
                 mock.patch("core.updater.apply_update") as apply:
             self.assertEqual(cli.main(["update"]), 0)
-        download.assert_called_once_with(info["url"], 123, "a" * 64)
+        download.assert_called_once_with(info["url"], 123, "a" * 64, suffix=".exe")
         apply.assert_called_once_with(Path("staged.exe"), expected_sha256="a" * 64)
 
     def test_declared_size_is_checked_even_with_matching_content_length(self):
@@ -101,9 +101,22 @@ class UpdateFlowTests(unittest.TestCase):
             staged = Path(tmp) / "update.exe"
             exe.write_bytes(b"current")
             staged.write_bytes(b"new")
-            with mock.patch.object(sys, "executable", str(exe)):
+            with mock.patch.object(sys, "executable", str(exe)), \
+                    mock.patch.object(sys, "frozen", True, create=True), \
+                    mock.patch.object(sys, "argv", [str(exe)]):
                 cmd = updater.apply_update(staged, current_exe=None, launch=False)
         self.assertIn("move /y", cmd)
+
+    def test_source_run_never_replaces_python_exe(self):
+        from core import updater
+
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp) / "update.exe"
+            staged.write_bytes(b"new")
+            with mock.patch.object(sys, "executable", sys.executable), \
+                    self.assertRaises(updater.UpdateError) as caught:
+                updater.apply_update(staged, current_exe=None, launch=False)
+        self.assertIn("running from source", str(caught.exception))
 
 
 class CliIntegrityTests(unittest.TestCase):

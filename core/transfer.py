@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import tempfile
 import time
@@ -34,6 +35,12 @@ from .vectors import hot_path, pack_path
 MANIFEST_NAME = "manifest.json"
 DB_NAME = "index.db"
 MAGIC = b"AFXP"  # archive marker, first line of the manifest
+# Only the files an export can produce are allowed back in. An archive is
+# attacker-supplied: a hand-made manifest with `vault.key` or `mcp_token`
+# here would overwrite the user's secrets on import.
+ALLOWED_ENTRY = re.compile(
+    r"^index\.db(?:\.v\d+\.vec|\.v\d+\.hot|\.nameidx(?:\.[0-9a-fA-F]+\.bin)?|\.bm25seal)?$"
+)
 
 
 def sidecar_paths(db_path: str | Path) -> list[Path]:
@@ -145,6 +152,8 @@ def _verify(zip_path: Path) -> dict:
         if manifest.get("magic") != MAGIC.decode("ascii"):
             raise ValueError(f"{zip_path} is not an AutoFind index archive")
         for name, digest in manifest.get("entries", {}).items():
+            if not ALLOWED_ENTRY.match(str(name)):
+                raise ValueError(f"archive entry is not an index file: {name}")
             if name not in names:
                 raise ValueError(f"archive is missing {name}")
             actual = hashlib.sha256(zf.read(name)).hexdigest()

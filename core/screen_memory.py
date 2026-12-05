@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import os
 import sqlite3
-import tempfile
 import time
 from pathlib import Path
 
@@ -166,10 +165,17 @@ class ScreenMemory:
         image = grab()
         if not isinstance(image, Image.Image):
             raise TypeError("grab() must return a PIL Image")
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as handle:
-            frame_path = Path(handle.name)
+        # %TEMP% is shared with every other user on the machine; a screenshot
+        # of the whole desktop must never land there, even for a millisecond.
+        shots = self.home / "screenshots"
+        shots.mkdir(parents=True, exist_ok=True)
+        frame_path = shots / f".screen-frame-{time.time_ns()}.png"
         try:
             image.save(frame_path)
+            try:
+                os.chmod(frame_path, 0o600)
+            except OSError:
+                pass
             if ocr is not None:
                 text = str(ocr(frame_path) or "")
                 frame_id = self.capture_text("screen", text)
@@ -177,6 +183,9 @@ class ScreenMemory:
             return self.capture_image(frame_path, config=config)
         finally:
             try:
+                size = frame_path.stat().st_size
+                with open(frame_path, "r+b") as handle:
+                    handle.write(b"\0" * size)  # no plaintext remnant on disk
                 frame_path.unlink()
             except OSError:
                 pass

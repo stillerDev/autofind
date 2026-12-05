@@ -364,10 +364,24 @@ fn build_notify(
     window.set_visible(false);
     let close_proxy = proxy.clone();
     let open_proxy = proxy.clone();
-    let html = NOTIFY_HTML.replace(
-        "{ICON_DATA}",
-        &format!("data:image/png;base64,{}", base64(ICON_PNG)),
-    );
+    // The web UI follows the system language; the notification must not be
+    // the one surface stuck in Russian. AUTOFIND_LANG lets the launcher
+    // override it for users whose locale and UI language differ.
+    let russian = ui_is_russian();
+    let (pill, message, open, close, html_lang) = if russian {
+        ("в трее", "Приложение продолжает работать в системном трее",
+         "Открыть приложение", "Закрыть уведомление", "ru")
+    } else {
+        ("in tray", "The app keeps running in the system tray",
+         "Open app", "Dismiss notification", "en")
+    };
+    let html = NOTIFY_HTML
+        .replace("{ICON_DATA}", &format!("data:image/png;base64,{}", base64(ICON_PNG)))
+        .replace("{LANG}", html_lang)
+        .replace("{PILL}", pill)
+        .replace("{MESSAGE}", message)
+        .replace("{OPEN}", open)
+        .replace("{CLOSE}", close);
     let web = WebViewBuilder::new()
         .with_html(html)
         .with_transparent(true)
@@ -670,8 +684,12 @@ fn http_exchange(port: u16, method: &str, route: &str, body: Option<&str>) -> Op
         "{method} {route} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAccept: */*\r\n"
     );
     if let Some(payload) = body {
+        // This is a native loopback client, not a browser: sending a fake
+        // Origin made the server demand the page's CSRF token, which only
+        // the HTML has. Omitting browser headers keeps the browser gate
+        // intact while letting the shell call its own backend.
         request.push_str(&format!(
-            "Content-Type: application/json\r\nOrigin: http://{host}\r\nContent-Length: {}\r\n\r\n{}",
+            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             payload.len(), payload
         ));
     } else {
@@ -886,14 +904,23 @@ fn spawn_backend(port: u16) {
         .unwrap_or_else(|| PathBuf::from("python"));
     let root = backend_root();
     let port_arg = port.to_string();
+    let db_arg = env::var("AUTOFIND_DB").unwrap_or_default();
+    let mut extra: Vec<String> = Vec::new();
+    if !db_arg.is_empty() {
+        extra.push("--db".into());
+        extra.push(db_arg);
+    }
     if env::var_os("AUTOFIND_FROZEN").is_some() {
         let _ = Command::new(&python)
-            .args(["serve", "--no-browser", "--port", &port_arg])
+            .arg("serve")
+            .args(["--no-browser", "--port", &port_arg])
+            .args(&extra)
             .spawn();
     } else {
         let _ = Command::new(&python)
             .current_dir(root)
             .args(["-m", "core.cli", "serve", "--no-browser", "--port", &port_arg])
+            .args(&extra)
             .spawn();
     }
 }
@@ -914,6 +941,72 @@ fn backend_root() -> PathBuf {
         }
     }
     cwd
+}
+
+fn env_flag(name: &str) -> bool {
+    env::var(name).ok().map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")).unwrap_or(false)
+}
+
+/// Windows UI language without adding a locale crate: LANG in the environment
+/// wins (the launcher sets it from the Python side), then the user's Windows
+/// locale. Anything else gets the English notification.
+fn locale_is_russian() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+        // LANGID: low byte = language, 0x19 = Russian.
+        return (unsafe { GetUserDefaultUILanguage() } & 0xff) == 0x19;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// The shell's own strings — the tray menu and the "still in the tray" card —
+/// follow `AUTOFIND_LANG` when the launcher set it and the system UI language
+/// otherwise. The web UI decides for itself; this is only the native chrome.
+fn ui_is_russian() -> bool {
+    let lang = env::var("AUTOFIND_LANG").unwrap_or_default();
+    if lang.is_empty() {
+        return locale_is_russian();
+    }
+    lang.eq_ignore_ascii_case("ru")
+}
+
+/// Parse the same `ctrl+alt+space` chords the Python side writes to hotkeys.json.
+fn parse_hotkey(value: &str) -> Option<HotKey> {
+    let mut mods = Modifiers::empty();
+    let mut key = None;
+    for part in value.split('+') {
+        match part.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => mods |= Modifiers::CONTROL,
+            "alt" | "option" => mods |= Modifiers::ALT,
+            "shift" => mods |= Modifiers::SHIFT,
+            "meta" | "win" | "cmd" => mods |= Modifiers::META,
+            other => {
+                let code = match other {
+                    "space" => Some(Code::Space),
+                    "enter" | "return" => Some(Code::Enter),
+                    "escape" | "esc" => Some(Code::Escape),
+                    "tab" => Some(Code::Tab),
+                    "a" => Some(Code::KeyA), "b" => Some(Code::KeyB), "c" => Some(Code::KeyC),
+                    "d" => Some(Code::KeyD), "e" => Some(Code::KeyE), "f" => Some(Code::KeyF),
+                    "g" => Some(Code::KeyG), "h" => Some(Code::KeyH), "i" => Some(Code::KeyI),
+                    "j" => Some(Code::KeyJ), "k" => Some(Code::KeyK), "l" => Some(Code::KeyL),
+                    "m" => Some(Code::KeyM), "n" => Some(Code::KeyN), "o" => Some(Code::KeyO),
+                    "p" => Some(Code::KeyP), "q" => Some(Code::KeyQ), "r" => Some(Code::KeyR),
+                    "s" => Some(Code::KeyS), "t" => Some(Code::KeyT), "u" => Some(Code::KeyU),
+                    "v" => Some(Code::KeyV), "w" => Some(Code::KeyW), "x" => Some(Code::KeyX),
+                    "y" => Some(Code::KeyY), "z" => Some(Code::KeyZ),
+                    _ => None,
+                };
+                if code.is_none() { return None; }
+                key = code;
+            }
+        }
+    }
+    key.map(|code| HotKey::new(Some(mods), code))
 }
 
 fn main() -> wry::Result<()> {
@@ -956,18 +1049,21 @@ fn main() -> wry::Result<()> {
         }
     }
     let (sx, sy, sw, sh) = initial_rect;
+    let start_hidden = env_flag("AUTOFIND_HIDDEN");
+    let windowed = env_flag("AUTOFIND_WINDOWED");
     let window = WindowBuilder::new()
         .with_title("AutoFind")
         // The web UI already draws its own window controls; the native frame
-        // only adds a second title bar on top of the app.
-        .with_decorations(false)
+        // only adds a second title bar on top of the app. `--windowed` opts
+        // back into the native frame.
+        .with_decorations(windowed)
         .with_resizable(true)
         .with_always_on_top(state.always_on_top)
         .with_inner_size(LogicalSize::new(sw as f64 / scale, sh as f64 / scale))
         .with_min_inner_size(LogicalSize::new(720.0, 560.0))
         // start_minimized is honoured at startup: built hidden, so tao never
         // paints a frame on the wrong monitor before the tray takes over.
-        .with_visible(!state.start_minimized)
+        .with_visible(!state.start_minimized && !start_hidden)
         .build(&event_loop)
         .expect("create window");
     #[cfg(target_os = "windows")]
@@ -998,12 +1094,16 @@ fn main() -> wry::Result<()> {
     // Ctrl+Alt+Space = show/hide, Ctrl+Alt+P = compact quick palette,
     // Ctrl+Alt+S = capture the virtual screen into ~/.autofind/screenshots.
     let hotkeys_manager = GlobalHotKeyManager::new().ok();
-    let hotkey_toggle = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space);
+    let hotkey_toggle = env::var("AUTOFIND_HOTKEY").ok()
+        .and_then(|value| parse_hotkey(&value))
+        .unwrap_or_else(|| HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space));
     let hotkey_palette = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyP);
     let hotkey_shot = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyS);
     let hotkey_top = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyT);
     if let Some(manager) = &hotkeys_manager {
-        let _ = manager.register(hotkey_toggle);
+        if !env_flag("AUTOFIND_NO_HOTKEY") {
+            let _ = manager.register(hotkey_toggle);
+        }
         let _ = manager.register(hotkey_palette);
         let _ = manager.register(hotkey_shot);
         let _ = manager.register(hotkey_top);
@@ -1032,12 +1132,18 @@ fn main() -> wry::Result<()> {
     }));
 
     // Tray icon with a menu, like the old Python app. A left click raises the
-    // window; right click opens the menu with an explicit "Выйти" so the app
+    // window; right click opens the menu with an explicit quit entry so the app
     // can be closed without hunting for the tiny ✕ in the corner.
+    let russian = ui_is_russian();
+    let (show_text, hide_text, quit_text) = if russian {
+        ("Открыть приложение", "Свернуть", "Выход")
+    } else {
+        ("Open AutoFind", "Minimize to tray", "Quit")
+    };
     let menu = Menu::new();
-    let show_item = MenuItem::with_id("show", "Открыть приложение", true, None);
-    let hide_item = MenuItem::with_id("hide", "Свернуть", true, None);
-    let quit_item = MenuItem::with_id("quit", "Выход", true, None);
+    let show_item = MenuItem::with_id("show", show_text, true, None);
+    let hide_item = MenuItem::with_id("hide", hide_text, true, None);
+    let quit_item = MenuItem::with_id("quit", quit_text, true, None);
     for item in [&show_item as &dyn muda::IsMenuItem, &hide_item, &quit_item] {
         let _ = menu.append(item);
     }
@@ -1060,17 +1166,22 @@ fn main() -> wry::Result<()> {
     ].iter().find_map(|path| tray_icon::Icon::from_path(path, None).ok());
     // One icon only, addressed by a stable GUID so the balloon notification
     // can find it. `event_loop.run` never returns, so keeping it in the
-    // closure keeps it alive for the whole process.
-    let tray: Option<tray_icon::TrayIcon> = icon.and_then(|icon| {
-        TrayIconBuilder::new()
-            .with_id("autofind-tray")
-            .with_guid(TRAY_GUID)
-            .with_icon(icon)
-            .with_menu(Box::new(menu))
-            .with_tooltip("AutoFind")
-            .build()
-            .ok()
-    });
+    // closure keeps it alive for the whole process. --no-tray skips it; then
+    // closing the window exits instead of hiding into a tray that is not there.
+    let tray: Option<tray_icon::TrayIcon> = if env_flag("AUTOFIND_NO_TRAY") {
+        None
+    } else {
+        icon.and_then(|icon| {
+            TrayIconBuilder::new()
+                .with_id("autofind-tray")
+                .with_guid(TRAY_GUID)
+                .with_icon(icon)
+                .with_menu(Box::new(menu))
+                .with_tooltip("AutoFind")
+                .build()
+                .ok()
+        })
+    };
     if tray.is_some() && debug {
         eprintln!("[shell] tray ready {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
     }
@@ -1131,8 +1242,15 @@ fn main() -> wry::Result<()> {
                     return;
                 }
                 let ipc_proxy = proxy.clone();
+                let allowed_origin = format!("http://127.0.0.1:{port}/");
                 let builder = WebViewBuilder::new()
                     .with_url(&url)
+                    // The webview must not navigate away from our own server:
+                    // a link in an indexed document could otherwise turn the
+                    // trusted IPC bridge into a page of the attacker's choice.
+                    .with_navigation_handler(move |target: String| {
+                        target == "about:blank" || target.starts_with(&allowed_origin)
+                    })
                     .with_initialization_script(INIT)
                     .with_ipc_handler(move |request: wry::http::Request<String>| {
                         match request.body().as_str() {

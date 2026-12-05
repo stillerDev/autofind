@@ -15,6 +15,7 @@ Nothing here is required by the CLI or by MCP. If pywebview is missing,
 from __future__ import annotations
 
 import json
+import locale
 import sys
 import threading
 import time
@@ -26,6 +27,24 @@ from .config import mark_onboarding_done, onboarding_done
 from .hotkeys import read_hotkeys as _read_hotkeys
 
 APP_TITLE = "AutoFind"
+
+
+def _ui_language() -> str:
+    """'ru' when the desktop speaks Russian, else 'en'.
+
+    The web UI already follows the system language; the tray must not be the
+    one place stuck in Russian on an English install.
+    """
+    import os
+    name = (os.environ.get("LANG") or os.environ.get("LC_ALL")
+            or locale.getlocale()[0] or "")
+    return "ru" if str(name).lower().startswith("ru") else "en"
+
+
+_TRAY_TEXT = {
+    "ru": ("Открыть", "Скрыть", "Выход"),
+    "en": ("Show", "Hide", "Quit"),
+}
 # The UI has three columns; below ~1280 the right one starts clipping its own
 # buttons. 1360x860 is the smallest size where everything fits on a 1080p
 # screen with the taskbar showing.
@@ -731,11 +750,12 @@ class _App:
         except Exception:
             return
 
+        show, hide, quit_text = _TRAY_TEXT[_ui_language()]
         menu = pystray.Menu(
-            pystray.MenuItem("Открыть", lambda *_: self.show(), default=True),
-            pystray.MenuItem("Скрыть", lambda *_: self.hide()),
+            pystray.MenuItem(show, lambda *_: self.show(), default=True),
+            pystray.MenuItem(hide, lambda *_: self.hide()),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Выход", lambda *_: self.quit()),
+            pystray.MenuItem(quit_text, lambda *_: self.quit()),
         )
         self.tray = pystray.Icon("autofind", image, APP_TITLE, menu)
         threading.Thread(target=self._run_tray, name="autofind-tray", daemon=True).start()
@@ -786,7 +806,10 @@ def run_app(
     if hotkey is _HOTKEY_UNSET:
         # The show/hide chord is a user preference (hotkeys.json:focus), not a
         # source-code literal. An explicit None still means "no global key".
-        combos = _read_hotkeys(config.home).get("focus") or []
+        # A bare "/" is fine as an in-window binding but unusable as a global
+        # one: it would toggle the app while the user types in any program.
+        combos = [str(combo) for combo in (_read_hotkeys(config.home).get("focus") or [])
+                  if "+" in str(combo)]
         hotkey = combos[0] if combos else DEFAULT_HOTKEY
 
     lock = acquire_instance_lock(config.home)
@@ -853,10 +876,11 @@ def run_app(
         # Windows that handle blocks deleting or replacing the index, so the
         # window must let go of it on the way out.
         try:
-            from .api import MCP
+            from .api import STATE
 
-            if MCP is not None:
-                MCP.close()
+            if STATE.mcp is not None:
+                STATE.mcp.close()
+                STATE.mcp = None
         except Exception:
             pass
         release_instance_lock(lock)

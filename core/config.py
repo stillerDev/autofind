@@ -72,6 +72,27 @@ def default_home() -> Path:
 # The first-run setup is a property of the installation, not of the webview's
 # localStorage: clearing a cache must not replay the welcome screen on a machine
 # that has been using the app for months, and a fresh profile must not skip it.
+SETTINGS_FILE = "settings.json"
+
+
+def read_settings(home: Path) -> dict:
+    """Preferences written by `autofind config`, tolerant of a damaged file."""
+    try:
+        data = json.loads((Path(home) / SETTINGS_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_settings(home: Path, data: dict) -> None:
+    home = Path(home)
+    home.mkdir(parents=True, exist_ok=True)
+    target = home / SETTINGS_FILE
+    temporary = target.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(target)
+
+
 ONBOARDING_FILE = "onboarding.json"
 
 
@@ -140,6 +161,20 @@ class IndexConfig:
     vector_backend: str = "pack"
 
     def __post_init__(self) -> None:
+        # Settings written by `autofind config` must reach the running app.
+        settings = read_settings(self.home)
+        value = settings.get("content_skip_over_mb")
+        if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= MAX_FILE_BYTES // (1024 * 1024):
+            self.content_skip_over_mb = value
+        # The built-in names are a default, not a life sentence: a project may
+        # legitimately live in a `build` or `dist` directory. An explicit list
+        # replaces the default (an empty list indexes everything).
+        excluded = settings.get("excluded_dirs")
+        if isinstance(excluded, list) and all(isinstance(name, str) for name in excluded):
+            self.excluded_dirs = frozenset(
+                name for name in excluded
+                if name and "/" not in name and "\\" not in name
+            )
         # Preferences are a file, not a dataclass argument: the panel edits
         # them while the server is running and the next launch must remember.
         prefs = read_privacy_prefs(self.home)
@@ -168,6 +203,11 @@ class IndexConfig:
 
     @property
     def model_dir(self) -> Path:
+        # The downloader already honoured this override; embedders used the
+        # default home and silently missed models downloaded elsewhere.
+        override = os.environ.get("AUTOFIND_MODELS_DIR")
+        if override:
+            return Path(override).expanduser()
         return self.home / "models"
 
     def ensure_home(self) -> None:
@@ -299,6 +339,40 @@ def read_index_rules(home: Path) -> dict:
     except ValueError:
         exclusions = []
     return {"roots": roots, "exclusions": exclusions}
+
+
+def rules_for_roots(home: Path, roots) -> dict[str, dict]:
+    """Resolve index-rules.json for a concrete list of roots.
+
+    Rules are keyed by the path as saved, which may be written with or without
+    a trailing slash. Matching both the expanded and the resolved spelling
+    keeps rules working when a drive letter changes case or a path is a symlink.
+    Disabled roots are omitted; every other root carries the global exclusions
+    plus its own, its extra directory names and its size cap.
+    """
+    stored = read_index_rules(home)
+    global_exclusions = list(stored.get("exclusions") or [])
+    result: dict[str, dict] = {}
+    for raw in roots:
+        path = Path(raw).expanduser()
+        keys = {str(path), str(path.resolve())}
+        rule = next(
+            (stored["roots"][key] for key in keys if key in stored["roots"]),
+            {},
+        )
+        if rule.get("enabled") is False:
+            continue
+        result[str(path)] = {
+            "exclusions": global_exclusions + list(rule.get("exclusions") or []),
+            "excluded_dirs": list(rule.get("excluded_dirs") or []),
+            "max_file_mb": int(rule.get("max_file_mb") or 0),
+        }
+    return result
+
+
+def eligible_roots(home: Path, roots) -> list[str]:
+    """Root list with the entries disabled by index-rules.json removed."""
+    return list(rules_for_roots(home, roots))
 
 
 def _safe_int(value, default: int, lo: int, hi: int) -> int:

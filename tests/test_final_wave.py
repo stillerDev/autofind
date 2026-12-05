@@ -115,8 +115,10 @@ class CliFeaturesTests(unittest.TestCase):
         buf = io.StringIO()
         with redirect_stdout(buf):
             main(["--db", str(self.db), "config", "start_minimized", "on"])
-        prefs = json.loads((Path(self.tmp.name) / "home" / "prefs.json").read_text(encoding="utf-8"))
-        self.assertIs(prefs["start_minimized"], True)
+        # The command writes the files the app actually reads: start_minimized
+        # goes to window.json (native shell), other settings to settings.json.
+        window = (Path(self.tmp.name) / "home" / "window.json").read_text(encoding="utf-8")
+        self.assertEqual(window.split()[5], "1")
 
     def test_verify_reports_and_backup_wal_moves(self):
         import io
@@ -130,7 +132,6 @@ class CliFeaturesTests(unittest.TestCase):
         self.assertIn("0 missing", buf.getvalue())
 
 
-import json  # noqa: E402  (used by test_config_roundtrip)
 
 if __name__ == "__main__":
     unittest.main()

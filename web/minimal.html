@@ -11,7 +11,7 @@
 <body>
 <div class="detailed-bg" aria-hidden="true"></div>
 <div class="app">
-  <header class="topbar">
+  <header class="topbar pywebview-drag-region">
     <div class="search-wrap">
       <svg class="search-icon" viewBox="0 0 24 24" width="20" height="20" fill="none"
            stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
@@ -114,6 +114,12 @@
           <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
         </svg>
       </button>
+    </div>
+    <div class="window-controls" role="toolbar" aria-label="Window">
+      <button type="button" id="win-hide" class="icon-btn" aria-label="Minimize"
+              title="Minimize">−</button>
+      <button type="button" id="win-quit" class="icon-btn" aria-label="Quit"
+              title="Quit">×</button>
     </div>
   </header>
 

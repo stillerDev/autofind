@@ -32,12 +32,22 @@ class PermissionTests(unittest.TestCase):
 
     @unittest.skipUnless(WINDOWS, "the ACL path only exists on Windows")
     def test_windows_acl_grants_only_the_current_user(self):
+        import getpass
+        import subprocess
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "k"
             secretfile.write_private(path, b"x" * 32)
-            # restrict() reports whether icacls succeeded; the file must be
-            # readable by us either way.
             self.assertEqual(path.read_bytes(), b"x" * 32)
+            result = subprocess.run(
+                ["icacls", str(path)], capture_output=True, text=True, check=True,
+                encoding="utf-8", errors="replace",
+            )
+            user = getpass.getuser()
+            self.assertIn(user, result.stdout)
+            # No inherited Everyone/Users group may keep read access.
+            lower = result.stdout.lower()
+            for group in ("everyone", "builtin\\users", "nt authority\\authenticated users"):
+                self.assertNotIn(group, lower)
 
 
 class WrapTests(unittest.TestCase):

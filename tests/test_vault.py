@@ -181,9 +181,15 @@ class SealMigrationTests(unittest.TestCase):
             self.assertTrue(store.sealed)
             store.close()
 
-            raw = db_path.read_bytes()
-            self.assertNotIn("бюджетный".encode(), raw)
-            self.assertNotIn("квартальный".encode(), raw)
+            # Raw bytes are compressed even when unsealed, so look at the
+            # actual blobs: every document text must carry the AFS1 marker.
+            check = Store(db_path, emb.name, emb.dim, readonly=True)
+            counts = check.stats()
+            self.assertGreater(counts["texts"], 0)
+            self.assertEqual(counts["texts_sealed"], counts["texts"])
+            for row in check.conn.execute("SELECT data FROM file_texts"):
+                self.assertTrue(_vault.is_sealed(row["data"]))
+            check.close()
 
             # search parity through the sealed BM25 sidecar (read-only store)
             store = Store(db_path, emb.name, emb.dim, readonly=True)

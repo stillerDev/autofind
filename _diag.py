@@ -18,7 +18,9 @@ step("import cv2", lambda: __import__("cv2"))
 step("import onnxruntime", lambda: __import__("onnxruntime"))
 step("import shapely.geometry", lambda: __import__("shapely.geometry"))
 step("import pyclipper", lambda: __import__("pyclipper"))
-step("import rapidocr_onnxruntime", lambda: __import__("rapidocr_onnxruntime"))
+# requirements.txt installs `rapidocr>=3.0`; the old onnxruntime package is
+# not present, so the diagnostic used to always report a spurious failure.
+step("import rapidocr", lambda: __import__("rapidocr"))
 
 step("windows_language_tags", e.windows_language_tags)
 step("WindowsOcr.available", lambda: e.WindowsOcr().available())

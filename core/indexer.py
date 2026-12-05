@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import struct
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import (
@@ -31,12 +32,14 @@ import numpy as np
 
 from . import filevec, lifespan
 from .chunker import chunk_spans, normalize
-from .config import IndexConfig
+from .config import IndexConfig, rules_for_roots
 from .embed import get_embedder, get_visual_embedder
 from .extract import PLAIN_KINDS, extract_text
 from .extract.dates import find_doc_date
 from .extract.plain import extract_plain_bytes
 from .group import dhash
+from .ignore import IgnoreSet
+from .ignore import parse as parse_ignore
 from .images import load_image, thumbnail_bytes, visual_features
 from .ocr import OcrUnavailable, ocr_image, reset_fallbacks
 from .scanner import dedupe_roots, iter_entries, sha256_file
@@ -100,6 +103,18 @@ def _apply_nice() -> None:
     indexer keeps working while the foreground app stays responsive."""
     if os.environ.get("AUTOFIND_NICE") != "1":
         return
+    _lower_priority()
+
+
+def _lower_priority() -> None:
+    """Drop the calling process to below normal.
+
+    Called in the pool *children*, never in the server: a below-normal server
+    would also slow the HTTP responses the UI is waiting for. A worker that is
+    only extracting files has nothing interactive behind it, so it can yield to
+    whatever the user is doing without losing throughput on an idle machine —
+    the OS still hands it every free cycle.
+    """
     try:
         import ctypes
         # BELOW_NORMAL_PRIORITY_CLASS on Windows, nice on POSIX.
@@ -122,6 +137,7 @@ def run_index(
     progress: Progress | None = None,
     commit_every: int = 1000,
     workers: int | None = None,
+    interactive: bool = False,
 ) -> IndexStats:
     _apply_nice()
     started = time.perf_counter()
@@ -149,18 +165,39 @@ def run_index(
     # be honest before the corpus size is known, so the UI shows found
     # files instead of a bar racing to 100%.
     entries: list = []
-    for entry in iter_entries(
-        roots,
-        excluded_dirs=config.excluded_dirs,
-        max_bytes=config.max_file_bytes,
-        min_bytes=config.min_file_bytes,
-        privacy=config.privacy and not config.allow_sensitive,
-        skipped=blocked,
-        categories=config.privacy_categories,
-    ):
-        entries.append(entry)
-        if progress and len(entries) % 250 == 0:
-            progress(len(entries), 0, "scan", entry.path)
+    # index-rules.json is not a decorative settings screen: each root carries
+    # its own glob exclusions, extra ignored directory names and size cap.
+    # Iterate roots separately so a 20 MB cap on one root cannot silently
+    # apply to another, and so global exclusions reach every entry point
+    # (CLI, API job and watcher all call run_index).
+    rules = rules_for_roots(config.home, roots)
+    roots = [root for root in roots if str(Path(root).expanduser()) in rules]
+    for root in roots:
+        rule = rules[str(Path(root).expanduser())]
+        extra_ignore: IgnoreSet | None = None
+        if rule["exclusions"]:
+            extra_ignore = IgnoreSet()
+            base = extra_ignore._key(str(Path(root).expanduser()))
+            extra_ignore.rules[base] = parse_ignore(
+                "\n".join(rule["exclusions"]), extra_ignore.case_insensitive
+            )
+        max_bytes = config.max_file_bytes
+        if rule["max_file_mb"]:
+            max_bytes = min(max_bytes, rule["max_file_mb"] * 1024 * 1024)
+        excluded = config.excluded_dirs | frozenset(rule["excluded_dirs"])
+        for entry in iter_entries(
+            [root],
+            excluded_dirs=excluded,
+            max_bytes=max_bytes,
+            min_bytes=config.min_file_bytes,
+            privacy=config.privacy and not config.allow_sensitive,
+            skipped=blocked,
+            categories=config.privacy_categories,
+            extra_ignore=extra_ignore,
+        ):
+            entries.append(entry)
+            if progress and len(entries) % 250 == 0:
+                progress(len(entries), 0, "scan", entry.path)
     if progress:
         progress(len(entries), 0, "scan", "")
     stats = IndexStats(scanned=len(entries), sensitive=len(blocked), sensitive_examples=blocked[:5])
@@ -234,7 +271,8 @@ def run_index(
     todo = [(number, entry) for number, (_, entry) in enumerate(todo, start=1)]
     done_count = len(entries) - len(todo)
     extract_started = time.perf_counter()
-    _run_extraction(todo, config, store, embedder, visual, stats, progress, commit_every, workers, done_count)
+    _run_extraction(todo, config, store, embedder, visual, stats, progress, commit_every, workers, done_count,
+                    interactive=interactive)
     stats.timings["extract_wall"] = time.perf_counter() - extract_started
 
     finalize_started = time.perf_counter()
@@ -243,7 +281,7 @@ def run_index(
         # sealed sidecar - the bar must hold below 100% through it all
         progress(len(entries), len(entries), "finalize", "")
     if prune:
-        stats.pruned = store.prune(seen)
+        stats.pruned = store.prune(seen, roots)
     store.commit()
     # Old indexes predate `images.phash`, and an unchanged file is never
     # re-indexed, so without this the burst detector silently sees no hashes on
@@ -304,6 +342,71 @@ def _worth_a_pool(todo: Sequence[tuple[int, object]], neural: bool) -> bool:
     return heavy >= 4 or len(todo) >= 1000 or (len(todo) >= 40 and neural)
 
 
+def physical_cores() -> int:
+    """Real cores, not hyperthread siblings.
+
+    `os.cpu_count()` counts logical processors: 12 on the 6-core/12-thread
+    i5-12400F this was measured on. Sizing the extraction pool by that number
+    puts two CPU-bound processes on every physical core, and the window — which
+    needs a core of its own for the renderer and the compositor — is the first
+    thing to stutter. A core count is a hardware fact, so ask the OS for it.
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        # argtypes matter: without them ctypes passes the buffer as a 32-bit
+        # int, truncates the pointer and the call "succeeds" against a bogus
+        # address.
+        query = kernel32.GetLogicalProcessorInformationEx
+        query.argtypes = [wintypes.DWORD, ctypes.c_void_p,
+                          ctypes.POINTER(wintypes.DWORD)]
+        query.restype = wintypes.BOOL
+        relation_processor_core = 0
+        length = wintypes.DWORD(0)
+        query(relation_processor_core, None, ctypes.byref(length))
+        if not length.value:
+            return os.cpu_count() or 1
+        buffer = ctypes.create_string_buffer(length.value)
+        if not query(relation_processor_core, ctypes.cast(buffer, ctypes.c_void_p),
+                     ctypes.byref(length)):
+            return os.cpu_count() or 1
+        # SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX: DWORD Relationship, DWORD
+        # Size, then a relation-specific body. Counting the RelationProcessorCore
+        # entries counts cores; the buffer is a packed run of them.
+        count = 0
+        offset = 0
+        while offset + 8 <= length.value:
+            relationship, size = struct.unpack_from("<II", buffer.raw, offset)
+            if size <= 8:
+                break
+            if relationship == relation_processor_core:
+                count += 1
+            offset += size
+        return count or (os.cpu_count() or 1)
+    except Exception:
+        try:
+            return len(os.sched_getaffinity(0))
+        except Exception:
+            return os.cpu_count() or 1
+
+
+def _interactive_workers(workers: int) -> int:
+    """Pool size for a run started from the window: leave cores for the UI.
+
+    An index run started from the window shares the machine with the renderer,
+    the compositor and whatever else the user has open. Using every core turns
+    a 2.3x-slower desktop into a "the window is lagging" report, so leave real
+    headroom: two physical cores when there are enough to spare, one otherwise.
+    Throughput on an idle machine barely moves — the workers still take every
+    free cycle, just at below-normal priority.
+    """
+    cores = physical_cores()
+    reserve = 2 if cores >= 4 else 1
+    return max(1, min(workers, cores - reserve))
+
+
 def _default_workers(todo: Sequence[tuple[int, object]]) -> int:
     """Pool size from the workload, not from a constant.
 
@@ -323,7 +426,7 @@ def _default_workers(todo: Sequence[tuple[int, object]]) -> int:
         cap = 6
     else:
         cap = 4
-    return min(cap, os.cpu_count() or 2)
+    return min(cap, physical_cores())
 
 
 def _run_extraction(
@@ -337,6 +440,7 @@ def _run_extraction(
     commit_every: int,
     workers: int | None,
     done_before: int,
+    interactive: bool = False,
 ) -> None:
     """Extract in parallel, write serially.
 
@@ -351,8 +455,10 @@ def _run_extraction(
     auto = workers == 0  # the heuristic decides; an explicit count is honoured
     if workers <= 0:
         workers = _default_workers(todo)
+    if interactive:
+        workers = _interactive_workers(workers)
     if workers != 1 and (not auto or _worth_a_pool(todo, getattr(embedder, "semantic", False))):
-        pool = _open_pool(config, workers, stats)
+        pool = _open_pool(config, workers, stats, low_priority=interactive)
     if pool is None:
         for position, entry in todo:
             _store_one(position, entry, config, store, embedder, visual, stats, progress,
@@ -611,10 +717,14 @@ _WORKER_EMBEDDER = None
 _WORKER_VISUAL = None
 
 
-def _worker_init(config: IndexConfig) -> None:
+def _worker_init(config: IndexConfig, low_priority: bool = False) -> None:
     global _WORKER_CONFIG
     _WORKER_CONFIG = config
     reset_fallbacks()
+    # Runs in the child, so this lowers the extractor and nothing else. The
+    # parent keeps NORMAL: it is the process answering the window's requests.
+    if low_priority:
+        _lower_priority()
 
 
 def _worker_embedder():
@@ -631,7 +741,8 @@ def _worker_visual():
     return _WORKER_VISUAL
 
 
-def _open_pool(config: IndexConfig, workers: int | None, stats: IndexStats | None = None):
+def _open_pool(config: IndexConfig, workers: int | None, stats: IndexStats | None = None,
+               low_priority: bool = False):
     """A process pool, or None when it cannot exist here.
 
     Spawn is the only choice on Windows and the safest one everywhere: the
@@ -652,12 +763,12 @@ def _open_pool(config: IndexConfig, workers: int | None, stats: IndexStats | Non
         if want_threads and not force_processes and _native_text() is not None:
             return ThreadPoolExecutor(
                 max_workers=count,
-                initializer=_worker_init, initargs=(config,),
+                initializer=_worker_init, initargs=(config, low_priority),
             )
         context = multiprocessing.get_context("spawn")
         return ProcessPoolExecutor(
             max_workers=count, mp_context=context,
-            initializer=_worker_init, initargs=(config,),
+            initializer=_worker_init, initargs=(config, low_priority),
         )
     except Exception as exc:
         if stats is not None:
@@ -745,6 +856,10 @@ def _extract_text_job(entry, config: IndexConfig) -> dict:
         mark = time.perf_counter()
         text = extract_text(entry.path, entry.kind, config.max_file_bytes, ocr=config.ocr_enabled)
     timing["extract"] = time.perf_counter() - mark
+    # content_skip_over_mb keeps the file's name and digest searchable but
+    # omits its full text — the whole point of the `autofind config` setting.
+    if config.content_skip_over_mb and entry.size > config.content_skip_over_mb * 1024 * 1024:
+        text = ""
     if not text.strip():
         return {"digest": digest, "status": "no-text", "timing": timing}
     mark = time.perf_counter()
@@ -1016,7 +1131,10 @@ def _index_one(entry, config: IndexConfig, store: Store, embedder, visual, stats
         return "same-content"
 
     if text is None:
-        text = extract_text(entry.path, entry.kind, config.max_file_bytes, ocr=config.ocr_enabled)
+        if config.content_skip_over_mb and entry.size > config.content_skip_over_mb * 1024 * 1024:
+            text = ""
+        else:
+            text = extract_text(entry.path, entry.kind, config.max_file_bytes, ocr=config.ocr_enabled)
     if not text.strip():
         stats.skipped += 1
         return "no-text"

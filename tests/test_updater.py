@@ -86,6 +86,15 @@ class SumsTests(unittest.TestCase):
 class DownloadTests(unittest.TestCase):
     BODY = b"MZ fake installer " + b"x" * 1000
 
+    def setUp(self):
+        # Every staged byte now lands in a disposable directory; the old
+        # tests wrote update.exe into the machine's real %TEMP%.
+        self._stage = tempfile.TemporaryDirectory()
+        self.addCleanup(self._stage.cleanup)
+        patcher = mock.patch.object(updater, "_stage_dir", return_value=Path(self._stage.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _download(self, body: bytes, *, length: int | None = None, **kwargs) -> Path:
         fake = _FakeResponse(body, length=length)
         with mock.patch.object(updater, "urlopen", return_value=fake):
@@ -123,8 +132,11 @@ class DownloadTests(unittest.TestCase):
         self.assertIn("SHA256 mismatch", str(caught.exception))
 
     def test_oversize_stream_is_capped(self):
-        huge = _FakeResponse(b"x" * (updater.MAX_DOWNLOAD_BYTES + 1))
-        with mock.patch.object(updater, "urlopen", return_value=huge), \
+        # Shrink the cap for this test: allocating 512 MB just to prove the
+        # cap exists made the suite a memory hog on CI.
+        huge = _FakeResponse(b"x" * 2048)
+        with mock.patch.object(updater, "MAX_DOWNLOAD_BYTES", 1024), \
+                mock.patch.object(updater, "urlopen", return_value=huge), \
                 self.assertRaises(updater.UpdateError) as caught:
             updater.download_update("https://ok.example/u.exe", 0)
         self.assertIn("cap", str(caught.exception))

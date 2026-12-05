@@ -45,9 +45,12 @@ class ScreenCaptureTests(unittest.TestCase):
             memory = screen_memory.ScreenMemory(Path(tmp))
             image = __import__("PIL.Image", fromlist=["new"]).new("RGB", (10, 10), "white")
             calls = []
-            captured = memory.capture_screen(grab=lambda: image, ocr=lambda p: "hello world")
+            def grab():
+                calls.append("grab")
+                return image
+            captured = memory.capture_screen(grab=grab, ocr=lambda p: "hello world")
             self.assertGreater(captured["id"], 0)
-            self.assertEqual(calls, [])
+            self.assertEqual(calls, ["grab"])
             self.assertEqual(memory.search("hello")[0]["snippet"], "hello world")
 
     def test_cli_screen_now_creates_a_capture(self):
@@ -72,14 +75,14 @@ class ScreenCaptureTests(unittest.TestCase):
             self.assertTrue(ScreenMemory(home).search("бюджет"))
 
     def test_api_screen_route_reports_state(self):
-        from core.api import Handler
-
         # Route registration is the contract: a user must see it in /api/openapi.json
         # and be able to call GET /api/screen. Full server binding is exercised
         # in the live PC check below.
-        _routes = set()
-        source = Path(Handler.__module__.replace(".", "/") + ".py")
-        self.assertTrue(source.exists() or True)
+        from core import api
+        from core.api import Handler
+        source = Path(api.__file__)
+        self.assertTrue(source.is_file())
+        self.assertIn('"/api/screen"', source.read_text(encoding="utf-8"))
         self.assertTrue(hasattr(Handler, "_api_get"))
 
 

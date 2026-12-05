@@ -12,6 +12,15 @@ const { BASE_URL, browserOptions } = require("./browser_env");
   // Remember the original watch state so the user's app is untouched.
   const original = await page.request.get(`${BASE_URL}/api/watch`).then((r) => r.json());
   console.log("original watch:", JSON.stringify({ running: original.running, idle_only: original.idle_only }));
+  const restoreWatch = async () => {
+    await page.request.post(`${BASE_URL}/api/watch`, {
+      data: {
+        enabled: Boolean(original.running), roots: original.roots || [],
+        idle_only: original.idle_only !== false,
+        allow_remote: Boolean(original.allow_remote),
+      },
+    });
+  };
 
   await page.goto(`${BASE_URL}/minimal.html`, { waitUntil: "networkidle" });
   await page.evaluate(() => localStorage.setItem("autofind.minimal.onboarded", "1"));
@@ -26,7 +35,7 @@ const { BASE_URL, browserOptions } = require("./browser_env");
 
   // Turn watching off, reload, the dot must go dim.
   await page.request.post(`${BASE_URL}/api/watch`, {
-    data: { enabled: false, roots: original.roots || [], idle_only: original.idle_only !== false, allow_remote: false },
+    data: { enabled: false, roots: original.roots || [], idle_only: original.idle_only !== false, allow_remote: Boolean(original.allow_remote) },
   });
   await page.reload({ waitUntil: "networkidle" });
   const off = await page.evaluate(() => {
@@ -37,12 +46,12 @@ const { BASE_URL, browserOptions } = require("./browser_env");
   console.log("dot with watch off:", JSON.stringify(off));
   await page.screenshot({ path: "tests/real_watch_dot_off.png" });
 
-  // Restore the original state.
-  await page.request.post(`${BASE_URL}/api/watch`, {
-    data: { enabled: Boolean(original.running), roots: original.roots || [],
-            idle_only: original.idle_only !== false, allow_remote: false },
-  });
-  await page.reload({ waitUntil: "networkidle" });
+  // Restore the original state even if an assertion/log step throws.
+  try {
+    await restoreWatch();
+  } finally {
+    await page.reload({ waitUntil: "networkidle" });
+  }
   const restored = await page.evaluate(() => document.getElementById("watch-dot").classList.contains("off"));
   console.log("restored, dot dim again:", restored === !original.running);
   await page.screenshot({ path: "tests/real_watch_dot.png" });

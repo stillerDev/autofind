@@ -26,13 +26,21 @@ from core.extract.pdf import (
 )
 
 
+def _fixture_font(size: int):
+    """A font that exists on the machine, not a developer's C: path."""
+    for candidate in ("arial.ttf", "C:/Windows/Fonts/arial.ttf",
+                      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"):
+        try:
+            return ImageFont.truetype(candidate, size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
 def _text_png(path: Path, text: str) -> None:
     image = Image.new("RGB", (900, 320), (250, 250, 250))
     draw = ImageDraw.Draw(image)
-    try:
-        font = ImageFont.truetype("arial.ttf", 36)
-    except OSError:
-        font = ImageFont.load_default()
+    font = _fixture_font(36)
     draw.text((40, 60), text, font=font, fill=(20, 20, 30))
     image.save(path)
 
@@ -63,8 +71,6 @@ def _text_pdf(path: Path, text: str) -> None:
 
 class ScannedPdfTests(unittest.TestCase):
     def test_a_scanned_pdf_is_read_through_the_ocr_chain(self):
-        if not Path("C:/Windows/Fonts/arial.ttf").exists():
-            self.skipTest("no font to draw the fixture")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "scan.pdf"
             _scanned_pdf(path, "Invoice 2026 totals")

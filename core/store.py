@@ -31,6 +31,7 @@ from functools import lru_cache, wraps
 from itertools import groupby
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from . import bm25 as bm25mod
 from . import filevec
@@ -1363,7 +1364,7 @@ class Store:
         self._ram_bm25 = _RAM_BM25_ENABLED if ram_bm25 is None else bool(ram_bm25)
         self._requested_backend = vector_backend
         if readonly:
-            uri = f"file:{self.path.as_posix()}?mode=ro"
+            uri = f"file:{quote(self.path.as_posix(), safe='/')}?mode=ro"
             self.conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
         else:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -1895,12 +1896,36 @@ class Store:
             )
             self.conn.execute("DELETE FROM images WHERE id = ?", (int(image["id"]),))
         self.conn.execute("DELETE FROM files WHERE id = ?", (file_id,))
+        # The files_delete trigger removes dirs that just became empty. Any
+        # cached dir_id for that path is now stale: reusing it would either
+        # raise a FOREIGN KEY error or silently attach the file to a different
+        # directory. The map is a cheap per-process cache, so drop it all.
+        self._dir_ids.clear()
         self._invalidate_vectors()
 
-    def prune(self, known_paths: set[str]) -> int:
+    @staticmethod
+    def _within_roots(path: str, roots) -> bool:
+        """True when a stored path lives under one of the indexed roots."""
+        target = os.path.normcase(os.path.abspath(path))
+        for root in roots:
+            base = os.path.normcase(os.path.abspath(str(root)))
+            if target == base or target.startswith(base.rstrip(os.sep) + os.sep):
+                return True
+        return False
+
+    def prune(self, known_paths: set[str], roots=None) -> int:
+        """Drop disappeared files from the indexed roots only.
+
+        Without `roots` this keeps the historical whole-index behaviour;
+        callers that index one folder must pass it, otherwise the second root
+        (with its pins, tags and notes) is wiped on every `--prune` run.
+        """
         removed = 0
         for row in self.conn.execute("SELECT id, path FROM files").fetchall():
-            if row["path"] not in known_paths:
+            path = str(row["path"])
+            if roots is not None and not self._within_roots(path, roots):
+                continue
+            if path not in known_paths:
                 self.drop_file(int(row["id"]))
                 removed += 1
         return removed
@@ -2104,7 +2129,8 @@ class Store:
             "thumb=excluded.thumb, ocr_text=excluded.ocr_text, ocr_engine=excluded.ocr_engine, "
             "ocr_boxes=excluded.ocr_boxes, phash=excluded.phash, indexed_at=excluded.indexed_at",
             (path, file_id, sha256, width, height, size, mtime,
-             *self._seal_pair(thumb, ocr_text), ocr_boxes, ocr_engine, int(phash), time.time()),
+             *self._seal_pair(thumb, ocr_text), self._seal_optional_text(ocr_boxes),
+             ocr_engine, int(phash), time.time()),
         )
         row = self.conn.execute("SELECT id FROM images WHERE path = ?", (path,)).fetchone()
         image_id = int(row["id"])
@@ -2171,6 +2197,17 @@ class Store:
         sealed_thumb = vault.seal(thumb) if thumb else thumb
         sealed_ocr = vault.seal(ocr_text.encode("utf-8")) if ocr_text else ocr_text
         return sealed_thumb, sealed_ocr
+
+    def _seal_optional_text(self, value):
+        """OCR boxes hold the same line text as ocr_text and must be sealed too."""
+        if not self.sealed or not value:
+            return value
+        vault = vault_mod.current()
+        if vault is None:
+            raise vault_mod.VaultError(
+                "the index is sealed but the vault key is not loaded"
+            )
+        return vault.seal(value.encode("utf-8"))
 
     def _unseal_text(self, value) -> str:
         """OCR text comes back as bytes when sealed, str when legacy."""
@@ -2298,7 +2335,10 @@ class Store:
                 be able to build on the calling thread, not only in a daemon.
                 """
                 try:
-                    conn = sqlite3.connect(f"file:{store_path}?mode=ro", uri=True)
+                    conn = sqlite3.connect(
+                        f"file:{quote(str(store_path).replace(os.sep, '/'), safe='/')}?mode=ro",
+                        uri=True,
+                    )
                     conn.row_factory = sqlite3.Row
                     try:
                         # The generator inflates one document at a time, so
@@ -2675,12 +2715,21 @@ class Store:
                 "UPDATE file_texts SET data = ? WHERE hash = ?",
                 (vault.seal(row["data"]), row["hash"]),
             )
-        rows = self.conn.execute("SELECT id, ocr_text, thumb FROM images").fetchall()
+        has_boxes = any(
+            column["name"] == "ocr_boxes"
+            for column in self.conn.execute("PRAGMA table_info(images)").fetchall()
+        )
+        rows = self.conn.execute(
+            "SELECT id, ocr_text, thumb" + (", ocr_boxes" if has_boxes else "") + " FROM images"
+        ).fetchall()
         for row in rows:
             done += 1
             _tick(done, total, "seal")
             sets: list[str] = []
             vals: list[object] = []
+            if has_boxes and row["ocr_boxes"] and not vault.is_sealed(row["ocr_boxes"]):
+                sets.append("ocr_boxes = ?")
+                vals.append(self._seal_optional_text(row["ocr_boxes"]))
             ocr = row["ocr_text"]
             if ocr and not vault.is_sealed(ocr if isinstance(ocr, bytes) else ocr.encode("utf-8")):
                 sets.append("ocr_text = ?")
@@ -2721,6 +2770,17 @@ class Store:
         # sealing the index but keeping the sidecar would defeat the promise.
         # It is a cache — the name index rebuilds from the (sealed) database.
         self._evict_name_sidecars()
+        # BM25 memmap sidecars hold every chunk's postings in plaintext.
+        # reseal_bm25 writes an encrypted replacement; leaving these behind
+        # would keep the whole corpus readable next to a sealed index.
+        for pattern in (self.path.name + ".bm25.*.pos.npy",
+                        self.path.name + ".bm25.*.tfs.npy",
+                        self.path.name + ".bm25.*.meta.npz"):
+            for stale in self.path.parent.glob(pattern):
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass  # a reader still has it mapped; it is a cache only
         self.reseal_bm25()
         # The search index is re-encrypted: only now the job reads 100%.
         _tick(total, total, "reseal")
@@ -2768,12 +2828,21 @@ class Store:
                     "UPDATE file_texts SET data = ? WHERE hash = ?",
                     (vault.open_bytes(data), row["hash"]),
                 )
-        rows = self.conn.execute("SELECT id, ocr_text, thumb FROM images").fetchall()
+        has_boxes = any(
+            column["name"] == "ocr_boxes"
+            for column in self.conn.execute("PRAGMA table_info(images)").fetchall()
+        )
+        rows = self.conn.execute(
+            "SELECT id, ocr_text, thumb" + (", ocr_boxes" if has_boxes else "") + " FROM images"
+        ).fetchall()
         for row in rows:
             done += 1
             _tick(done, total, "unseal")
             sets: list[str] = []
             vals: list[object] = []
+            if has_boxes and vault.is_sealed(row["ocr_boxes"]):
+                sets.append("ocr_boxes = ?")
+                vals.append(self._unseal_text(row["ocr_boxes"]))
             ocr = row["ocr_text"]
             if isinstance(ocr, (bytes, bytearray)) and vault.is_sealed(ocr):
                 sets.append("ocr_text = ?")
@@ -3702,8 +3771,11 @@ class Store:
             # document texts stored once per content hash; a sealed row is one
             # whose blob carries the AFS1 prefix
             "texts": texts,
+            # `data` is a BLOB; comparing it with the TEXT literal 'AFS1'
+            # never matched, so the panel always showed 0 sealed texts.
             "texts_sealed": scalar(
-                "SELECT COUNT(*) FROM file_texts WHERE substr(data, 1, 4) = 'AFS1'"
+                "SELECT COUNT(*) FROM file_texts "
+                "WHERE hex(substr(CAST(data AS BLOB), 1, 4)) = '41465331'"
             ) if self.sealed else 0,
             "symbols": scalar("SELECT COUNT(*) FROM symbols"),
             "db_bytes": self.path.stat().st_size if self.path.exists() else 0,

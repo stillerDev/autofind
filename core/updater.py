@@ -195,6 +195,10 @@ def check_update() -> dict | None:
                 "windows" in name or "win64" in name or "win32" in name
                 or re.search(r"(?:^|[-_.])win(?:[-_.]|$)", name) is not None
                 or (name.endswith(".exe") and "setup" in name)
+                # tools/make_release.py names its archive autofind-<ver>.zip.
+                # Treat it as an installable asset instead of always reporting
+                # "up to date"; apply_update still refuses a plain source zip.
+                or re.match(r"^autofind[-_]\d", name) is not None
             )
             if windows:
                 url = asset["browser_download_url"]
@@ -233,6 +237,7 @@ def download_update(
     url: str,
     expected_size: int,
     expected_sha256: str | None = None,
+    suffix: str = ".exe",
 ) -> Path:
     """Download the update, verify integrity, return the staged file path.
 
@@ -245,7 +250,10 @@ def download_update(
     if not url.startswith("https://"):
         raise UpdateError(f"refusing non-https download URL: {url.split('?')[0]}")
     req = Request(url, headers={"Accept": "application/octet-stream"})
-    staging_path = _stage_dir() / "update.exe"
+    # Keep the real suffix: saving a .zip as .exe made every archive release
+    # look like an installer to the replace step.
+    safe_suffix = suffix if suffix in (".exe", ".zip", ".msi") else ".exe"
+    staging_path = _stage_dir() / f"update{safe_suffix}"
     try:
         with urlopen(req, timeout=DOWNLOAD_TIMEOUT) as resp:
             total = int(resp.headers.get("Content-Length") or expected_size or 0)
@@ -350,12 +358,20 @@ def apply_update(
                 f"(expected {expected_sha256}, got {actual})"
             )
 
+    if staged.suffix.lower() in (".zip", ".msi"):
+        raise UpdateError(
+            f"{staged.name} is an archive, not a drop-in executable; "
+            "extract the release and run its installer manually"
+        )
     if current_exe is None:
-        current_exe = Path(sys.executable)
-        # `sys.frozen` only exists inside a PyInstaller bundle; plain CPython
-        # has no such attribute (an uncaught AttributeError here kills update).
-        if getattr(sys, "frozen", False):
-            current_exe = Path(sys.argv[0]).resolve()
+        # Outside a frozen build sys.executable is python.exe. Overwriting the
+        # user's interpreter with an application update would be destructive.
+        if not getattr(sys, "frozen", False):
+            raise UpdateError(
+                "running from source: automatic self-update is disabled; "
+                "download the release from GitHub instead"
+            )
+        current_exe = Path(sys.argv[0]).resolve()
     current_exe = Path(current_exe)
     if not current_exe.is_file():
         raise UpdateError(f"current executable not found: {current_exe}")

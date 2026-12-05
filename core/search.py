@@ -641,13 +641,18 @@ def _rank(
     # No free text at all: the query is a pure filter, so list files directly.
     # `sym:` is a filter too, but a listing would answer it with every file in
     # the index, so it is excluded here and served by its own channel below.
-    if parsed.mode == "exhaustive" or (
-        not parsed.text and not parsed.regexes and not parsed.symbols
-        and not parsed.content_text
-    ):
+    if not parsed.text and not parsed.regexes and not parsed.symbols and not parsed.content_text:
         return _listing(store, parsed, _resolve_sort(sort, parsed, listing=True), since)
 
-    pool = candidates * 4 if parsed.has_filters else candidates
+    # mode:exhaustive asks for every matching file, including free text. It
+    # used to short-circuit into a filter-only listing and silently drop the
+    # query text; give each retrieval channel the whole corpus instead.
+    if parsed.mode == "exhaustive":
+        pool = max(candidates, int(
+            store.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        ))
+    else:
+        pool = candidates * 4 if parsed.has_filters else candidates
     bm25_text = " ".join(part for part in (parsed.text, parsed.content_text) if part)
     fuzzy_text = parsed.text or parsed.name_text
 

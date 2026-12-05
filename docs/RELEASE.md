@@ -76,6 +76,9 @@ python tools/sign_windows.py dist/AutoFind.exe --pfx cert.pfx --password ...
 python tools/sign_windows.py --verify dist/AutoFind.exe
 ```
 
+One-folder builds put the executable in `dist/AutoFind/AutoFind.exe` instead;
+use that path with both commands.
+
 `signtool.exe` ищется в Windows SDK автоматически, метка времени ставится на
 `timestamp.digicert.com` — подпись остаётся валидной после истечения
 сертификата.

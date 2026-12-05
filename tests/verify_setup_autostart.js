@@ -29,29 +29,31 @@ const { BASE_URL, browserOptions } = require("./browser_env");
   });
   console.log("initial:", JSON.stringify(state));
 
-  const wanted = !state.checked;
-  await page.evaluate((w) => {
-    const box = document.getElementById("setup-autostart");
-    box.checked = w;
-    box.dispatchEvent(new Event("change", { bubbles: true }));
-  }, wanted);
-  await page.waitForTimeout(400);
-  const afterSet = await page.evaluate(async () => {
-    const api = await fetch("/api/autostart").then((r) => r.json());
-    return { apiEnabled: api.enabled, box: document.getElementById("setup-autostart").checked };
-  });
-  console.log("after toggle:", JSON.stringify(afterSet));
-
-  // Restore the original state so the user's app is untouched.
-  await page.evaluate((w) => {
-    const box = document.getElementById("setup-autostart");
-    box.checked = w;
-    box.dispatchEvent(new Event("change", { bubbles: true }));
-  }, state.checked);
-  await page.waitForTimeout(400);
-  const restored = await page.evaluate(async () =>
-    (await fetch("/api/autostart").then((r) => r.json())).enabled);
-  console.log("restored to:", restored);
+  try {
+    const wanted = !state.checked;
+    await page.evaluate((w) => {
+      const box = document.getElementById("setup-autostart");
+      box.checked = w;
+      box.dispatchEvent(new Event("change", { bubbles: true }));
+    }, wanted);
+    await page.waitForTimeout(400);
+    const afterSet = await page.evaluate(async () => {
+      const api = await fetch("/api/autostart").then((r) => r.json());
+      return { apiEnabled: api.enabled, box: document.getElementById("setup-autostart").checked };
+    });
+    console.log("after toggle:", JSON.stringify(afterSet));
+  } finally {
+    // Restore the original state even when the check throws.
+    await page.evaluate((w) => {
+      const box = document.getElementById("setup-autostart");
+      box.checked = w;
+      box.dispatchEvent(new Event("change", { bubbles: true }));
+    }, state.checked);
+    await page.waitForTimeout(400);
+    const restored = await page.evaluate(async () =>
+      (await fetch("/api/autostart").then((r) => r.json())).enabled);
+    console.log("restored to:", restored);
+  }
 
   await page.screenshot({ path: "tests/real_setup_autostart.png" });
   console.log("page errors:", errors.length ? errors : "none");
