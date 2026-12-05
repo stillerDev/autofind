@@ -147,6 +147,8 @@ check("buttons use SVG arrows, not text glyphs",
   !html.includes("←") && !html.includes("→"));
 check("arrow hover is gated and reduced-motion safe",
   css.includes("#launcher-start:hover .arrow-icon") && css.includes("prefers-reduced-motion"));
+check("hotkey capture cannot hang waiting for a second key",
+  js.includes("captureTimeout") && js.includes("clearTimeout(captureTimeout)"));
 check("first run shows the overlay", js.includes("autofind.minimal.onboarded") &&
   js.includes('showScreen("launcher")'));
 check("detailed cards are styled", css.includes(".grid.detailed") ||

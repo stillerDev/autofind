@@ -3678,7 +3678,8 @@ function wire() {
 
   // help overlay
   document.addEventListener("keydown", (event) => {
-    if (event.key === "?" && !event.target.closest("input, textarea")) {
+    if (event.key === "?" && event.target instanceof Element
+        && !event.target.closest("input, textarea")) {
       const help = $("help-overlay");
       help.hidden = !help.hidden;
     }
@@ -3747,7 +3748,8 @@ async function toggleGroup(button) {
 }
 
 document.addEventListener("keydown", (event) => {
-  const inField = Boolean(event.target.closest("input, textarea, select"));
+  const inField = Boolean(event.target instanceof Element
+    && event.target.closest("input, textarea, select"));
   // Escape closes the topmost layer: boot, onboard, modals, drawers, popovers.
   if (event.key === "Escape") {
     if ($("boot")) { skipBoot(); return; }

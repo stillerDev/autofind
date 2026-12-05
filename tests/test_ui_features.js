@@ -100,6 +100,8 @@ check("card tag-new click is exempt from annotate auto-close",
   source.includes("#annotate, [data-tag-add], [data-tag-new]"));
 check("content click keeps annotate ids for tag-new",
   source.includes('!event.target.closest("#annotate, [data-tag-new]")'));
+check("global keydown tolerates a non-element target",
+  source.includes('event.target instanceof Element'));
 check("language radios expose their checked state to screen readers",
   /function paintLang\(\)[\s\S]*?aria-checked/.test(source) &&
   /function paintOnboarding\(\)[\s\S]*?aria-checked/.test(source));

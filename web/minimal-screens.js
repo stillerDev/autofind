@@ -205,6 +205,8 @@ function hotkeyLabel(event) {
   return key.length === 1 ? key.toUpperCase() : key;
 }
 
+let captureTimeout = 0;
+
 $("hotkey-change").addEventListener("click", (event) => {
   event.stopImmediatePropagation();
   capturingHotkey = true;
@@ -215,9 +217,11 @@ $("hotkey-change").addEventListener("click", (event) => {
   keys.forEach((node) => { node.textContent = "…"; });
   button.textContent = t("minimal.capture.first");
 
-  function finish() {
+  function finish(restore) {
+    if (restore) keys.forEach((node, index) => { node.textContent = original[index]; });
     button.textContent = t("minimal.change");
     capturingHotkey = false;
+    clearTimeout(captureTimeout);
     document.removeEventListener("keydown", capture, true);
   }
 
@@ -225,8 +229,7 @@ $("hotkey-change").addEventListener("click", (event) => {
     keyEvent.preventDefault();
     keyEvent.stopImmediatePropagation();
     if (keyEvent.key === "Escape") {
-      keys.forEach((node, index) => { node.textContent = original[index]; });
-      finish();
+      finish(true);
       return;
     }
     const label = hotkeyLabel(keyEvent);
@@ -238,9 +241,12 @@ $("hotkey-change").addEventListener("click", (event) => {
       return;
     }
     remember("autofind.minimal.hotkey", captured.join(" + "));
-    finish();
+    finish(false);
   };
   document.addEventListener("keydown", capture, true);
+  // A half-entered chord must never leave the button stuck on "second key"
+  // with a capture listener intercepting every subsequent keypress.
+  captureTimeout = setTimeout(() => finish(true), 5000);
 });
 
 /* ------------------------------------------------------- settings content */
