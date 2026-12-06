@@ -692,7 +692,7 @@ def _apply_key(query: ParsedQuery, token: Token, now: float | None) -> None:
         query.terms.append(Term(literal))
         return
 
-    if key == "modified":
+    if key in ("modified", "since"):
         window = parse_modified(value, now)
         if window is None:
             query.hints.append(Hint("bad_modified", value))

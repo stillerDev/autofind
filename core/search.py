@@ -198,6 +198,44 @@ class _ListingHits(list[Hit]):
         self.matched_total = len(self) if matched_total is None else matched_total
 
 
+def _listing_hits_for_positions(store, index, positions, matched_total: int) -> _ListingHits:
+    """Materialize the requested prefix of a preordered filter result."""
+    sizes = index.sizes.tolist()
+    mtimes = index.mtimes.tolist()
+    ids = index.ids.tolist()
+    paths, names, kinds = index.paths, index.names, index.kinds
+    usage = store.usage_map()
+    hits = []
+    for position in positions:
+        file_id = ids[position]
+        opens, last_open = usage.get(file_id, (0, 0.0))
+        hits.append(Hit(
+            file_id=file_id,
+            path=paths[position],
+            kind=kinds[position],
+            score=0.0,
+            snippet="",
+            name=names[position],
+            ord=0,
+            mtime=mtimes[position],
+            size=sizes[position],
+            channels=("filter",),
+            opens=int(opens),
+            last_open=float(last_open),
+        ))
+    image_hits = [hit for hit in hits if hit.is_image]
+    if image_hits:
+        meta = store.image_meta([hit.file_id for hit in image_hits])
+        for hit in image_hits:
+            values = meta.get(hit.file_id)
+            if values is not None:
+                hit.width, hit.height, hit.phash = values
+    pins = store.pinned_ids()
+    for hit in hits:
+        hit.pinned = hit.file_id in pins
+    return _ListingHits(hits, matched_total)
+
+
 def phrase_words_in_order(haystack: str, phrase: str) -> bool:
     """Every word of a quoted phrase appears, in the user's order.
 
@@ -473,6 +511,22 @@ def _resolve_sort(requested: str | None, parsed: ParsedQuery, listing: bool) -> 
 
 # ------------------------------------------------------------------- listing
 
+def _simple_index_filters(parsed: ParsedQuery) -> bool:
+    """Whether all row predicates are backed by the compact file arrays."""
+    if not any((
+        parsed.exts, parsed.not_exts, parsed.kinds, parsed.not_kinds,
+        parsed.modified, parsed.size,
+    )):
+        return False
+    return not any((
+        parsed.terms, parsed.masks, parsed.in_paths,
+        parsed.not_paths, parsed.names, parsed.contents, parsed.regexes,
+        parsed.not_in_paths, parsed.not_names,
+        parsed.not_contents, parsed.not_regexes, parsed.symbols,
+        parsed.tags, parsed.collections, parsed.ocr_terms, parsed.email_from,
+        parsed.email_subject,
+    ))
+
 def _listing(
     store: Store,
     parsed: ParsedQuery,
@@ -503,46 +557,75 @@ def _listing(
         if path_scope is not None and not path_scope:
             return [], {}
 
+    if (
+        keep is not None and sort in ("name", "newest")
+        and _simple_index_filters(parsed)
+    ):
+        matched = np.ones(len(index), dtype=bool)
+        if parsed.exts:
+            matched[:] = False
+            matched[index.extension_positions(tuple(parsed.exts))] = True
+        if parsed.not_exts:
+            matched[index.extension_positions(tuple(parsed.not_exts))] = False
+        if parsed.kinds:
+            allowed = [
+                code for code, kind in enumerate(index.kind_vocab)
+                if kind in parsed.kinds
+            ]
+            matched &= np.isin(index.kind_codes, allowed)
+        if parsed.not_kinds:
+            rejected = [
+                code for code, kind in enumerate(index.kind_vocab)
+                if kind in parsed.not_kinds
+            ]
+            if rejected:
+                matched &= ~np.isin(index.kind_codes, rejected)
+        if parsed.modified is not None:
+            if parsed.modified.low is not None:
+                matched &= index.mtimes >= parsed.modified.low
+            if parsed.modified.high is not None:
+                matched &= index.mtimes <= parsed.modified.high
+        if parsed.size is not None:
+            if parsed.size.low is not None:
+                matched &= index.sizes >= parsed.size.low
+            if parsed.size.high is not None:
+                matched &= index.sizes <= parsed.size.high
+        if since is not None:
+            matched &= index.mtimes >= since
+        matched_positions = np.nonzero(matched)[0]
+        if not len(matched_positions):
+            return _ListingHits([], 0), {}
+        counts = np.bincount(
+            index.kind_codes[matched_positions], minlength=len(index.kind_vocab)
+        )
+        facets = {
+            kind: int(counts[code])
+            for code, kind in enumerate(index.kind_vocab)
+            if counts[code]
+        }
+        selected = []
+        if keep > 0:
+            selected_mask = np.zeros(len(index), dtype=bool)
+            selected_mask[matched_positions] = True
+            order = index.name_order if sort == "name" else index.newest_order
+            for position in order:
+                if selected_mask[position]:
+                    selected.append(position)
+                    if len(selected) >= keep:
+                        break
+        return _listing_hits_for_positions(
+            store, index, selected, len(matched_positions)
+        ), facets
+
     # `sort:name` with no other filter has a stable precomputed order. A page
     # needs only the bounded grouping window of Hit objects; count and facets
     # come directly from the immutable name index.
-    if sort == "name" and keep is not None and parsed.is_empty and since is None:
-        names, paths = index.names, index.paths
-        positions = index.name_order[:max(0, keep)]
-        sizes = index.sizes.tolist()
-        mtimes = index.mtimes.tolist()
-        ids = index.ids.tolist()
-        kinds_all = index.kinds
-        usage = store.usage_map()
-        hits = []
-        for position in positions:
-            file_id = ids[position]
-            opens, last_open = usage.get(file_id, (0, 0.0))
-            hits.append(Hit(
-                file_id=file_id,
-                path=paths[position],
-                kind=kinds_all[position],
-                score=0.0,
-                snippet="",
-                name=names[position],
-                ord=0,
-                mtime=mtimes[position],
-                size=sizes[position],
-                channels=("filter",),
-                opens=int(opens),
-                last_open=float(last_open),
-            ))
-        image_hits = [hit for hit in hits if hit.is_image]
-        if image_hits:
-            meta = store.image_meta([hit.file_id for hit in image_hits])
-            for hit in image_hits:
-                values = meta.get(hit.file_id)
-                if values is not None:
-                    hit.width, hit.height, hit.phash = values
-        pins = store.pinned_ids()
-        for hit in hits:
-            hit.pinned = hit.file_id in pins
-        return _ListingHits(hits, len(index)), _facets(kinds_all)
+    if sort in ("name", "newest") and keep is not None and parsed.is_empty and since is None:
+        order = index.name_order if sort == "name" else index.newest_order
+        positions = order[:max(0, keep)]
+        return _listing_hits_for_positions(
+            store, index, positions, len(index)
+        ), _facets(index.kinds)
 
     usage = store.usage_map()
     scope = _tag_collection_scope(store, parsed)
@@ -562,7 +645,12 @@ def _listing(
     paths = index.paths
     kinds_all = index.kinds
     names_all = index.names
-    positions = index.name_order if sort == "name" else range(len(index))
+    if sort == "name":
+        positions = index.name_order
+    elif sort == "newest":
+        positions = index.newest_order
+    else:
+        positions = range(len(index))
     for position in positions:
         path = paths[position]
         kind = kinds_all[position]
@@ -613,7 +701,7 @@ def _listing(
     if pins:
         for hit in hits:
             hit.pinned = hit.file_id in pins
-    if sort != "name":
+    if sort not in ("name", "newest"):
         hits.sort(key=_order_key(sort))
     return hits, _facets(kinds)
 
@@ -1140,7 +1228,7 @@ def search_page(
         doc_dates=doc_dates, fuzzy_fast=fuzzy_fast,
         listing_keep=(
             max(offset + limit, GROUP_WINDOW) + limit if group else offset + limit
-        ) if listing and resolved == "name" else None,
+        ) if listing and resolved in ("name", "newest") else None,
     )
     total = getattr(hits, "matched_total", len(hits))
 

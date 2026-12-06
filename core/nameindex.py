@@ -26,6 +26,7 @@ UI server picks up an index run without a restart.
 
 from __future__ import annotations
 
+from array import array
 import hashlib
 import re
 import threading
@@ -131,6 +132,7 @@ class NameIndex:
         "_lowered_view",
         "_names_view",
         "_name_order",
+        "_newest_order",
         "_paths_view",
         "alpha_positions",
         "alpha_starts",
@@ -176,6 +178,7 @@ class NameIndex:
         self.build_seconds = build_seconds
         self._names_view = None
         self._name_order = None
+        self._newest_order = None
         self._lowered_view = None
         self._paths_view = None
         self._kinds_view = None
@@ -375,6 +378,7 @@ class NameIndex:
         index.build_seconds = build_seconds
         index._names_view = None
         index._name_order = None
+        index._newest_order = None
         index._lowered_view = None
         index._paths_view = None
         index._kinds_view = None
@@ -451,7 +455,7 @@ class NameIndex:
         return self._paths_view
 
     @property
-    def name_order(self) -> list[int]:
+    def name_order(self) -> Sequence[int]:
         """Positions in the exact order used by ``sort:name`` listings.
 
         The file index is immutable for its lifetime, so paying for this sort
@@ -460,10 +464,20 @@ class NameIndex:
         """
         if self._name_order is None:
             names, paths = self.names, self.paths
-            self._name_order = sorted(
-                range(len(self)), key=lambda i: (names[i].lower(), paths[i])
+            self._name_order = array(
+                "I", sorted(range(len(self)), key=lambda i: (names[i].lower(), paths[i]))
             )
         return self._name_order
+
+    @property
+    def newest_order(self) -> Sequence[int]:
+        """Positions in the exact order used by newest-first listings."""
+        if self._newest_order is None:
+            paths = self.paths
+            self._newest_order = array(
+                "I", sorted(range(len(self)), key=lambda i: (-self.mtimes[i], paths[i]))
+            )
+        return self._newest_order
 
     @property
     def kinds(self) -> list[str]:
@@ -826,6 +840,32 @@ class NameIndex:
             ok &= (lengths == length) | np.isin(next_byte, separators)
             mask |= ok
         return np.nonzero(mask)[0]
+
+    def extension_positions(self, extensions: Sequence[str]) -> np.ndarray:
+        """Positions whose lowercased basename ends with any extension.
+
+        Compare suffix bytes in the flat, NUL-separated name buffer. This
+        keeps extension-only listings out of a Python path.lower()/rfind loop.
+        """
+        count = len(self)
+        if not extensions or not count:
+            return np.empty(0, dtype=np.int64)
+        lengths = self.offsets[1:] - self.offsets[:-1] - 1
+        ends = self.offsets[1:] - 1  # points at each trailing NUL
+        found = np.zeros(count, dtype=bool)
+        safe = len(self.blob_array) - 1
+        for extension in extensions:
+            encoded = extension.lower().encode("utf-8", "surrogatepass")
+            if not encoded:
+                continue
+            matched = lengths >= len(encoded)
+            for offset, byte in enumerate(encoded):
+                positions = np.minimum(
+                    np.maximum(ends - len(encoded) + offset, 0), safe
+                )
+                matched &= self.blob_array[positions] == byte
+            found |= matched
+        return np.nonzero(found)[0]
 
     # ------------------------------------------------------------- accessors
 
