@@ -735,6 +735,9 @@ def _store_prepared(entry, prepared: dict, store: Store, stats: IndexStats) -> s
         stats.duplicates += 1
         return "duplicate"
     digest = prepared["digest"]
+    # Identical bytes at a new path with the old path gone are a rename, not a
+    # copy. Reuse the row so notes/tags/pins stay attached to the file id.
+    store.relocate_stale(digest, entry.path)
     if not fresh:
         existing = store.get_file(entry.path)
         if existing and existing["sha256"] == digest:
@@ -1200,6 +1203,7 @@ def _index_one(entry, config: IndexConfig, store: Store, embedder, visual, stats
     else:
         digest = sha256_file(entry.path)
 
+    store.relocate_stale(digest, entry.path)
     existing = store.get_file(entry.path)
     if existing and existing["sha256"] == digest:
         store.upsert_file(entry.path, entry.size, entry.mtime, digest, entry.kind)
@@ -1239,6 +1243,7 @@ def _index_image(entry, config: IndexConfig, store: Store, embedder, visual, sta
         return "undecodable"
 
     digest = sha256_file(entry.path)
+    store.relocate_stale(digest, entry.path)
     duplicate = store.image_by_sha(digest)
     if duplicate is not None and duplicate["path"] != entry.path:
         # Keep the copy's file row so name search and the duplicates report

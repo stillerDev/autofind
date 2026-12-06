@@ -1668,6 +1668,50 @@ class Store:
         ).fetchone()
         return int(row["id"])
 
+    def relocate_stale(self, sha256: str, new_path: str) -> int | None:
+        """Move a stale row with the same bytes to ``new_path``, keeping its id.
+
+        A rename is a path change with identical content whose old path no
+        longer exists. Reusing the row keeps notes, tags, pins, usage and
+        vectors attached to the file; inserting a fresh row would silently
+        drop all of them. An identical file that is still on disk is a copy,
+        not a rename, and is left alone.
+        """
+        if not sha256 or not new_path:
+            return None
+        rows = self.conn.execute(
+            "SELECT id, path FROM files WHERE sha256 = ?", (sha256,)
+        ).fetchall()
+        for row in rows:
+            old_path = str(row["path"] or "")
+            if not old_path or old_path == new_path:
+                continue
+            if Path(old_path).exists():
+                continue
+            dirpath, name = _split_path(new_path)
+            dir_id = self._dir_ids.get(dirpath)
+            if dir_id is None:
+                self.conn.execute(
+                    "INSERT INTO dirs(path) VALUES(?) ON CONFLICT(path) DO NOTHING",
+                    (dirpath,),
+                )
+                found = self.conn.execute(
+                    "SELECT dir_id FROM dirs WHERE path = ?", (dirpath,)
+                ).fetchone()
+                if found is None:
+                    continue
+                dir_id = int(found["dir_id"])
+                self._dir_ids[dirpath] = dir_id
+            self.conn.execute(
+                "UPDATE file_rows SET dir_id = ?, name = ?, char_mask = ? WHERE id = ?",
+                (dir_id, name, char_mask(name), int(row["id"])),
+            )
+            self.conn.execute(
+                "UPDATE images SET path = ? WHERE file_id = ?", (new_path, int(row["id"]))
+            )
+            return int(row["id"])
+        return None
+
     def doc_dates(self, file_ids: Iterable[int]) -> dict[int, str]:
         """The document-claimed date per file id, when the index knows one."""
         ids = [int(fid) for fid in file_ids]
