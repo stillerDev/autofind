@@ -190,6 +190,26 @@ class SearchPage:
         return self.offset + len(self.hits)
 
 
+def phrase_words_in_order(haystack: str, phrase: str) -> bool:
+    """Every word of a quoted phrase appears, in the user's order.
+
+    FTS5 phrases enforce adjacency and order inside one chunk; the in-RAM BM25
+    channel and name/path matching do not. This check is the last gate before a
+    hit is emitted, so all channels obey the same word order.
+    """
+    words = [w for w in re.findall(r"[^\W_]+", phrase.lower(), re.UNICODE) if len(w) > 1]
+    if not words:
+        return True
+    text = haystack.lower()
+    position = 0
+    for word in words:
+        found = text.find(word, position)
+        if found < 0:
+            return False
+        position = found + len(word)
+    return True
+
+
 def build_match_query(text: str, max_terms: int = 16) -> str | None:
     """Turn free text into a safe FTS5 query: quoted terms, OR-joined, prefix-matched.
 
@@ -910,7 +930,12 @@ def _rank(
     now = time.time()
     usage = usage if usage is not None else {}
     hits: list[Hit] = []
+    phrases = [term.text for term in parsed.terms if term.phrase and term.text]
     for file_id, score in fused.items():
+        if phrases:
+            evidence = f'{chunk_rows.get(file_id, {}).get("text", "")} {file_rows[file_id]["path"]}'
+            if not all(phrase_words_in_order(evidence, phrase) for phrase in phrases):
+                continue
         row = file_rows[file_id]
         name = basename(row["path"])
         base = score / max_rrf
