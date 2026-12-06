@@ -595,14 +595,7 @@ def _listing(
         matched_positions = np.nonzero(matched)[0]
         if not len(matched_positions):
             return _ListingHits([], 0), {}
-        counts = np.bincount(
-            index.kind_codes[matched_positions], minlength=len(index.kind_vocab)
-        )
-        facets = {
-            kind: int(counts[code])
-            for code, kind in enumerate(index.kind_vocab)
-            if counts[code]
-        }
+        facets = _index_facets(index, matched_positions)
         selected = []
         if keep > 0:
             selected_mask = np.zeros(len(index), dtype=bool)
@@ -625,7 +618,7 @@ def _listing(
         positions = order[:max(0, keep)]
         return _listing_hits_for_positions(
             store, index, positions, len(index)
-        ), _facets(index.kinds)
+        ), _index_facets(index)
 
     usage = store.usage_map()
     scope = _tag_collection_scope(store, parsed)
@@ -724,6 +717,16 @@ def _facets(kinds: Sequence[str]) -> dict[str, int]:
     # Counter.count() is C-level; the Python dict loop ran once per row of a
     # 52k listing just to produce four counters.
     return dict(Counter(kinds))
+
+
+def _index_facets(index, positions=None) -> dict[str, int]:
+    codes = index.kind_codes if positions is None else index.kind_codes[positions]
+    counts = np.bincount(codes, minlength=len(index.kind_vocab))
+    return {
+        kind: int(counts[code])
+        for code, kind in enumerate(index.kind_vocab)
+        if counts[code]
+    }
 
 
 def _tag_collection_scope(store: Store, parsed: ParsedQuery) -> set[int] | None:
