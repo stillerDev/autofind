@@ -429,6 +429,7 @@ const I18N = {
 
     "kind.email": "Mail",
     "kind.archive": "Archives",
+    "kind.parquet": "Parquet",
 
     "filters.open": "Filters",
     "filters.type": "type",
@@ -998,6 +999,7 @@ const I18N = {
 
     "kind.email": "Почта",
     "kind.archive": "Архивы",
+    "kind.parquet": "Parquet",
 
     "filters.open": "Фильтры",
     "filters.type": "тип",
@@ -1529,6 +1531,7 @@ const I18N = {
     "types.example": "示例: cfg, conf, yml, log",
     "kind.email": "邮件",
     "kind.archive": "压缩包",
+    "kind.parquet": "Parquet 列存表",
     "filters.open": "筛选",
     "filters.type": "类型",
     "filters.any": "任意",

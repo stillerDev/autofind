@@ -66,6 +66,9 @@ IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".gif"}
 # the match. `.7z` needs py7zr and stays out; Outlook `.msg` is mail here and
 # is read through the optional `extract-msg` package (see core/extract/msgoutlook).
 ARCHIVE_EXT = {".zip", ".tar", ".tgz", ".tbz2", ".txz", ".gz", ".bz2", ".xz"}
+# Columnar data: a reader, not a text file. `.pq` is the abbreviation Parquet
+# tools use for the same format.
+PARQUET_EXT = {".parquet", ".pq"}
 EMAIL_EXT = {".eml", ".mbox", ".msg"}
 # A PST is a MAPI database, not a single RFC-822 message: its own reader.
 PST_EXT = {".pst"}
@@ -100,6 +103,7 @@ KIND_BY_EXT = {
     ".ofd": "ofd", ".wps": "wps", ".et": "wps",
     **dict.fromkeys(IMAGE_EXT, "image"),
     **dict.fromkeys(ARCHIVE_EXT, "archive"),
+    **dict.fromkeys(PARQUET_EXT, "parquet"),
     **dict.fromkeys(EMAIL_EXT, "email"),
     **dict.fromkeys(PST_EXT, "pst"),
 }
@@ -107,6 +111,7 @@ KIND_BY_EXT = {
 SUPPORTED_KINDS = frozenset({
     "text", "code", "pdf", "docx", "pptx", "xlsx", "epub", "odt", "rtf",
     "image", "archive", "email", "other", "fb2", "mobi", "ofd", "wps", "pst",
+    "parquet",
 })
 
 

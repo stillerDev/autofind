@@ -18,6 +18,7 @@ from .office import (
     extract_rtf,
     extract_xlsx,
 )
+from .parquet import extract_parquet
 from .pdf import extract_pdf
 from .plain import extract_plain
 from .pst import extract_pst
@@ -50,11 +51,12 @@ EXTRACTORS = {
     # instead of silently returning '' for a missing key.
     "msg": _extract_email_dispatch,
     "pst": extract_pst,
+    "parquet": extract_parquet,
 }
 
 PLAIN_KINDS = ("text", "code")
 # .msg goes through the budgeted path too: one letter can hold a huge body.
-BUDGET_KINDS = ("archive", "email", "msg")
+BUDGET_KINDS = ("archive", "email", "msg", "parquet")
 
 
 def extract_text(
@@ -115,6 +117,7 @@ __all__ = [
     "extract_msgoutlook",
     "extract_oofd",
     "extract_opendocument",
+    "extract_parquet",
     "extract_pdf",
     "extract_plain",
     "extract_pptx",
