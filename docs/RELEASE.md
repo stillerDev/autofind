@@ -49,6 +49,39 @@ python tools/make_release.py --out dist
 **откажется** ставить такой релиз: подпись обязательна. Без ключа собираются
 только тестовые сборки, которые не должны попадать в канал обновлений.
 
+### 3.1. Бинарный win64-зип: ничего из профиля WebView2
+
+Однопапную сборку `dist/AutoFind` архивируют отдельно от исходников.
+Перед архивацией **удалите профиль WebView2** — он создаётся в каталоге
+сборки при первом же запуске `AutoFind.exe`:
+
+```
+python - <<'PY'
+from pathlib import Path
+import shutil
+root = Path('dist/AutoFind')
+for path in root.rglob('*.WebView2'):
+    if path.is_dir():
+        shutil.rmtree(path)
+PY
+```
+
+Релиз v1.0.0 выкладывался с таким профилем внутри; v1.0.1 уже собирается
+без него. В нём лежал
+`Local Storage/leveldb` с ключом `autofind.minimal.onboarded = 1`, поэтому
+первый запуск у пользователя сразу пропускал экран настройки. Проверка перед
+выкладкой — ни одного `*.WebView2/` в архиве и ни одного `Local Storage`:
+
+```
+python - <<'PY'
+import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1])
+bad = [n for n in z.namelist() if '.WebView2/' in n or 'Local Storage' in n]
+assert not bad, bad[:5]
+PY
+dist/AutoFind-v1.0.1-win64.zip
+```
+
 ## 4. Что делает клиент
 
 `autofind update` скачивает `SHA256SUMS` и `SHA256SUMS.sig` и проверяет

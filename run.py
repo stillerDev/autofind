@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -163,6 +164,18 @@ def main(argv: list[str] | None = None) -> int:
         home = getattr(config, "home", None)
         if shell is not None and isinstance(home, (str, Path)):
             home = Path(home)
+            if getattr(sys, "frozen", False):
+                # One-file build unpacks to a temp dir that disappears as soon
+                # as this parent exits. A resident shell must not live there:
+                # copy it to the data home before spawning, or its child
+                # backend inherits a dead current directory.
+                stable = home / "bin" / name
+                try:
+                    stable.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(shell, stable)
+                    shell = stable
+                except OSError:
+                    pass
             pid_file = home / "shell.pid"
             try:
                 pid = int(pid_file.read_text().strip())

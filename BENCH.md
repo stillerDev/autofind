@@ -93,3 +93,25 @@ with PDF/DOCX/OCR (the generator writes only uniform text files).
 | Content coverage | ✅ 104k chunks vs 8k docs | — |
 | Text-to-image (ru/zh) | ✅ CLIP | — |
 | Encryption at rest | ✅ AES-256-GCM | — |
+
+## Native shell startup (2026-12-06, instrumented build)
+
+`tools/bench_startup.py` starts the Rust shell with `AUTOFIND_SHELL_DEBUG=1`
+in an isolated `AUTOFIND_HOME` and parses the `[shell] <mark> <ms>` lines.
+Two cold runs completed the native and backend phases; the agent sandbox
+cannot finish WebView2 initialization (`init-enter` fires, but
+`WebViewBuilder::build()` never returns), so `splash`, `navigate` and
+`page-ready` are **not** available here and warm start is not claimed.
+
+| Run | `window-built` | `backend-spawned` | `backend-listening` | `backend-event-sent` |
+|---|---:|---:|---:|---:|
+| 1 | 40.0 ms | 2 095.7 ms | 3 624.4 ms | 3 624.6 ms |
+| 2 | 39.2 ms | 2 071.0 ms | 3 592.8 ms | 3 592.9 ms |
+| Median | 39.6 ms | 2 083.4 ms | 3 608.6 ms | 3 608.8 ms |
+
+The native frame is up in ~40 ms; the Python backend is the cold-start tail
+(~3.6 s in this environment). The `page-ready` mark is wired into the shell
+and the real page, but needs a normal desktop session to be measured: run
+`python tools/bench_startup.py --runs 3` outside the automation sandbox. Each
+run keeps its own home and writes `shell.stderr.log`, so a failed WebView
+initialisation is diagnosable instead of silently guessed.

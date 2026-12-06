@@ -1,6 +1,6 @@
 {
   "name": "autofind-web-tests",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Dependency lock for the browser-facing checks. The plain tests/test_*.js scripts need no packages; the tests/verify_*.js browser checks need playwright-core.",
   "scripts": {

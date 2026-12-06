@@ -7,6 +7,10 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [1.0.1] - 2026-12-06
+
 ### Security
 
 - All `/api/*` routes now require a per-boot session token for browser
@@ -56,11 +60,39 @@ All notable changes are recorded here. The format follows
   imported, cold CLI 2.79 s → 0.62 s, 1M scale (bloom prefilter 956 → 118 ms,
   no 15 s sidecar build), Ed25519-signed release channel.
 
+- The native shell embeds its tray icon and no longer depends on a relative
+  `web/icon.ico` path, so tray hiding and all four global hotkeys work when
+  the shell is launched from `~/.autofind/bin`.
+- First-run onboarding is authoritative on the server side: a stale WebView2
+  `localStorage` flag can no longer skip the setup screen on a fresh install.
+- A frozen launcher copies the shell to a stable home before spawning it, so
+  the resident window and its backend survive the one-file temp directory.
+- The CWD-dependent `test_batch_d` fixture now resolves the repository root
+  from `__file__`; the full suite passes from any directory.
+- A dead worker pool is restarted up to two times: committed work is kept,
+  only unprocessed jobs are resubmitted, the reason goes to
+  `~/.autofind/index-crash.log`, and the database is checked with
+  `PRAGMA integrity_check`.
+- The native shell supervises the whole backend process as well: a hard
+  `MSVCP140.dll`-style crash is logged and the server is restarted (up to two
+  times) instead of leaving the window pointed at a dead port.
+- The thin-build experiment (`runtime_bootstrap`, its manifest, spec and
+  tests) is removed; the release is a single one-folder package again.
+
+### Added
+
+- `tools/bench_startup.py` measures cold/warm shell startup with isolated
+  homes and keeps per-run stderr logs. Native and backend marks are recorded
+  in `BENCH.md`; the `page-ready` mark needs a normal desktop session.
+- Rust startup marks (`init-enter`, `backend-spawned`, `backend-listening`,
+  `page-ready`) and a `backend.pid` file for safe per-run cleanup.
+
 ## [1.0.0] - 2026-12-04
 
 - First stable cut: v12 schema, SQLite + FTS5/BM25 + vectors with RRF fusion,
   OCR in 66 languages, pywebview launcher with a global hotkey, MCP over stdio
   and HTTP, and encrypted "paranoid mode".
 
-[Unreleased]: https://github.com/stillerDev/autofind/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/stillerDev/autofind/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/stillerDev/autofind/releases/tag/v1.0.1
 [1.0.0]: https://github.com/stillerDev/autofind/releases/tag/v1.0.0

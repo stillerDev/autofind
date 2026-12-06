@@ -28,7 +28,9 @@ use std::env;
 use std::fs;
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -41,7 +43,7 @@ use muda::{Menu, MenuItem};
 use tao::platform::windows::WindowExtWindows;
 use tao::{
     dpi::{LogicalSize, PhysicalPosition},
-    event::{Event, WindowEvent},
+    event::{Event, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
     window::WindowBuilder,
 };
@@ -179,6 +181,7 @@ enum UserEvent {
     Show,
     Quit,
     BackendUp,
+    Ready,
     Drag,
     Tick,
     NotifyClose,
@@ -803,6 +806,43 @@ const INIT: &str = r#"
     send('drag');
   }, true);
   window.dispatchEvent(new Event('pywebviewready'));
+  // The page announces when it is usable. about:blank is only the splash;
+  // the real document sends this after DOMContentLoaded. The shell turns it
+  // into a timing mark so startup can be measured end to end instead of
+  // guessed from WebView construction alone.
+  if (location.href !== 'about:blank') {
+    function ready() { send('page-ready'); }
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', ready, { once: true });
+    } else {
+      ready();
+    }
+  }
+})();
+"#;
+
+// Painted on an about:blank WebView created on the first event-loop tick, so
+// the window shows a branded surface while Python imports instead of an empty
+// native frame. The guard keeps it from ever touching the real page: the
+// initialization script runs again on navigation to the server.
+const SPLASH_JS: &str = r#"
+(function () {
+  if (location.href !== 'about:blank') return;
+  document.open();
+  document.write('<!doctype html><html><head><meta charset="utf-8"><style>' +
+    'html,body{margin:0;height:100%;background:#101114;color:#e8e8ea;' +
+    'font-family:Segoe UI,system-ui,sans-serif}' +
+    '.s{height:100%;display:flex;align-items:center;justify-content:center;' +
+    'flex-direction:column;gap:16px}.b{font-size:18px;letter-spacing:.02em}' +
+    '.p{width:132px;height:2px;background:#2a2c33;overflow:hidden;border-radius:2px}' +
+    '.p i{display:block;width:38%;height:100%;background:#7d8cff;' +
+    'animation:afslide 1.1s ease-in-out infinite}' +
+    '@keyframes afslide{0%{transform:translateX(-100%)}' +
+    '100%{transform:translateX(360%)}}' +
+    '@media(prefers-reduced-motion:reduce){.p i{animation:none;width:100%}}' +
+    '</style></head><body><div class="s"><div class="b">AutoFind</div>' +
+    '<div class="p"><i></i></div></div></body></html>');
+  document.close();
 })();
 "#;
 
@@ -815,6 +855,29 @@ fn home() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
     base.join(".autofind")
+}
+
+/// The tray icon must not depend on where the shell was launched from. The
+/// thin launcher copies only the exe into ~/.autofind/bin, so none of the
+/// relative `web/icon.ico` paths exist there: the icon came back `None`, the
+/// tray was skipped, and every hotkey handler bailed out on `tray.is_some()`.
+/// Embedding the 30 KB asset in the binary removes that whole class of bug.
+fn tray_icon() -> Option<tray_icon::Icon> {
+    if let Ok(path) = env::var("AUTOFIND_ICON") {
+        if let Ok(icon) = tray_icon::Icon::from_path(&path, None) {
+            return Some(icon);
+        }
+    }
+    let home = home();
+    if fs::create_dir_all(&home).is_ok() {
+        let path = home.join("tray-icon.ico");
+        if fs::write(&path, include_bytes!("../../web/icon.ico")).is_ok() {
+            if let Ok(icon) = tray_icon::Icon::from_path(&path, None) {
+                return Some(icon);
+            }
+        }
+    }
+    None
 }
 
 fn port() -> u16 {
@@ -898,7 +961,7 @@ fn write_window_state(rect: Rect4, always_on_top: bool) {
 /// Sources: `PYTHON` is an interpreter -> `-m core.cli serve`.
 /// Frozen (PyInstaller): `AUTOFIND_FROZEN=1` and `PYTHON` is the app exe
 /// itself -> `AutoFind.exe serve`, which run.py routes to the same CLI.
-fn spawn_backend(port: u16) {
+fn spawn_backend(port: u16) -> Option<Child> {
     let python = env::var_os("PYTHON")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("python"));
@@ -910,19 +973,61 @@ fn spawn_backend(port: u16) {
         extra.push("--db".into());
         extra.push(db_arg);
     }
-    if env::var_os("AUTOFIND_FROZEN").is_some() {
-        let _ = Command::new(&python)
+    let child = if env::var_os("AUTOFIND_FROZEN").is_some() {
+        // A one-file launcher's temp directory may already be gone by the
+        // time this resident shell starts the backend. Never inherit it as
+        // the child's working directory.
+        let workdir = python.parent().unwrap_or_else(|| std::path::Path::new("."));
+        // `--db` is a top-level parser option: argparse rejects it after the
+        // `serve` subcommand, so a portable install with its own index never
+        // started the backend at all.
+        Command::new(&python)
+            .current_dir(workdir)
+            .args(&extra)
             .arg("serve")
             .args(["--no-browser", "--port", &port_arg])
-            .args(&extra)
-            .spawn();
+            .spawn()
+            .ok()?
     } else {
-        let _ = Command::new(&python)
+        Command::new(&python)
             .current_dir(root)
-            .args(["-m", "core.cli", "serve", "--no-browser", "--port", &port_arg])
+            .args(["-m", "core.cli"])
             .args(&extra)
-            .spawn();
+            .args(["serve", "--no-browser", "--port", &port_arg])
+            .spawn()
+            .ok()?
+    };
+    let pid = child.id();
+    // A diagnostic and a shutdown handle: the shell can outlive the backend
+    // and the benchmark must not guess which python to stop.
+    let _ = fs::write(home().join("backend.pid"), pid.to_string());
+    Some(child)
+}
+
+/// A backend that dies mid-index must not leave the window pointing at a
+/// dead port. The reason goes next to the indexer's own crash log.
+fn log_backend_crash(message: &str) {
+    let mut path = home();
+    let _ = fs::create_dir_all(&path);
+    path.push("index-crash.log");
+    let line = format!(
+        "epoch={} backend exited; {}\n",
+        time_now_epoch(),
+        message
+    );
+    use std::io::Write;
+    if let Ok(mut out) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = out.write_all(line.as_bytes());
     }
+}
+
+fn time_now_epoch() -> u64 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    // Epoch seconds need no timezone database and sort cleanly.
+    secs
 }
 
 /// The directory that holds the `core` package: the working directory the
@@ -1018,7 +1123,7 @@ fn main() -> wry::Result<()> {
         );
     }
     let t0 = Instant::now();
-    let mark = |label: &str, t0: Instant| {
+    let mark = move |label: &str, t0: Instant| {
         if debug {
             eprintln!("[shell] {} {:.1} ms", label, t0.elapsed().as_secs_f64() * 1000.0);
         }
@@ -1103,10 +1208,10 @@ fn main() -> wry::Result<()> {
     if let Some(manager) = &hotkeys_manager {
         if !env_flag("AUTOFIND_NO_HOTKEY") {
             let _ = manager.register(hotkey_toggle);
+            let _ = manager.register(hotkey_palette);
+            let _ = manager.register(hotkey_shot);
+            let _ = manager.register(hotkey_top);
         }
-        let _ = manager.register(hotkey_palette);
-        let _ = manager.register(hotkey_shot);
-        let _ = manager.register(hotkey_top);
     }
     let hotkey_proxy = proxy.clone();
     let toggle_id = hotkey_toggle.id();
@@ -1155,15 +1260,7 @@ fn main() -> wry::Result<()> {
     MenuEvent::set_event_handler(Some(move |event| {
         let _ = menu_proxy.send_event(UserEvent::Menu(event));
     }));
-    let icon = [
-        PathBuf::from("web/icon.ico"),
-        std::env::current_exe().unwrap_or_default()
-            .parent().map(|p| p.join("..").join("..").join("web").join("icon.ico"))
-            .unwrap_or_default(),
-        std::env::current_exe().unwrap_or_default()
-            .parent().map(|p| p.join("web").join("icon.ico"))
-            .unwrap_or_default(),
-    ].iter().find_map(|path| tray_icon::Icon::from_path(path, None).ok());
+    let icon = tray_icon();
     // One icon only, addressed by a stable GUID so the balloon notification
     // can find it. `event_loop.run` never returns, so keeping it in the
     // closure keeps it alive for the whole process. --no-tray skips it; then
@@ -1202,17 +1299,99 @@ fn main() -> wry::Result<()> {
     // Backend on a worker thread: the window above is already visible while
     // the interpreter spins up. As soon as the port answers (it may already
     // be listening — the resident-server case) the loop builds the WebView.
+    // The same thread also supervises a backend that dies mid-index: a hard
+    // MSVCP140.dll fault kills the whole Python process, not just a worker,
+    // so the in-indexer restart cannot help there.
+    let shutting_down = Arc::new(AtomicBool::new(false));
+    let backend_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+    let shutdown_thread = shutting_down.clone();
+    let child_slot = backend_child.clone();
     let backend_proxy = proxy.clone();
     thread::spawn(move || {
         if !listening(port) {
-            spawn_backend(port);
-            let deadline = Instant::now() + Duration::from_secs(15);
-            while Instant::now() < deadline && !listening(port) {
-                thread::sleep(Duration::from_millis(50));
+            if debug {
+                eprintln!("[shell] backend-spawning {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            if let Ok(mut slot) = child_slot.lock() {
+                *slot = spawn_backend(port);
+            }
+            if debug {
+                eprintln!("[shell] backend-spawned {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
             }
         }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && !listening(port) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        if debug {
+            eprintln!("[shell] backend-listening {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
+        }
         let _ = backend_proxy.send_event(UserEvent::BackendUp);
+        if debug {
+            eprintln!("[shell] backend-event-sent {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let mut restarts = 0;
+        loop {
+            if shutdown_thread.load(Ordering::Relaxed) {
+                if let Ok(mut slot) = child_slot.lock() {
+                    if let Some(process) = slot.as_mut() {
+                        let _ = process.kill();
+                    }
+                    *slot = None;
+                }
+                break;
+            }
+            let exited = match child_slot.lock() {
+                Ok(mut slot) => match slot.as_mut() {
+                    Some(process) => match process.try_wait() {
+                        Ok(Some(status)) => Some(status),
+                        _ => None,
+                    },
+                    None => None,
+                },
+                Err(_) => None,
+            };
+            if let Some(status) = exited {
+                let reason = status.code()
+                    .map(|code| format!("exit code {code}"))
+                    .unwrap_or_else(|| "terminated by signal".to_string());
+                log_backend_crash(&reason);
+                if debug {
+                    eprintln!("[shell] backend-died {:.1} ms: {reason}", t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                restarts += 1;
+                if restarts > 2 || shutdown_thread.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Ok(mut slot) = child_slot.lock() {
+                    *slot = None;
+                }
+                // The port may stay warm for a moment after a crash; wait for
+                // it to close so the replacement can bind the same address.
+                let close_deadline = Instant::now() + Duration::from_secs(5);
+                while listening(port) && Instant::now() < close_deadline {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                let replacement = spawn_backend(port);
+                if let Ok(mut slot) = child_slot.lock() {
+                    *slot = replacement;
+                }
+                let up_deadline = Instant::now() + Duration::from_secs(15);
+                while Instant::now() < up_deadline && !listening(port) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                // Reload the page: the old document saw the dead server.
+                let _ = backend_proxy.send_event(UserEvent::BackendUp);
+                if debug {
+                    eprintln!("[shell] backend-restarted {restarts} {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
     });
+    let shutdown_for_loop = shutting_down.clone();
+    let child_for_loop = backend_child.clone();
 
     let mut _webview: Option<wry::WebView> = None;
     let _hotkeys_manager = hotkeys_manager; // registered hotkeys live for the process
@@ -1234,11 +1413,57 @@ fn main() -> wry::Result<()> {
     event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
+            Event::NewEvents(StartCause::Init) => {
+                mark("init-enter", t0);
+                // Build the WebView before the backend exists. WebView2 takes
+                // ~100-200 ms to create on this machine; doing it while Python
+                // imports removes that from the time-to-first-paint. The page
+                // is about:blank with a local splash, so no server is needed.
+                if _webview.is_none() {
+                    let splash_origin = format!("http://127.0.0.1:{port}/");
+                    let splash_proxy = proxy.clone();
+                    let splash = WebViewBuilder::new()
+                        .with_url("about:blank")
+                        .with_navigation_handler(move |target: String| {
+                            target == "about:blank" || target.starts_with(&splash_origin)
+                        })
+                        .with_ipc_handler(move |request: wry::http::Request<String>| {
+                            match request.body().as_str() {
+                                "hide" => { let _ = splash_proxy.send_event(UserEvent::Hide); }
+                                "quit" => { let _ = splash_proxy.send_event(UserEvent::Quit); }
+                                "drag" => { let _ = splash_proxy.send_event(UserEvent::Drag); }
+                                "page-ready" => { let _ = splash_proxy.send_event(UserEvent::Ready); }
+                                _ => {}
+                            }
+                        })
+                        .with_initialization_script(INIT)
+                        .with_initialization_script(SPLASH_JS);
+                    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "ios", target_os = "android"))]
+                    {
+                        _webview = splash.build(&window).ok();
+                    }
+                    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios", target_os = "android")))]
+                    {
+                        use tao::platform::unix::WindowExtUnix;
+                        use wry::WebViewBuilderExtUnix;
+                        _webview = window.default_vbox().and_then(|vbox| splash.build_gtk(vbox).ok());
+                    }
+                    mark("splash", t0);
+                }
+            }
+            Event::UserEvent(UserEvent::Ready) => {
+                mark("page-ready", t0);
+            }
             Event::UserEvent(UserEvent::BackendUp) => {
                 if debug {
                     eprintln!("[shell] backend-up {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
                 }
-                if _webview.is_some() {
+                if let Some(web) = _webview.as_ref() {
+                    // The splash WebView was built on the first loop tick,
+                    // overlapping the interpreter start. Only the navigation
+                    // is left now instead of a whole WebView2 controller.
+                    let _ = web.load_url(&url);
+                    mark("navigate", t0);
                     return;
                 }
                 let ipc_proxy = proxy.clone();
@@ -1265,6 +1490,9 @@ fn main() -> wry::Result<()> {
                             }
                             "always-on-top" => {
                                 let _ = ipc_proxy.send_event(UserEvent::AlwaysOnTop);
+                            }
+                            "page-ready" => {
+                                let _ = ipc_proxy.send_event(UserEvent::Ready);
                             }
                             _ => {}
                         }
@@ -1297,8 +1525,11 @@ fn main() -> wry::Result<()> {
                 write_window_state(saved_rect, always_on_top);
             }
             Event::UserEvent(UserEvent::HotkeyToggle) => {
+                // A global hotkey must work even if the tray icon could not be
+                // created: the animation accepts a missing tray rect and falls
+                // back to the centre of the saved window.
                 #[cfg(target_os = "windows")]
-                if animation.is_none() && tray.is_some() {
+                if animation.is_none() {
                     if window.is_visible() {
                         let rect = tray.as_ref().and_then(|t| t.rect());
                         animation = collapse_animation(hwnd, rect, &mut saved_rect, palette_mode, &proxy);
@@ -1312,7 +1543,7 @@ fn main() -> wry::Result<()> {
             }
             Event::UserEvent(UserEvent::HotkeyPalette) => {
                 #[cfg(target_os = "windows")]
-                if animation.is_none() && tray.is_some() {
+                if animation.is_none() {
                     // The palette belongs to the display under the cursor,
                     // not the display that last held the main window.
                     let target = palette_rect(monitor_at_cursor(target.available_monitors())
@@ -1457,7 +1688,7 @@ fn main() -> wry::Result<()> {
             }
             Event::UserEvent(UserEvent::Hide) => {
                 #[cfg(target_os = "windows")]
-                if animation.is_none() && tray.is_some() {
+                if animation.is_none() {
                     let rect = tray.as_ref().and_then(|t| t.rect());
                     animation = collapse_animation(hwnd, rect, &mut saved_rect, palette_mode, &proxy);
                 }
@@ -1468,17 +1699,14 @@ fn main() -> wry::Result<()> {
                     palette_mode = false;
                     if window.is_visible() {
                         window.set_focus();
-                    } else if tray.is_some() {
+                    } else {
                         let rect = tray.as_ref().and_then(|t| t.rect());
                         animation = Some(restore_animation(hwnd, saved_rect, rect, &proxy));
                         // Alpha is already 0; showing now makes the growth visible.
                         window.set_visible(true);
                         if let Some((popup, _)) = notify.as_ref() {
-                    native::hide_popup(popup.hwnd() as native::Hwnd);
-                }
-                    } else {
-                        window.set_visible(true);
-                        window.set_focus();
+                            native::hide_popup(popup.hwnd() as native::Hwnd);
+                        }
                     }
                 }
                 #[cfg(not(target_os = "windows"))]
@@ -1503,8 +1731,8 @@ fn main() -> wry::Result<()> {
                         // Alpha is already 0; showing now makes the growth visible.
                         window.set_visible(true);
                         if let Some((popup, _)) = notify.as_ref() {
-                    native::hide_popup(popup.hwnd() as native::Hwnd);
-                }
+                            native::hide_popup(popup.hwnd() as native::Hwnd);
+                        }
                     }
                 }
                 #[cfg(not(target_os = "windows"))]
@@ -1514,7 +1742,7 @@ fn main() -> wry::Result<()> {
                 "quit" => *control_flow = ControlFlow::Exit,
                 "hide" => {
                     #[cfg(target_os = "windows")]
-                    if animation.is_none() && tray.is_some() {
+                    if animation.is_none() {
                         let rect = tray.as_ref().and_then(|t| t.rect());
                         animation = collapse_animation(hwnd, rect, &mut saved_rect, palette_mode, &proxy);
                     }
@@ -1525,17 +1753,14 @@ fn main() -> wry::Result<()> {
                         palette_mode = false;
                         if window.is_visible() {
                             window.set_focus();
-                        } else if tray.is_some() {
+                        } else {
                             let rect = tray.as_ref().and_then(|t| t.rect());
                             animation = Some(restore_animation(hwnd, saved_rect, rect, &proxy));
-                        // Alpha is already 0; showing now makes the growth visible.
-                        window.set_visible(true);
-                        if let Some((popup, _)) = notify.as_ref() {
-                    native::hide_popup(popup.hwnd() as native::Hwnd);
-                }
-                        } else {
+                            // Alpha is already 0; showing now makes the growth visible.
                             window.set_visible(true);
-                            window.set_focus();
+                            if let Some((popup, _)) = notify.as_ref() {
+                                native::hide_popup(popup.hwnd() as native::Hwnd);
+                            }
                         }
                     }
                     #[cfg(not(target_os = "windows"))]
@@ -1548,11 +1773,11 @@ fn main() -> wry::Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                // X means "to the tray", never "kill the process". If no tray
-                // icon exists, fall back to a real exit instead of losing the
-                // window forever.
+                // X means "to the tray", never "kill the process". An explicit
+                // AUTOFIND_NO_TRAY still exits, but a failed icon lookup must
+                // not strand the window: the hotkey can bring it back.
                 #[cfg(target_os = "windows")]
-                if animation.is_none() && tray.is_some() {
+                if animation.is_none() && !env_flag("AUTOFIND_NO_TRAY") {
                     let rect = tray.as_ref().and_then(|t| t.rect());
                     animation = collapse_animation(hwnd, rect, &mut saved_rect, palette_mode, &proxy);
                     return;
@@ -1560,6 +1785,18 @@ fn main() -> wry::Result<()> {
                 #[cfg(not(target_os = "windows"))]
                 { let _ = &tray; }
                 *control_flow = ControlFlow::Exit;
+            }
+            Event::LoopDestroyed => {
+                // `event_loop.run` never returns, so this is the only place
+                // that can stop the supervisor and release the port.
+                shutdown_for_loop.store(true, Ordering::Relaxed);
+                if let Ok(mut slot) = child_for_loop.lock() {
+                    if let Some(process) = slot.as_mut() {
+                        let _ = process.kill();
+                    }
+                    *slot = None;
+                }
+                let _ = fs::remove_file(home().join("backend.pid"));
             }
             _ => {}
         }
@@ -1569,6 +1806,39 @@ fn main() -> wry::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn embedded_tray_icon_loads_without_relative_paths() {
+        // The installed shell lives in ~/.autofind/bin, where none of the old
+        // relative `web/icon.ico` paths resolve. This is the exact failure
+        // that disabled the tray and every native hotkey handler.
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let dir = std::env::temp_dir().join(format!("autofind-tray-icon-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let home_before = env::var_os("AUTOFIND_HOME");
+        let icon_before = env::var_os("AUTOFIND_ICON");
+        env::set_var("AUTOFIND_HOME", &dir);
+        env::set_var("AUTOFIND_ICON", dir.join("missing.ico"));
+
+        let loaded = tray_icon();
+        let written = dir.join("tray-icon.ico").exists();
+
+        match home_before {
+            Some(value) => env::set_var("AUTOFIND_HOME", value),
+            None => env::remove_var("AUTOFIND_HOME"),
+        }
+        match icon_before {
+            Some(value) => env::set_var("AUTOFIND_ICON", value),
+            None => env::remove_var("AUTOFIND_ICON"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(written, "embedded icon must be materialized in AUTOFIND_HOME");
+        assert!(loaded.is_some(), "embedded icon must decode without relative paths");
+    }
 
     #[test]
     fn png_round_trips_scanlines() {

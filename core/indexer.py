@@ -72,6 +72,8 @@ class IndexStats:
     # instead of vibes.
     timings: dict[str, float] = field(default_factory=dict)
     errors: list[tuple[str, str]] = field(default_factory=list)
+    worker_restarts: int = 0
+    integrity: str = ""
 
     @property
     def files_per_second(self) -> float:
@@ -95,6 +97,8 @@ class IndexStats:
             "seconds": round(self.seconds, 2),
             "files_per_second": round(self.files_per_second, 1),
             "timings": {k: round(v, 2) for k, v in sorted(self.timings.items()) if v > 0.01},
+            "worker_restarts": self.worker_restarts,
+            "integrity": self.integrity,
         }
 
 
@@ -295,6 +299,8 @@ def run_index(
     # carry NULL until one pass reads their first chunks and tries the regexes.
     stats.doc_dates = backfill_doc_dates(store)
     store.commit()
+    if stats.worker_restarts:
+        _verify_index_integrity(store, stats)
     # Nothing to prebuild for vectors: one packed row per file unpacks in a few
     # milliseconds on the first query, and the resident reader keeps it warm.
     if store.sealed:
@@ -429,6 +435,60 @@ def _default_workers(todo: Sequence[tuple[int, object]]) -> int:
     return min(cap, physical_cores())
 
 
+MAX_POOL_RESTARTS = 2
+
+
+def _log_index_crash(config: IndexConfig, message: str) -> None:
+    """Keep a durable, local reason for a worker crash.
+
+    Windows Error Reporting keeps its own record, but it names the process and
+    the faulting DLL, not the file or the indexing phase. This log answers the
+    question a user actually asks: what was AutoFind doing when it died?
+    """
+    try:
+        config.home.mkdir(parents=True, exist_ok=True)
+        path = config.home / "index-crash.log"
+        with path.open("a", encoding="utf-8") as out:
+            out.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message}\n")
+    except Exception:
+        pass  # diagnostics must never stop indexing
+
+
+def _verify_index_integrity(store: Store, stats: IndexStats) -> None:
+    """Run SQLite's own page check after a worker crash, not on every run."""
+    try:
+        row = store.conn.execute("PRAGMA integrity_check").fetchone()
+        stats.integrity = str(row[0]) if row else "no result"
+    except Exception as exc:
+        stats.integrity = f"{type(exc).__name__}: {exc}"
+    if stats.integrity != "ok":
+        stats.errors.append(("integrity", stats.integrity))
+
+
+def _submit_jobs(pool, pending: Sequence[tuple[int, object]], config: IndexConfig) -> dict:
+    """Submit light files in batches and heavy files one by one."""
+    futures: dict = {}
+    batch: list[tuple[int, object]] = []
+
+    def flush() -> None:
+        nonlocal batch
+        if batch:
+            jobs = batch
+            futures[pool.submit(_extract_batch_job, jobs, config)] = jobs
+            batch = []
+
+    for position, entry in pending:
+        if entry.kind in HEAVY_KINDS or entry.kind == "image":
+            flush()
+            futures[pool.submit(_extract_image_job, entry, config)] = [(position, entry)]
+        else:
+            batch.append((position, entry))
+            if len(batch) >= 64:
+                flush()
+    flush()
+    return futures
+
+
 def _run_extraction(
     todo: Sequence[tuple[int, object]],
     config: IndexConfig,
@@ -445,9 +505,11 @@ def _run_extraction(
     """Extract in parallel, write serially.
 
     The pool owns everything that reads files and runs models; the main loop
-    owns the store. A pool that dies (a crashed OCR engine, a spawn problem)
-    demotes the whole run to the sequential path instead of failing it — the
-    slow way home beats no way home.
+    owns the store. A pool that dies is restarted up to `MAX_POOL_RESTARTS`
+    times: already stored batches are committed first, and only the jobs that
+    never reached the store are resubmitted. After the retry budget is spent,
+    the remaining files run sequentially — the slow way home still beats no
+    way home.
     """
     pool = None
     if workers is None:
@@ -465,112 +527,126 @@ def _run_extraction(
                        len_todo=len(todo), done_before=done_before, commit_every=commit_every)
         return
 
-    # Light files travel in batches so the pickle round-trip (text + vectors
-    # per file) amortises over dozens of files; heavy files stay one per
-    # future so progress stays live while a single screenshot takes seconds.
-    futures: dict = {}
-    batch: list[tuple[int, object]] = []
-
-    def _flush_batch() -> None:
-        nonlocal batch
-        if batch:
-            jobs = batch
-            futures[pool.submit(_extract_batch_job, jobs, config)] = jobs
-            batch = []
-
-    for position, entry in todo:
-        if entry.kind in HEAVY_KINDS or entry.kind == "image":
-            _flush_batch()
-            futures[pool.submit(_extract_image_job, entry, config)] = [(position, entry)]
-        else:
-            batch.append((position, entry))
-            if len(batch) >= 64:
-                _flush_batch()
-    _flush_batch()
     done = done_before
     processed: set[int] = set()  # job keys already stored, so a broken pool
     # cannot reprocess them and report done > total
-    try:
-        for future in as_completed(futures):
-            jobs = futures[future]
-            try:
-                prepared_batch = future.result()
-            except BrokenExecutor:
-                raise  # handled below: demote the whole run to sequential
-            except Exception as exc:
-                # A parser/embedder exception in a worker used to escape here and
-                # abort the run before the final commit. Charge the files to the
-                # stats and keep the remaining futures moving.
-                for _position, entry in jobs:
-                    stats.failed += 1
-                    stats.errors.append((entry.path, f"worker {type(exc).__name__}: {exc}"))
-                    processed.add(id(entry))
-                    store.end_new(entry.path)
-                    done += 1
-                    if progress:
-                        progress(done, done_before + len(todo), "error", entry.path)
-                continue
-            if isinstance(prepared_batch, dict):
-                prepared_batch = [prepared_batch]  # single-heavy-file future
-            pairs = list(zip(jobs, prepared_batch, strict=False))
-            if len(prepared_batch) < len(jobs):
-                # A worker returning a short batch used to silently drop files
-                # while progress still claimed them as done. Re-run the missing
-                # entries here so the corpus stays complete.
-                short = len(jobs) - len(prepared_batch)
-                stats.errors.append((
-                    "", f"extractor returned {len(prepared_batch)} results for {len(jobs)} files; "
-                        f"retrying {short} in-process",
-                ))
-                for position, entry in jobs[len(prepared_batch):]:
-                    try:
-                        if entry.kind == "image":
-                            retry = _extract_image_job(entry, config)
-                        else:
-                            retry = _extract_text_job(entry, config)
-                        if isinstance(retry, dict):
-                            retry = [retry]
-                        if not retry:
-                            raise RuntimeError("retry produced no result")
-                        pairs.append(((position, entry), retry[0]))
-                    except Exception as exc:
-                        stats.failed += 1
-                        stats.errors.append((entry.path, f"retry {type(exc).__name__}: {exc}"))
-                        pairs.append(((position, entry), {"error": str(exc)}))
-            for (_position, entry), prepared in pairs:
-                done += 1
-                processed.add(id(entry))
+    pending = list(todo)
+    restarts = 0
+    while True:
+        futures: dict = {}
+        try:
+            futures = _submit_jobs(pool, pending, config)
+            for future in as_completed(futures):
+                jobs = futures[future]
                 try:
-                    mark = time.perf_counter()
-                    # Each worker reports its own stopwatch per file: sha, extract,
-                    # chunk, embed, ocr — summed here, so a slow run answers "which
-                    # stage ate the time" without a profiler attached.
-                    for key, value in (prepared.get("timing") or {}).items():
-                        stats.timings[key] = stats.timings.get(key, 0.0) + float(value)
-                    status = _store_prepared(entry, prepared, store, stats)
-                    stats.timings["store"] = stats.timings.get("store", 0.0) + (
-                        time.perf_counter() - mark
-                    )
-                except Exception as exc:  # one broken file must not stop the run
-                    stats.failed += 1
-                    stats.errors.append((entry.path, f"{type(exc).__name__}: {exc}"))
-                    status = "error"
-                if progress:
-                    progress(done, done_before + len(todo), status, entry.path)
-                if done % commit_every == 0:
-                    store.commit()
-    except BrokenExecutor:
-        stats.errors.append(("", "worker pool died; finishing sequentially"))
-        pool.shutdown(cancel_futures=True)
-        remaining = [
-            item for jobs in futures.values() for item in jobs
-            if id(item[1]) not in processed
-        ]
-        for position, entry in remaining:
-            _store_one(position, entry, config, store, embedder, visual, stats, progress,
-                       len_todo=len(todo), done_before=done_before, commit_every=commit_every)
-        return
-    pool.shutdown()
+                    prepared_batch = future.result()
+                except BrokenExecutor:
+                    raise  # restart the pool below, from the last commit
+                except Exception as exc:
+                    # A parser/embedder exception in a worker used to escape here and
+                    # abort the run before the final commit. Charge the files to the
+                    # stats and keep the remaining futures moving.
+                    for _position, entry in jobs:
+                        stats.failed += 1
+                        stats.errors.append((entry.path, f"worker {type(exc).__name__}: {exc}"))
+                        processed.add(id(entry))
+                        store.end_new(entry.path)
+                        done += 1
+                        if progress:
+                            progress(done, done_before + len(todo), "error", entry.path)
+                    continue
+                if isinstance(prepared_batch, dict):
+                    prepared_batch = [prepared_batch]  # single-heavy-file future
+                pairs = list(zip(jobs, prepared_batch, strict=False))
+                if len(prepared_batch) < len(jobs):
+                    # A worker returning a short batch used to silently drop files
+                    # while progress still claimed them as done. Re-run the missing
+                    # entries here so the corpus stays complete.
+                    short = len(jobs) - len(prepared_batch)
+                    stats.errors.append((
+                        "", f"extractor returned {len(prepared_batch)} results for {len(jobs)} files; "
+                            f"retrying {short} in-process",
+                    ))
+                    for position, entry in jobs[len(prepared_batch):]:
+                        try:
+                            if entry.kind == "image":
+                                retry = _extract_image_job(entry, config)
+                            else:
+                                retry = _extract_text_job(entry, config)
+                            if isinstance(retry, dict):
+                                retry = [retry]
+                            if not retry:
+                                raise RuntimeError("retry produced no result")
+                            pairs.append(((position, entry), retry[0]))
+                        except Exception as exc:
+                            stats.failed += 1
+                            stats.errors.append((entry.path, f"retry {type(exc).__name__}: {exc}"))
+                            pairs.append(((position, entry), {"error": str(exc)}))
+                for (_position, entry), prepared in pairs:
+                    done += 1
+                    processed.add(id(entry))
+                    try:
+                        mark = time.perf_counter()
+                        # Each worker reports its own stopwatch per file: sha, extract,
+                        # chunk, embed, ocr — summed here, so a slow run answers "which
+                        # stage ate the time" without a profiler attached.
+                        for key, value in (prepared.get("timing") or {}).items():
+                            stats.timings[key] = stats.timings.get(key, 0.0) + float(value)
+                        status = _store_prepared(entry, prepared, store, stats)
+                        stats.timings["store"] = stats.timings.get("store", 0.0) + (
+                            time.perf_counter() - mark
+                        )
+                    except Exception as exc:  # one broken file must not stop the run
+                        stats.failed += 1
+                        stats.errors.append((entry.path, f"{type(exc).__name__}: {exc}"))
+                        status = "error"
+                    if progress:
+                        progress(done, done_before + len(todo), status, entry.path)
+                    if done % commit_every == 0:
+                        store.commit()
+            pool.shutdown()
+            return
+        except BrokenExecutor as exc:
+            restarts += 1
+            stats.worker_restarts = restarts
+            # Everything already handed to the store is committed before the
+            # retry, so the restart resumes from a known-good transaction.
+            store.commit()
+            pool.shutdown(cancel_futures=True)
+            candidates = list(pending)
+            for jobs in futures.values():
+                candidates.extend(jobs)
+            remaining: list[tuple[int, object]] = []
+            seen: set[int] = set()
+            for item in candidates:
+                key = id(item[1])
+                if key not in processed and key not in seen:
+                    remaining.append(item)
+                    seen.add(key)
+            reason = f"{type(exc).__name__}: {exc}"
+            stats.errors.append((
+                "", f"worker pool died; restart {restarts}/{MAX_POOL_RESTARTS}: {reason}",
+            ))
+            _log_index_crash(
+                config,
+                f"worker pool died; restart={restarts}/{MAX_POOL_RESTARTS}; "
+                f"pending={len(remaining)}; workers={workers}; {reason}",
+            )
+            if restarts >= MAX_POOL_RESTARTS or not remaining:
+                for position, entry in remaining:
+                    _store_one(position, entry, config, store, embedder, visual, stats, progress,
+                               len_todo=len(todo), done_before=done_before,
+                               commit_every=commit_every)
+                return
+            pool = _open_pool(config, workers, stats, low_priority=interactive)
+            if pool is None:
+                stats.errors.append(("", "worker pool could not restart; finishing sequentially"))
+                for position, entry in remaining:
+                    _store_one(position, entry, config, store, embedder, visual, stats, progress,
+                               len_todo=len(todo), done_before=done_before,
+                               commit_every=commit_every)
+                return
+            pending = remaining
 
 
 def index_single(store, embedder, path, config) -> int:

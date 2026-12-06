@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from concurrent.futures import BrokenExecutor, Future
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -71,6 +72,52 @@ class ParallelIndexTests(unittest.TestCase):
             stats, _ = self._index(tmp, "single", workers=1)
             self.assertEqual(stats.indexed, FILES)
             self.assertEqual(stats.failed, 0)
+
+
+class PoolCrashTests(unittest.TestCase):
+    def _index_with_one_crash(self, tmp: str):
+        config = IndexConfig()
+        config.home = Path(tmp) / "home-crash"
+        config.home.mkdir(parents=True)
+        docs = make_corpus(Path(tmp) / "crash")
+        embedder = get_embedder("auto", config.model_dir)
+        store = Store(Path(tmp) / "crash.db", embedder.name, embedder.dim)
+        real_open = indexer._open_pool
+        calls = {"n": 0}
+
+        class BrokenPool:
+            def submit(self, *_args):
+                future = Future()
+                future.set_exception(BrokenExecutor("simulated access violation"))
+                return future
+
+            def shutdown(self, cancel_futures=False):
+                return None
+
+        def flaky_open(cfg, workers, stats, low_priority=False):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return BrokenPool()
+            return real_open(cfg, workers, stats, low_priority=low_priority)
+
+        try:
+            with mock.patch.object(indexer, "_open_pool", side_effect=flaky_open):
+                stats = run_index([docs], config, store, embedder, workers=2)
+            return stats, config
+        finally:
+            store.close()
+
+    def test_worker_pool_restarts_and_integrity_is_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stats, config = self._index_with_one_crash(tmp)
+            self.assertEqual(stats.worker_restarts, 1)
+            self.assertEqual(stats.indexed, FILES)
+            self.assertEqual(stats.failed, 0)
+            self.assertEqual(stats.integrity, "ok")
+            self.assertTrue((config.home / "index-crash.log").is_file())
+            log = (config.home / "index-crash.log").read_text(encoding="utf-8")
+            self.assertIn("restart=1/2", log)
+            self.assertIn("simulated access violation", log)
 
 
 class WorkerBudgetTests(unittest.TestCase):

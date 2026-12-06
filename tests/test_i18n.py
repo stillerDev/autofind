@@ -263,5 +263,34 @@ class EngineContractTests(unittest.TestCase):
                 self.assertEqual(wants, has, f"{lang}: chip.{kind} placeholders")
 
 
+class OnboardingTests(unittest.TestCase):
+    def test_entering_a_screen_never_marks_onboarding_done(self):
+        source = (WEB / "minimal-screens.js").read_text(encoding="utf-8")
+        for name in ("hideScreens", "showScreen"):
+            start = source.index(f"function {name}(")
+            depth = 0
+            for i in range(source.index("{", start), len(source)):
+                if source[i] == "{":
+                    depth += 1
+                elif source[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        body = source[start:i + 1]
+                        break
+            self.assertNotIn("onboarded", body, f"{name} must not finish onboarding")
+
+    def test_finishing_onboarding_persists_the_flag_and_tells_the_server(self):
+        source = (WEB / "minimal-screens.js").read_text(encoding="utf-8")
+        start = source.index("function finishOnboarding(")
+        chunk = source[start:start + 400]
+        self.assertIn('autofind.minimal.onboarded", "1"', chunk)
+        self.assertIn('/api/onboarding/done', chunk)
+
+    def test_a_stale_local_flag_cannot_hide_the_first_run_screen(self):
+        source = (WEB / "minimal-screens.js").read_text(encoding="utf-8")
+        self.assertIn('api("/api/onboarding").then(', source)
+        self.assertIn("state.first_run && onboarded", source)
+
+
 if __name__ == "__main__":
     unittest.main()

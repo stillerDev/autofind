@@ -78,11 +78,12 @@ class BatchDTests(unittest.TestCase):
 
     def test_help_overlay_has_a_tile_and_i18n_keys(self):
         import json
-        page = (Path("web") / "index.html").read_text(encoding="utf-8")
+        root = Path(__file__).resolve().parents[1]
+        page = (root / "web" / "index.html").read_text(encoding="utf-8")
         self.assertIn('id="help-overlay"', page)
         _i18n = json.loads(
             "{" +
-            (Path("web") / "i18n.js").read_text(encoding="utf-8")
+            (root / "web" / "i18n.js").read_text(encoding="utf-8")
             .split("const I18N = {", 1)[1]
             .rsplit("};", 1)[0]
             .replace("en: {", '"en": {').replace("ru: {", '"ru": {')
@@ -90,7 +91,7 @@ class BatchDTests(unittest.TestCase):
         ) if False else None
         # simpler: string presence in all three locales
         for _lang in ("en", "ru", "zh"):
-            src = (Path("web") / "i18n.js").read_text(encoding="utf-8")
+            src = (root / "web" / "i18n.js").read_text(encoding="utf-8")
             self.assertIn('"help.title"', src)
             self.assertIn('"help.density"', src)
 

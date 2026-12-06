@@ -20,7 +20,15 @@ function hideScreens() {
   $("settings-screen").hidden = true;
   $("launcher-screen").hidden = true;
   $("setup-screen").hidden = true;
-  remember("autofind.minimal.onboarded", "1");
+  // Closing a screen is not the same as finishing onboarding. Writing the
+  // flag here marked the first-run flow as seen on the way *in*, so any
+  // reload or second screen skipped it for good.
+}
+
+function finishOnboarding() {
+  try { remember("autofind.minimal.onboarded", "1"); } catch (error) { /* storage disabled */ }
+  onboarded = true;
+  try { postJSON("/api/onboarding/done", {}); } catch (error) { /* local flag still holds */ }
 }
 
 function syncThemeControls() {
@@ -519,12 +527,9 @@ $("scr-selftest").addEventListener("click", async (event) => {
 
 $("scr-replay").addEventListener("click", async () => {
   try { await postJSON("/api/onboarding/reset", {}); } catch (error) { /* show it anyway */ }
-  // The minimal theme has its own first-run screen. showScreen() marks the
-  // flag as seen on its way in, so the reset must happen after it - then a
-  // reload keeps walking through the setup until it is finished or skipped.
-  showScreen("setup");
   try { localStorage.removeItem("autofind.minimal.onboarded"); } catch (error) { /* keep going */ }
   onboarded = false;
+  showScreen("setup");
 });
 
 /* ---------------------------------------------------------------- indexing */
@@ -613,7 +618,6 @@ function setProgress(position, total, elapsed, status, running) {
 }
 
 async function startIndex(advance = false) {
-  remember("autofind.minimal.onboarded", "1");
   clearTimeout(hideProgressTimer);
   $("idx-progress").hidden = false;
   setProgress(0, 0, 0, "scan", true);
@@ -640,7 +644,10 @@ async function startIndex(advance = false) {
           hideProgressSoon();
           // The first-run flow ends at the launcher: indexing is done, now
           // choose how the window opens. Started from the setup screen only.
-          if (advance) showScreen("launcher");
+          if (advance) {
+            finishOnboarding();
+            showScreen("launcher");
+          }
         }
       }
     } catch (error) {
@@ -787,8 +794,14 @@ $("setup-start").addEventListener("click", async () => {
   startIndex(true);
 });
 
-$("setup-next").addEventListener("click", () => showScreen("launcher"));
-$("setup-skip").addEventListener("click", hideScreens);
+$("setup-next").addEventListener("click", () => {
+  finishOnboarding();
+  showScreen("launcher");
+});
+$("setup-skip").addEventListener("click", () => {
+  hideScreens();
+  finishOnboarding();
+});
 
 // The setup head carries the same language switcher as the classic onboarding:
 // three fixed-label chips so the choice is readable before any translation.
@@ -811,3 +824,14 @@ syncSetupLang();
 let onboarded = false;
 try { onboarded = localStorage.getItem("autofind.minimal.onboarded") === "1"; } catch (error) { /* show it */ }
 if (!onboarded) showScreen("setup");
+
+// WebView2 keeps localStorage for the origin across upgrades, so a flag left
+// by an older build can hide the setup on a fresh installation. The server's
+// onboarding file is authoritative; a mismatch replays the flow once.
+api("/api/onboarding").then((state) => {
+  if (state && state.first_run && onboarded) {
+    onboarded = false;
+    try { localStorage.removeItem("autofind.minimal.onboarded"); } catch (error) { /* keep going */ }
+    showScreen("setup");
+  }
+}).catch(() => { /* offline: the local flag is all we have */ });
