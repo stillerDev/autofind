@@ -190,6 +190,14 @@ class SearchPage:
         return self.offset + len(self.hits)
 
 
+class _ListingHits(list[Hit]):
+    """Filter-only hits that may hold a page-sized prefix plus exact total."""
+
+    def __init__(self, hits=(), matched_total: int | None = None):
+        super().__init__(hits)
+        self.matched_total = len(self) if matched_total is None else matched_total
+
+
 def phrase_words_in_order(haystack: str, phrase: str) -> bool:
     """Every word of a quoted phrase appears, in the user's order.
 
@@ -470,6 +478,7 @@ def _listing(
     parsed: ParsedQuery,
     sort: str,
     since: float | None = None,
+    keep: int | None = None,
 ) -> tuple[list[Hit], dict[str, int]]:
     """Filter-only queries: `type:image`, `modified:<7d`, `mode:exhaustive`.
 
@@ -493,6 +502,47 @@ def _listing(
             )
         if path_scope is not None and not path_scope:
             return [], {}
+
+    # `sort:name` with no other filter has a stable precomputed order. A page
+    # needs only the bounded grouping window of Hit objects; count and facets
+    # come directly from the immutable name index.
+    if sort == "name" and keep is not None and parsed.is_empty and since is None:
+        names, paths = index.names, index.paths
+        positions = index.name_order[:max(0, keep)]
+        sizes = index.sizes.tolist()
+        mtimes = index.mtimes.tolist()
+        ids = index.ids.tolist()
+        kinds_all = index.kinds
+        usage = store.usage_map()
+        hits = []
+        for position in positions:
+            file_id = ids[position]
+            opens, last_open = usage.get(file_id, (0, 0.0))
+            hits.append(Hit(
+                file_id=file_id,
+                path=paths[position],
+                kind=kinds_all[position],
+                score=0.0,
+                snippet="",
+                name=names[position],
+                ord=0,
+                mtime=mtimes[position],
+                size=sizes[position],
+                channels=("filter",),
+                opens=int(opens),
+                last_open=float(last_open),
+            ))
+        image_hits = [hit for hit in hits if hit.is_image]
+        if image_hits:
+            meta = store.image_meta([hit.file_id for hit in image_hits])
+            for hit in image_hits:
+                values = meta.get(hit.file_id)
+                if values is not None:
+                    hit.width, hit.height, hit.phash = values
+        pins = store.pinned_ids()
+        for hit in hits:
+            hit.pinned = hit.file_id in pins
+        return _ListingHits(hits, len(index)), _facets(kinds_all)
 
     usage = store.usage_map()
     scope = _tag_collection_scope(store, parsed)
@@ -667,6 +717,7 @@ def _rank(
     usage: dict[int, tuple[int, float]] | None = None,
     doc_dates: bool = False,
     fuzzy_fast: bool | None = None,
+    listing_keep: int | None = None,
 ) -> tuple[list[Hit], dict[str, int]]:
     """Rank every matching file. Callers slice; `search_page` needs the total."""
     parsed = parsed or (query if isinstance(query, ParsedQuery) else understand(query))
@@ -688,7 +739,10 @@ def _rank(
     # `sym:` is a filter too, but a listing would answer it with every file in
     # the index, so it is excluded here and served by its own channel below.
     if not parsed.text and not parsed.regexes and not parsed.symbols and not parsed.content_text:
-        return _listing(store, parsed, _resolve_sort(sort, parsed, listing=True), since)
+        return _listing(
+            store, parsed, _resolve_sort(sort, parsed, listing=True), since,
+            keep=listing_keep,
+        )
 
     # mode:exhaustive asks for every matching file, including free text. It
     # used to short-circuit into a filter-only listing and silently drop the
@@ -1084,12 +1138,15 @@ def search_page(
     hits, facets = _rank(
         store, embedder, parsed, sort=resolved, parsed=parsed, usage=usage,
         doc_dates=doc_dates, fuzzy_fast=fuzzy_fast,
+        listing_keep=(
+            max(offset + limit, GROUP_WINDOW) + limit if group else offset + limit
+        ) if listing and resolved == "name" else None,
     )
-    total = len(hits)
+    total = getattr(hits, "matched_total", len(hits))
 
     collapsed = 0
     if group and hits:
-        window = _grouping_window(offset, limit, len(hits))
+        window = _grouping_window(offset, limit, total)
         prefix, tail = hits[:window], hits[window:]
         # One batched hash lookup for the window: without it two byte-identical
         # copies of the same file occupy two rows in every result list.
@@ -1105,7 +1162,7 @@ def search_page(
             lead.group_members = tuple(member.file_id for member in item.members)
             hits.append(lead)
         hits.extend(tail)
-        total = len(hits)
+        total -= collapsed
 
     return SearchPage(
         hits=hits[offset:offset + limit],
@@ -1119,7 +1176,7 @@ def search_page(
         offset=offset,
         limit=limit,
         approx=not listing,
-        groups=len(hits),
+        groups=total,
         collapsed=collapsed,
     )
 
