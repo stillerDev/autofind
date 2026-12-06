@@ -399,6 +399,7 @@ const state = {
   hotkeys: {},
   hotkeyDefaults: {},
   hotkeyConflicts: [],
+  hotkeyNativeStatus: {},
   dupMode: "images",
   dupCache: {},
   watchTimer: 0,
@@ -427,6 +428,9 @@ const FALLBACK_HOTKEYS = {
   duplicates: ["ctrl+shift+d"], preview: ["space"], open: ["enter"],
   reveal: ["shift+enter"], next: ["down"], prev: ["up"], select: ["x"],
   export: ["ctrl+shift+e"],
+  // Native shell actions: registered globally by the Rust shell.
+  toggle: ["ctrl+alt+space"], palette: ["ctrl+alt+p"],
+  screenshot: ["ctrl+alt+s"], always_on_top: ["ctrl+alt+t"],
 };
 const HOTKEY_ACTIONS = Object.keys(FALLBACK_HOTKEYS);
 const MODIFIER_KEYS = new Set(["control", "alt", "shift", "meta"]);
@@ -462,9 +466,11 @@ async function loadHotkeys() {
     state.hotkeys = data.hotkeys || {};
     state.hotkeyDefaults = data.defaults || {};
     state.hotkeyConflicts = data.conflicts || [];
+    state.hotkeyNativeStatus = data.native_status || {};
     renderHotkeys();
   } catch (error) {
     state.hotkeys = { ...FALLBACK_HOTKEYS };
+    state.hotkeyNativeStatus = {};
     renderHotkeys();
   }
 }
@@ -500,10 +506,23 @@ function renderHotkeys() {
     </div>`).join("");
   const status = $("hotkeys-status");
   if (status) {
-    status.textContent = state.hotkeyConflicts.length
-      ? t("hotkeys.conflict")
-      : "";
-    status.classList.toggle("conflict", Boolean(state.hotkeyConflicts.length));
+    const messages = [];
+    let conflict = Boolean(state.hotkeyConflicts.length);
+    if (conflict) messages.push(t("hotkeys.conflict"));
+    const native = state.hotkeyNativeStatus || {};
+    const busy = Object.entries(native)
+      .filter(([, info]) => info && info.status === "busy")
+      .map(([action, info]) => `${t(`hotkeys.action.${action}`)}: ${chordLabel(info.chord || "")}`);
+    const fallback = Object.entries(native)
+      .filter(([, info]) => info && info.status === "fallback")
+      .map(([action, info]) => `${t(`hotkeys.action.${action}`)}: ${chordLabel(info.effective || "")}`);
+    if (busy.length) {
+      messages.push(t("hotkeys.busy", { list: busy.join(", ") }));
+      conflict = true;
+    }
+    if (fallback.length) messages.push(t("hotkeys.fallback", { list: fallback.join(", ") }));
+    status.textContent = messages.join(" ");
+    status.classList.toggle("conflict", conflict);
   }
 }
 
@@ -522,6 +541,7 @@ async function saveHotkeys() {
     state.hotkeys = data.hotkeys || state.hotkeys;
     state.hotkeyDefaults = data.defaults || state.hotkeyDefaults;
     state.hotkeyConflicts = data.conflicts || [];
+    state.hotkeyNativeStatus = data.native_status || {};
     renderHotkeys();
   } catch (error) {
     toast(t("toast.failed", { error: error.message }));

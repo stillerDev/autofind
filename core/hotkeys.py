@@ -18,6 +18,9 @@ import json
 from pathlib import Path
 
 HOTKEYS_FILE = "hotkeys.json"
+# Written by the native shell after it registers global hotkeys. The web UI
+# reads it through /api/hotkeys so an OS-level conflict is visible, not silent.
+HOTKEY_STATUS_FILE = "hotkey-status.json"
 
 MODIFIER_ORDER = ("ctrl", "alt", "shift", "meta")
 _MODIFIER_ALIASES = {
@@ -49,10 +52,18 @@ DEFAULTS: dict[str, list[str]] = {
     "prev": ["up"],
     "select": ["x"],
     "export": ["ctrl+shift+e"],
+    # Native shell actions. They are global: they fire while the window is
+    # hidden and are registered by the Rust shell, not by the web page.
+    "toggle": ["ctrl+alt+space"],
+    "palette": ["ctrl+alt+p"],
+    "screenshot": ["ctrl+alt+s"],
+    "always_on_top": ["ctrl+alt+t"],
 }
 
 # The order the settings screen shows them in; also the list of valid ids.
 ACTIONS = tuple(DEFAULTS)
+# Registered by the native shell; the web page only displays and saves them.
+NATIVE_ACTIONS = ("toggle", "palette", "screenshot", "always_on_top")
 
 
 def normalize_chord(value: str) -> str | None:
@@ -123,6 +134,20 @@ def read_hotkeys(home: Path) -> dict[str, list[str]]:
     except (OSError, ValueError):
         return {action: list(combos) for action, combos in DEFAULTS.items()}
     return coerce_hotkeys(data)
+
+
+def read_native_status(home: Path) -> dict[str, dict]:
+    """Registration results published by the shell, keyed by action id.
+
+    Missing or malformed data is reported as `{}` rather than guessed: an old
+    shell may not write the file yet, and a settings screen must never claim a
+    binding works when it has no evidence either way.
+    """
+    try:
+        data = json.loads((home / HOTKEY_STATUS_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def save_hotkeys(home: Path, hotkeys: dict[str, list[str]]) -> dict[str, list[str]]:

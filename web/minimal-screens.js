@@ -213,6 +213,31 @@ function hotkeyLabel(event) {
   return key.length === 1 ? key.toUpperCase() : key;
 }
 
+const HOTKEY_MODIFIERS = { ctrl: 0, alt: 1, shift: 2, meta: 3 };
+const HOTKEY_LABELS = { ctrl: "Ctrl", alt: "Alt", shift: "Shift", meta: "Win", space: "Space" };
+
+function normalizeChordPart(part) {
+  const value = String(part || "").toLowerCase();
+  if (value === "control") return "ctrl";
+  if (value === "win" || value === "cmd" || value === "command") return "meta";
+  return value;
+}
+
+function chordFromLabels(labels) {
+  const parts = labels.map(normalizeChordPart).filter(Boolean);
+  const mods = parts.filter((part) => Object.prototype.hasOwnProperty.call(HOTKEY_MODIFIERS, part));
+  const key = parts.find((part) => !Object.prototype.hasOwnProperty.call(HOTKEY_MODIFIERS, part)) || "";
+  mods.sort((a, b) => HOTKEY_MODIFIERS[a] - HOTKEY_MODIFIERS[b]);
+  return [...mods, key].filter(Boolean).join("+");
+}
+
+function labelsFromChord(chord) {
+  return String(chord || "").split("+").filter(Boolean).map((part) => {
+    const name = normalizeChordPart(part);
+    return HOTKEY_LABELS[name] || (name.length === 1 ? name.toUpperCase() : name);
+  });
+}
+
 let captureTimeout = 0;
 
 $("hotkey-change").addEventListener("click", (event) => {
@@ -248,7 +273,13 @@ $("hotkey-change").addEventListener("click", (event) => {
       button.textContent = t("minimal.capture.second");
       return;
     }
+    const chord = chordFromLabels(captured);
     remember("autofind.minimal.hotkey", captured.join(" + "));
+    // The native shell reads hotkeys.json, not localStorage. Persist the
+    // toggle there too, or the first-run screen would change only the label.
+    if (chord) {
+      try { postJSON("/api/hotkeys", { hotkeys: { toggle: [chord] } }); } catch (error) { /* keep local flag */ }
+    }
     finish(false);
   };
   document.addEventListener("keydown", capture, true);

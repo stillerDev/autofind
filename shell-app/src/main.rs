@@ -36,7 +36,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use global_hotkey::{
     hotkey::{Code, HotKey, Modifiers},
-    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
+    Error as HotkeyError, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
 };
 use muda::{Menu, MenuItem};
 #[cfg(target_os = "windows")]
@@ -1079,6 +1079,145 @@ fn ui_is_russian() -> bool {
     lang.eq_ignore_ascii_case("ru")
 }
 
+// The four global actions the native shell owns. The first chord is the
+// configured one; the second is a free fallback used when Windows or another
+// app already owns the configured chord. No binding fails silently.
+const NATIVE_HOTKEY_ACTIONS: [(&str, &str, &str); 4] = [
+    ("toggle", "ctrl+alt+space", "ctrl+alt+shift+space"),
+    ("palette", "ctrl+alt+p", "ctrl+alt+shift+p"),
+    ("screenshot", "ctrl+alt+s", "ctrl+alt+shift+s"),
+    ("always_on_top", "ctrl+alt+t", "ctrl+alt+shift+t"),
+];
+
+struct HotkeyStatusRow {
+    action: &'static str,
+    chord: String,
+    status: &'static str,
+    effective: String,
+    reason: String,
+}
+
+/// Minimal reader for the flat JSON the Python side writes. A chord is one
+/// quoted string in an array; this avoids pulling a JSON crate into a shell
+/// that must start in tens of milliseconds.
+fn configured_chord(text: &str, action: &str) -> Option<String> {
+    let key = format!("\"{}\"", action);
+    let start = text.find(&key)? + key.len();
+    let rest = &text[start..];
+    let colon = rest.find(':')?;
+    let rest = &rest[colon + 1..];
+    let bracket = rest.find('[')?;
+    let rest = &rest[bracket + 1..];
+    // An empty list disables the action; without this guard the next string
+    // in the file would be mistaken for its chord.
+    if rest.trim_start().starts_with(']') {
+        return None;
+    }
+    let quote = rest.find('"')?;
+    let rest = &rest[quote + 1..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn json_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn write_hotkey_status(rows: &[HotkeyStatusRow]) {
+    let mut out = String::from("{");
+    for (index, row) in rows.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{}:{{\"chord\":{},\"status\":{},\"effective\":{},\"reason\":{}}}",
+            json_quote(row.action),
+            json_quote(&row.chord),
+            json_quote(row.status),
+            json_quote(&row.effective),
+            json_quote(&row.reason),
+        ));
+    }
+    out.push('}');
+    let _ = fs::write(home().join("hotkey-status.json"), out);
+}
+
+/// Register every native binding from `hotkeys.json`, falling back to a free
+/// chord when the configured one is already taken. Returns the four HotKeys
+/// the event handler must match, in NATIVE_HOTKEY_ACTIONS order.
+fn register_native_hotkeys(
+    manager: Option<&GlobalHotKeyManager>,
+    text: &str,
+    no_hotkey: bool,
+    toggle_override: Option<String>,
+) -> [HotKey; 4] {
+    let mut chosen = Vec::with_capacity(4);
+    let mut rows = Vec::with_capacity(4);
+    for (action, default_chord, fallback_chord) in NATIVE_HOTKEY_ACTIONS {
+        let mut configured = configured_chord(text, action).unwrap_or_else(|| default_chord.to_string());
+        if action == "toggle" {
+            if let Some(ref override_chord) = toggle_override {
+                configured = override_chord.clone();
+            }
+        }
+        let mut hotkey = parse_hotkey(&configured)
+            .or_else(|| parse_hotkey(default_chord))
+            .unwrap_or_else(|| HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space));
+        let mut status = "ok";
+        let mut effective = configured.clone();
+        let mut reason = String::new();
+        if no_hotkey || manager.is_none() {
+            status = "disabled";
+        } else if let Some(manager) = manager {
+            match manager.register(hotkey) {
+                Ok(()) => {}
+                Err(HotkeyError::AlreadyRegistered(_)) => {
+                    status = "busy";
+                    reason = "already registered".to_string();
+                    if let Some(fallback) = parse_hotkey(fallback_chord) {
+                        if manager.register(fallback).is_ok() {
+                            status = "fallback";
+                            effective = fallback_chord.to_string();
+                            hotkey = fallback;
+                        }
+                    }
+                }
+                Err(error) => {
+                    status = "invalid";
+                    reason = error.to_string();
+                }
+            }
+        }
+        rows.push(HotkeyStatusRow {
+            action,
+            chord: configured,
+            status,
+            effective,
+            reason,
+        });
+        chosen.push(hotkey);
+    }
+    write_hotkey_status(&rows);
+    [
+        chosen[0],
+        chosen[1],
+        chosen[2],
+        chosen[3],
+    ]
+}
+
 /// Parse the same `ctrl+alt+space` chords the Python side writes to hotkeys.json.
 fn parse_hotkey(value: &str) -> Option<HotKey> {
     let mut mods = Modifiers::empty();
@@ -1196,23 +1335,16 @@ fn main() -> wry::Result<()> {
     let proxy = event_loop.create_proxy();
 
     // Global hotkeys: the manager must be created on the event-loop thread.
-    // Ctrl+Alt+Space = show/hide, Ctrl+Alt+P = compact quick palette,
-    // Ctrl+Alt+S = capture the virtual screen into ~/.autofind/screenshots.
+    // All four bindings come from hotkeys.json (saved by /api/hotkeys), with
+    // the old CLI --hotkey still overriding only the show/hide chord.
     let hotkeys_manager = GlobalHotKeyManager::new().ok();
-    let hotkey_toggle = env::var("AUTOFIND_HOTKEY").ok()
-        .and_then(|value| parse_hotkey(&value))
-        .unwrap_or_else(|| HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space));
-    let hotkey_palette = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyP);
-    let hotkey_shot = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyS);
-    let hotkey_top = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::KeyT);
-    if let Some(manager) = &hotkeys_manager {
-        if !env_flag("AUTOFIND_NO_HOTKEY") {
-            let _ = manager.register(hotkey_toggle);
-            let _ = manager.register(hotkey_palette);
-            let _ = manager.register(hotkey_shot);
-            let _ = manager.register(hotkey_top);
-        }
-    }
+    let hotkeys_text = fs::read_to_string(home().join("hotkeys.json")).unwrap_or_default();
+    let [hotkey_toggle, hotkey_palette, hotkey_shot, hotkey_top] = register_native_hotkeys(
+        hotkeys_manager.as_ref(),
+        &hotkeys_text,
+        env_flag("AUTOFIND_NO_HOTKEY"),
+        env::var("AUTOFIND_HOTKEY").ok(),
+    );
     let hotkey_proxy = proxy.clone();
     let toggle_id = hotkey_toggle.id();
     let palette_id = hotkey_palette.id();
@@ -1807,6 +1939,43 @@ fn main() -> wry::Result<()> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn configured_chord_reads_the_first_native_binding() {
+        let text = r#"{
+  "toggle": ["ctrl+alt+space"],
+  "palette": ["ctrl+alt+p", "ctrl+alt+shift+p"],
+  "screenshot": [],
+  "always_on_top": ["ctrl+alt+t"]
+}"#;
+        assert_eq!(configured_chord(text, "toggle").as_deref(), Some("ctrl+alt+space"));
+        assert_eq!(configured_chord(text, "palette").as_deref(), Some("ctrl+alt+p"));
+        assert_eq!(configured_chord(text, "screenshot").as_deref(), None);
+        assert_eq!(configured_chord(text, "missing").as_deref(), None);
+    }
+
+    #[test]
+    fn hotkey_status_escapes_reasons() {
+        let row = HotkeyStatusRow {
+            action: "toggle",
+            chord: "ctrl+alt+space".into(),
+            status: "busy",
+            effective: "ctrl+alt+shift+space".into(),
+            reason: "quoted \"text\"\\".into(),
+        };
+        let mut out = String::from("{");
+        out.push_str(&format!(
+            "{}:{{\"chord\":{},\"status\":{},\"effective\":{},\"reason\":{}}}",
+            json_quote(row.action),
+            json_quote(&row.chord),
+            json_quote(row.status),
+            json_quote(&row.effective),
+            json_quote(&row.reason),
+        ));
+        out.push('}');
+        assert!(out.contains("\\\"text\\\""));
+        assert!(out.contains("\\\\"));
+    }
 
     #[test]
     fn embedded_tray_icon_loads_without_relative_paths() {

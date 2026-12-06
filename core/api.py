@@ -73,6 +73,7 @@ from .hotkeys import (
 from .hotkeys import (
     coerce_hotkeys,
     read_hotkeys,
+    read_native_status,
     save_hotkeys,
 )
 from .hotkeys import (
@@ -1426,10 +1427,12 @@ class Handler(BaseHTTPRequestHandler):
     # --------------------------------------------------------------- hotkeys
 
     def _hotkeys(self) -> None:
+        hotkeys = read_hotkeys(self.config.home)
         self._json({
-            "hotkeys": read_hotkeys(self.config.home),
+            "hotkeys": hotkeys,
             "defaults": HOTKEY_DEFAULTS,
-            "conflicts": hotkey_conflicts(read_hotkeys(self.config.home)),
+            "conflicts": hotkey_conflicts(hotkeys),
+            "native_status": read_native_status(self.config.home),
         })
 
     def _set_hotkeys(self, payload: dict) -> None:
@@ -1438,6 +1441,7 @@ class Handler(BaseHTTPRequestHandler):
             "hotkeys": hotkeys,
             "defaults": HOTKEY_DEFAULTS,
             "conflicts": hotkey_conflicts(hotkeys),
+            "native_status": read_native_status(self.config.home),
         })
 
     # ----------------------------------------------------------------- audit
