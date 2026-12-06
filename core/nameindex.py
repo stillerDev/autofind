@@ -133,6 +133,7 @@ class NameIndex:
         "_names_view",
         "_name_order",
         "_newest_order",
+        "_newest_times",
         "_paths_view",
         "alpha_positions",
         "alpha_starts",
@@ -179,6 +180,7 @@ class NameIndex:
         self._names_view = None
         self._name_order = None
         self._newest_order = None
+        self._newest_times = None
         self._lowered_view = None
         self._paths_view = None
         self._kinds_view = None
@@ -379,6 +381,7 @@ class NameIndex:
         index._names_view = None
         index._name_order = None
         index._newest_order = None
+        index._newest_times = None
         index._lowered_view = None
         index._paths_view = None
         index._kinds_view = None
@@ -478,6 +481,14 @@ class NameIndex:
                 "I", sorted(range(len(self)), key=lambda i: (-self.mtimes[i], paths[i]))
             )
         return self._newest_order
+
+    @property
+    def newest_times(self) -> np.ndarray:
+        """Modification times aligned with ``newest_order`` for range queries."""
+        if self._newest_times is None:
+            positions = np.frombuffer(self.newest_order, dtype=np.uint32)
+            self._newest_times = self.mtimes[positions]
+        return self._newest_times
 
     @property
     def kinds(self) -> list[str]:

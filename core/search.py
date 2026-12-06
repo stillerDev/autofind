@@ -561,6 +561,46 @@ def _listing(
         keep is not None and sort in ("name", "newest")
         and _simple_index_filters(parsed)
     ):
+        only_date_bounds = (
+            sort == "newest"
+            and path_scope is None
+            and not parsed.exts and not parsed.not_exts
+            and not parsed.kinds and not parsed.not_kinds
+            and parsed.size is None
+            and (parsed.modified is not None or since is not None)
+        )
+        if only_date_bounds:
+            low = parsed.modified.low if parsed.modified is not None else None
+            high = parsed.modified.high if parsed.modified is not None else None
+            if since is not None:
+                low = since if low is None else max(low, since)
+            times = index.newest_times
+            start = 0
+            end = len(times)
+            if high is not None:
+                left, right = 0, end
+                while left < right:
+                    middle = (left + right) // 2
+                    if times[middle] > high:
+                        left = middle + 1
+                    else:
+                        right = middle
+                start = left
+            if low is not None:
+                left, right = start, end
+                while left < right:
+                    middle = (left + right) // 2
+                    if times[middle] >= low:
+                        left = middle + 1
+                    else:
+                        right = middle
+                end = left
+            positions = np.frombuffer(index.newest_order, dtype=np.uint32)[start:end]
+            selected = positions[:max(0, keep)].tolist()
+            return _listing_hits_for_positions(
+                store, index, selected, len(positions)
+            ), _index_facets(index, positions)
+
         matched = np.ones(len(index), dtype=bool)
         if parsed.exts:
             matched[:] = False
@@ -1239,10 +1279,15 @@ def search_page(
     if group and hits:
         window = _grouping_window(offset, limit, total)
         prefix, tail = hits[:window], hits[window:]
-        # One batched hash lookup for the window: without it two byte-identical
-        # copies of the same file occupy two rows in every result list.
+        # Copies can only collapse when their names also match. Avoid a DB
+        # lookup for the common case where every visible result has a unique
+        # name; when names repeat, hash just those candidates.
+        repeated_names = Counter(hit.name.lower() for hit in prefix)
+        copy_candidates = [
+            hit.file_id for hit in prefix if repeated_names[hit.name.lower()] > 1
+        ]
         grouped = group_hits(
-            prefix, hashes=store.sha256_for(hit.file_id for hit in prefix)
+            prefix, hashes=store.sha256_for(copy_candidates)
         )
         collapsed = sum(item.size - 1 for item in grouped)
         hits = []
