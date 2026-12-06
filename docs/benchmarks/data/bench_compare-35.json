@@ -1,0 +1,434 @@
+{
+  "date": "2026-12-07 01:21:21",
+  "machine": "DESKTOP-368",
+  "dataset": "synthetic-10001-full",
+  "kensaku_git_sha": "9619248b8edb8a083c074f57657736693258c724",
+  "autofind_git_sha": "fd1d606dc969f524a140321f9466326f10fd5342",
+  "autofind_index_files": null,
+  "kensaku_index_files": null,
+  "axes": [
+    {
+      "query": "авторизация",
+      "af_median": 0.2995000031660311,
+      "af_p95": 0.4111799971724394,
+      "ks_median": 8.71210000332212,
+      "ks_p95": 27.40759999942383,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "бюджет",
+      "af_median": 0.3456999984337017,
+      "af_p95": 0.3983499947935343,
+      "ks_median": 7.440800000040326,
+      "ks_p95": 30.508909999480235,
+      "overlap": 0.6666666666666666,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "Проект",
+      "af_median": 0.2778999987640418,
+      "af_p95": 0.3586399980122223,
+      "ks_median": 7.310799999686424,
+      "ks_p95": 31.226899998000587,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "invoice",
+      "af_median": 0.16319999849656597,
+      "af_p95": 0.28578999699675467,
+      "ks_median": 23.25399999972433,
+      "ks_p95": 32.996899996942375,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "config",
+      "af_median": 0.2865999995265156,
+      "af_p95": 0.4304699992644599,
+      "ks_median": 8.440199999313336,
+      "ks_p95": 30.987620002269978,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "README",
+      "af_median": 0.3091000035055913,
+      "af_p95": 0.417099997139303,
+      "ks_median": 8.082200001808815,
+      "ks_p95": 31.583639996824786,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "auth",
+      "af_median": 0.2482999989297241,
+      "af_p95": 0.38173000575625327,
+      "ks_median": 6.667200002993923,
+      "ks_p95": 31.06740999937756,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "def search",
+      "af_median": 0.20729999960167333,
+      "af_p95": 0.4305499998736194,
+      "ks_median": 8.901500004867557,
+      "ks_p95": 31.99519000190776,
+      "overlap": 0.25,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "static-e5",
+      "af_median": 0.24419999681413174,
+      "af_p95": 0.4031800039228982,
+      "ks_median": 9.422499999345746,
+      "ks_p95": 29.007299998193044,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "numpy",
+      "af_median": 0.3397999971639365,
+      "af_p95": 0.45113999731256627,
+      "ks_median": 10.005699994508177,
+      "ks_p95": 25.862039998901302,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "kensaku",
+      "af_median": 0.27379999664844945,
+      "af_p95": 0.36630999602493824,
+      "ks_median": 7.038899995677639,
+      "ks_p95": 27.74494000041158,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "пароль",
+      "af_median": 0.2582000015536323,
+      "af_p95": 0.3685899973788764,
+      "ks_median": 8.20699999894714,
+      "ks_p95": 31.45493999691098,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "скриншот",
+      "af_median": 0.3031999949598685,
+      "af_p95": 0.40796000248519687,
+      "ks_median": 6.9528000021819025,
+      "ks_p95": 25.550739995378535,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "report 2026",
+      "af_median": 0.2596000049379654,
+      "af_p95": 0.4518000008829402,
+      "ks_median": 7.553499999630731,
+      "ks_p95": 28.65314000155194,
+      "overlap": 0.2,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "test",
+      "af_median": 0.23409999994328246,
+      "af_p95": 0.3536499978508799,
+      "ks_median": 10.019699999247678,
+      "ks_p95": 32.14497999724699,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "main",
+      "af_median": 0.29039999935775995,
+      "af_p95": 0.3857399991829878,
+      "ks_median": 8.150100002239924,
+      "ks_p95": 31.682470004307106,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "index",
+      "af_median": 0.3175000019837171,
+      "af_p95": 0.4020199958176816,
+      "ks_median": 9.603500002413057,
+      "ks_p95": 31.84121000012965,
+      "overlap": 1.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "watcher",
+      "af_median": 0.24750000011408702,
+      "af_p95": 0.3668299985292833,
+      "ks_median": 8.014200000616256,
+      "ks_p95": 31.120849999570055,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "OCR",
+      "af_median": 0.2610000010463409,
+      "af_p95": 0.3638299982412717,
+      "ks_median": 6.622900000365917,
+      "ks_p95": 29.07231999706709,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "договор",
+      "af_median": 0.3026000049430877,
+      "af_p95": 0.37689999880967656,
+      "ks_median": 8.431399997789413,
+      "ks_p95": 29.229349996603553,
+      "overlap": 1.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "function",
+      "af_median": 0.2808999997796491,
+      "af_p95": 0.38425000166171225,
+      "ks_median": 9.475399994698819,
+      "ks_p95": 31.112840004061578,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "import sqlite3",
+      "af_median": 0.16859999595908448,
+      "af_p95": 0.3199799975845961,
+      "ks_median": 8.079500003077555,
+      "ks_p95": 27.90792000087094,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "class User",
+      "af_median": 0.2936999953817576,
+      "af_p95": 0.4675299991504288,
+      "ks_median": 7.590900000650436,
+      "ks_p95": 23.409660002653254,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "TODO",
+      "af_median": 0.2849000011337921,
+      "af_p95": 0.40051000250969065,
+      "ks_median": 8.032199999433942,
+      "ks_p95": 30.200260001583953,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "JSON API",
+      "af_median": 0.2643999978317879,
+      "af_p95": 0.5202800020924767,
+      "ks_median": 7.917099996120669,
+      "ks_p95": 31.70297999822651,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "python",
+      "af_median": 0.32479999936185777,
+      "af_p95": 0.5274099981761537,
+      "ks_median": 7.58539999515051,
+      "ks_p95": 29.341679997742173,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "Windows",
+      "af_median": 0.26819999766303226,
+      "af_p95": 0.39422000336344354,
+      "ks_median": 8.055300000705756,
+      "ks_p95": 31.49075999899651,
+      "overlap": 1.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "2026",
+      "af_median": 0.30920000426704064,
+      "af_p95": 0.42130999790970225,
+      "ks_median": 17.788800003472716,
+      "ks_p95": 31.841939999139868,
+      "overlap": 0.4,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "сметы на март",
+      "af_median": 0.23409999994328246,
+      "af_p95": 0.37318000395316614,
+      "ks_median": 7.9740000001038425,
+      "ks_p95": 31.951629999821304,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "中文数据",
+      "af_median": 0.32469999860040843,
+      "af_p95": 0.573119999899063,
+      "ks_median": 7.316700000956189,
+      "ks_p95": 24.3222799981595,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "ext:py",
+      "af_median": 0.32750000536907464,
+      "af_p95": 0.41998999877250737,
+      "ks_median": 5.6460999985574745,
+      "ks_p95": 26.45550999804982,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "ext:md",
+      "af_median": 0.1947999990079552,
+      "af_p95": 0.40248000150313595,
+      "ks_median": 5.682200004230253,
+      "ks_p95": 29.133599999477156,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "path:Downloads",
+      "af_median": 0.3224000029149465,
+      "af_p95": 0.40477999864378944,
+      "ks_median": 13.41839999804506,
+      "ks_p95": 23.238439998385726,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "since:iso",
+      "af_median": 0.28310000197961926,
+      "af_p95": 0.39430000470019866,
+      "ks_median": 0.8489000028930604,
+      "ks_p95": 25.088849994790507,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    },
+    {
+      "query": "sort:name",
+      "af_median": 0.323499996738974,
+      "af_p95": 0.4358499994850717,
+      "ks_median": 1.9127999985357746,
+      "ks_p95": 22.382209998613686,
+      "overlap": 0.0,
+      "af_total": null,
+      "ks_total": null
+    }
+  ],
+  "cold_cli_ms": {
+    "autofind": 350.5,
+    "autofind_local": 347.4,
+    "kensaku": 112.2
+  },
+  "rss_mib": {
+    "autofind": 75.5,
+    "kensaku": 31.7
+  },
+  "disk_bytes": {
+    "autofind": {
+      "index.db": 6713344,
+      "index.db-wal": 12392,
+      "index.db.nameidx": 1621,
+      "index.db.nameidx.e57b628e4d.bin": 3697227
+    },
+    "kensaku": {
+      ".managed.json": 1478,
+      ".tantivy-meta.lock": 0,
+      ".tantivy-writer.lock": 0,
+      "0ec608e237d942768677c30a2b27f111.fast": 970,
+      "0ec608e237d942768677c30a2b27f111.fieldnorm": 2693,
+      "0ec608e237d942768677c30a2b27f111.idx": 110894,
+      "0ec608e237d942768677c30a2b27f111.pos": 11837,
+      "0ec608e237d942768677c30a2b27f111.store": 37254,
+      "0ec608e237d942768677c30a2b27f111.term": 30029,
+      "1c9fa8ca3a7841ed83acc5fd388497ca.fast": 970,
+      "1c9fa8ca3a7841ed83acc5fd388497ca.fieldnorm": 2693,
+      "1c9fa8ca3a7841ed83acc5fd388497ca.idx": 115822,
+      "1c9fa8ca3a7841ed83acc5fd388497ca.pos": 12368,
+      "1c9fa8ca3a7841ed83acc5fd388497ca.store": 37600,
+      "1c9fa8ca3a7841ed83acc5fd388497ca.term": 30596,
+      "2ed46ecb17c447cebcb8e1574ad099ef.fast": 970,
+      "2ed46ecb17c447cebcb8e1574ad099ef.fieldnorm": 2693,
+      "2ed46ecb17c447cebcb8e1574ad099ef.idx": 118625,
+      "2ed46ecb17c447cebcb8e1574ad099ef.pos": 13532,
+      "2ed46ecb17c447cebcb8e1574ad099ef.store": 37052,
+      "2ed46ecb17c447cebcb8e1574ad099ef.term": 30420,
+      "53cd4a07f6b94fc596fbdafacbed70d4.fast": 611,
+      "53cd4a07f6b94fc596fbdafacbed70d4.fieldnorm": 1498,
+      "53cd4a07f6b94fc596fbdafacbed70d4.idx": 62061,
+      "53cd4a07f6b94fc596fbdafacbed70d4.pos": 6840,
+      "53cd4a07f6b94fc596fbdafacbed70d4.store": 18583,
+      "53cd4a07f6b94fc596fbdafacbed70d4.term": 19943,
+      "7e28b199bc2e424f8bbebca2956f2b83.fast": 970,
+      "7e28b199bc2e424f8bbebca2956f2b83.fieldnorm": 2692,
+      "7e28b199bc2e424f8bbebca2956f2b83.idx": 112997,
+      "7e28b199bc2e424f8bbebca2956f2b83.pos": 11638,
+      "7e28b199bc2e424f8bbebca2956f2b83.store": 37907,
+      "7e28b199bc2e424f8bbebca2956f2b83.term": 29846,
+      "913bcb7f3fb845eda2267e614a535d65.fast": 12981,
+      "913bcb7f3fb845eda2267e614a535d65.fieldnorm": 38533,
+      "913bcb7f3fb845eda2267e614a535d65.idx": 1055289,
+      "913bcb7f3fb845eda2267e614a535d65.pos": 135687,
+      "913bcb7f3fb845eda2267e614a535d65.store": 573514,
+      "913bcb7f3fb845eda2267e614a535d65.term": 133288,
+      "content.schema": 1,
+      "meta.json": 2657,
+      "metadata.db": 3735552,
+      "metadata.db-shm": 32768,
+      "metadata.db-wal": 3905792
+    }
+  },
+  "indexing": {},
+  "overlap_mean": 0.12904761904761905,
+  "content_docs": {
+    "autofind": 10001,
+    "kensaku": 10001
+  },
+  "first_query_ms": {
+    "autofind": 0.5263999992166646,
+    "kensaku": 8.871500001987442
+  }
+}

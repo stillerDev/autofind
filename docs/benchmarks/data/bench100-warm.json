@@ -1,0 +1,954 @@
+{
+  "date": "2026-12-07 01:17:16",
+  "machine": "DESKTOP-368",
+  "platform": "Windows-11-10.0.26200-SP0",
+  "dataset": "synthetic-10001-full",
+  "autofind_git_sha": "fd1d606dc969f524a140321f9466326f10fd5342",
+  "kensaku_git_sha": "9619248b8edb8a083c074f57657736693258c724",
+  "cache_mode": "warm",
+  "repeat": 7,
+  "limit": 12,
+  "tests": 100,
+  "autofind_wins": 100,
+  "kensaku_wins": 0,
+  "median_ratio": 33.7,
+  "groups": {
+    "Latin terms": {
+      "queries": 25,
+      "autofind_median_ms": 0.28,
+      "kensaku_median_ms": 9.56,
+      "autofind_wins": 25,
+      "kensaku_wins": 0
+    },
+    "Cyrillic terms": {
+      "queries": 20,
+      "autofind_median_ms": 0.27,
+      "kensaku_median_ms": 7.82,
+      "autofind_wins": 20,
+      "kensaku_wins": 0
+    },
+    "Phrases": {
+      "queries": 20,
+      "autofind_median_ms": 0.23,
+      "kensaku_median_ms": 8.05,
+      "autofind_wins": 20,
+      "kensaku_wins": 0
+    },
+    "Query operators": {
+      "queries": 15,
+      "autofind_median_ms": 0.28,
+      "kensaku_median_ms": 4.23,
+      "autofind_wins": 15,
+      "kensaku_wins": 0
+    },
+    "Mixed and edge cases": {
+      "queries": 20,
+      "autofind_median_ms": 0.28,
+      "kensaku_median_ms": 8.41,
+      "autofind_wins": 20,
+      "kensaku_wins": 0
+    }
+  },
+  "rows": [
+    {
+      "n": 1,
+      "query": "auth",
+      "af_ms": 0.19,
+      "ks_ms": 6.58,
+      "winner": "autofind",
+      "label": "AutoFind 34.7×",
+      "ratio": 34.7
+    },
+    {
+      "n": 2,
+      "query": "config",
+      "af_ms": 0.29,
+      "ks_ms": 23.42,
+      "winner": "autofind",
+      "label": "AutoFind 80.9×",
+      "ratio": 80.9
+    },
+    {
+      "n": 3,
+      "query": "invoice",
+      "af_ms": 0.26,
+      "ks_ms": 30.62,
+      "winner": "autofind",
+      "label": "AutoFind 118.0×",
+      "ratio": 118.0
+    },
+    {
+      "n": 4,
+      "query": "report",
+      "af_ms": 0.31,
+      "ks_ms": 7.9,
+      "winner": "autofind",
+      "label": "AutoFind 25.5×",
+      "ratio": 25.5
+    },
+    {
+      "n": 5,
+      "query": "readme",
+      "af_ms": 0.28,
+      "ks_ms": 8.44,
+      "winner": "autofind",
+      "label": "AutoFind 30.2×",
+      "ratio": 30.2
+    },
+    {
+      "n": 6,
+      "query": "python",
+      "af_ms": 0.31,
+      "ks_ms": 16.19,
+      "winner": "autofind",
+      "label": "AutoFind 52.3×",
+      "ratio": 52.3
+    },
+    {
+      "n": 7,
+      "query": "javascript",
+      "af_ms": 0.18,
+      "ks_ms": 7.0,
+      "winner": "autofind",
+      "label": "AutoFind 39.4×",
+      "ratio": 39.4
+    },
+    {
+      "n": 8,
+      "query": "sqlite",
+      "af_ms": 0.16,
+      "ks_ms": 6.64,
+      "winner": "autofind",
+      "label": "AutoFind 40.3×",
+      "ratio": 40.3
+    },
+    {
+      "n": 9,
+      "query": "browser",
+      "af_ms": 0.29,
+      "ks_ms": 7.76,
+      "winner": "autofind",
+      "label": "AutoFind 27.0×",
+      "ratio": 27.0
+    },
+    {
+      "n": 10,
+      "query": "windows",
+      "af_ms": 0.3,
+      "ks_ms": 9.91,
+      "winner": "autofind",
+      "label": "AutoFind 32.7×",
+      "ratio": 32.7
+    },
+    {
+      "n": 11,
+      "query": "linux",
+      "af_ms": 0.27,
+      "ks_ms": 10.24,
+      "winner": "autofind",
+      "label": "AutoFind 37.8×",
+      "ratio": 37.8
+    },
+    {
+      "n": 12,
+      "query": "docker",
+      "af_ms": 0.28,
+      "ks_ms": 8.39,
+      "winner": "autofind",
+      "label": "AutoFind 30.3×",
+      "ratio": 30.3
+    },
+    {
+      "n": 13,
+      "query": "github",
+      "af_ms": 0.31,
+      "ks_ms": 31.55,
+      "winner": "autofind",
+      "label": "AutoFind 101.2×",
+      "ratio": 101.2
+    },
+    {
+      "n": 14,
+      "query": "october",
+      "af_ms": 0.24,
+      "ks_ms": 7.23,
+      "winner": "autofind",
+      "label": "AutoFind 30.1×",
+      "ratio": 30.1
+    },
+    {
+      "n": 15,
+      "query": "summary",
+      "af_ms": 0.28,
+      "ks_ms": 6.66,
+      "winner": "autofind",
+      "label": "AutoFind 23.7×",
+      "ratio": 23.7
+    },
+    {
+      "n": 16,
+      "query": "budget",
+      "af_ms": 0.32,
+      "ks_ms": 24.51,
+      "winner": "autofind",
+      "label": "AutoFind 76.9×",
+      "ratio": 76.9
+    },
+    {
+      "n": 17,
+      "query": "contract",
+      "af_ms": 0.19,
+      "ks_ms": 23.81,
+      "winner": "autofind",
+      "label": "AutoFind 124.9×",
+      "ratio": 124.9
+    },
+    {
+      "n": 18,
+      "query": "design",
+      "af_ms": 0.29,
+      "ks_ms": 23.4,
+      "winner": "autofind",
+      "label": "AutoFind 79.7×",
+      "ratio": 79.7
+    },
+    {
+      "n": 19,
+      "query": "image",
+      "af_ms": 0.3,
+      "ks_ms": 23.55,
+      "winner": "autofind",
+      "label": "AutoFind 79.4×",
+      "ratio": 79.4
+    },
+    {
+      "n": 20,
+      "query": "screenshot",
+      "af_ms": 0.27,
+      "ks_ms": 23.25,
+      "winner": "autofind",
+      "label": "AutoFind 86.1×",
+      "ratio": 86.1
+    },
+    {
+      "n": 21,
+      "query": "search",
+      "af_ms": 0.28,
+      "ks_ms": 9.56,
+      "winner": "autofind",
+      "label": "AutoFind 33.8×",
+      "ratio": 33.8
+    },
+    {
+      "n": 22,
+      "query": "index",
+      "af_ms": 0.35,
+      "ks_ms": 9.52,
+      "winner": "autofind",
+      "label": "AutoFind 26.9×",
+      "ratio": 26.9
+    },
+    {
+      "n": 23,
+      "query": "watcher",
+      "af_ms": 0.16,
+      "ks_ms": 7.86,
+      "winner": "autofind",
+      "label": "AutoFind 47.7×",
+      "ratio": 47.7
+    },
+    {
+      "n": 24,
+      "query": "vector",
+      "af_ms": 0.26,
+      "ks_ms": 7.36,
+      "winner": "autofind",
+      "label": "AutoFind 28.2×",
+      "ratio": 28.2
+    },
+    {
+      "n": 25,
+      "query": "benchmark",
+      "af_ms": 0.23,
+      "ks_ms": 22.92,
+      "winner": "autofind",
+      "label": "AutoFind 98.8×",
+      "ratio": 98.8
+    },
+    {
+      "n": 26,
+      "query": "авторизация",
+      "af_ms": 0.28,
+      "ks_ms": 30.18,
+      "winner": "autofind",
+      "label": "AutoFind 109.2×",
+      "ratio": 109.2
+    },
+    {
+      "n": 27,
+      "query": "бюджет",
+      "af_ms": 0.19,
+      "ks_ms": 8.52,
+      "winner": "autofind",
+      "label": "AutoFind 46.0×",
+      "ratio": 46.0
+    },
+    {
+      "n": 28,
+      "query": "проект",
+      "af_ms": 0.31,
+      "ks_ms": 9.66,
+      "winner": "autofind",
+      "label": "AutoFind 31.4×",
+      "ratio": 31.4
+    },
+    {
+      "n": 29,
+      "query": "пароль",
+      "af_ms": 0.26,
+      "ks_ms": 7.58,
+      "winner": "autofind",
+      "label": "AutoFind 29.0×",
+      "ratio": 29.0
+    },
+    {
+      "n": 30,
+      "query": "скриншот",
+      "af_ms": 0.28,
+      "ks_ms": 23.88,
+      "winner": "autofind",
+      "label": "AutoFind 85.4×",
+      "ratio": 85.4
+    },
+    {
+      "n": 31,
+      "query": "договор",
+      "af_ms": 0.2,
+      "ks_ms": 19.0,
+      "winner": "autofind",
+      "label": "AutoFind 97.3×",
+      "ratio": 97.3
+    },
+    {
+      "n": 32,
+      "query": "смета",
+      "af_ms": 0.27,
+      "ks_ms": 7.15,
+      "winner": "autofind",
+      "label": "AutoFind 26.7×",
+      "ratio": 26.7
+    },
+    {
+      "n": 33,
+      "query": "март",
+      "af_ms": 0.17,
+      "ks_ms": 7.33,
+      "winner": "autofind",
+      "label": "AutoFind 42.1×",
+      "ratio": 42.1
+    },
+    {
+      "n": 34,
+      "query": "отчет",
+      "af_ms": 0.34,
+      "ks_ms": 7.73,
+      "winner": "autofind",
+      "label": "AutoFind 22.8×",
+      "ratio": 22.8
+    },
+    {
+      "n": 35,
+      "query": "аналитика",
+      "af_ms": 0.33,
+      "ks_ms": 6.59,
+      "winner": "autofind",
+      "label": "AutoFind 20.2×",
+      "ratio": 20.2
+    },
+    {
+      "n": 36,
+      "query": "база данных",
+      "af_ms": 0.32,
+      "ks_ms": 7.01,
+      "winner": "autofind",
+      "label": "AutoFind 21.7×",
+      "ratio": 21.7
+    },
+    {
+      "n": 37,
+      "query": "поиск",
+      "af_ms": 0.29,
+      "ks_ms": 25.14,
+      "winner": "autofind",
+      "label": "AutoFind 85.4×",
+      "ratio": 85.4
+    },
+    {
+      "n": 38,
+      "query": "индекс",
+      "af_ms": 0.34,
+      "ks_ms": 7.9,
+      "winner": "autofind",
+      "label": "AutoFind 23.3×",
+      "ratio": 23.3
+    },
+    {
+      "n": 39,
+      "query": "архив",
+      "af_ms": 0.26,
+      "ks_ms": 6.92,
+      "winner": "autofind",
+      "label": "AutoFind 26.8×",
+      "ratio": 26.8
+    },
+    {
+      "n": 40,
+      "query": "документ",
+      "af_ms": 0.18,
+      "ks_ms": 7.92,
+      "winner": "autofind",
+      "label": "AutoFind 43.0×",
+      "ratio": 43.0
+    },
+    {
+      "n": 41,
+      "query": "таблица",
+      "af_ms": 0.22,
+      "ks_ms": 7.29,
+      "winner": "autofind",
+      "label": "AutoFind 33.9×",
+      "ratio": 33.9
+    },
+    {
+      "n": 42,
+      "query": "заполнить",
+      "af_ms": 0.25,
+      "ks_ms": 7.41,
+      "winner": "autofind",
+      "label": "AutoFind 30.0×",
+      "ratio": 30.0
+    },
+    {
+      "n": 43,
+      "query": "ошибка",
+      "af_ms": 0.22,
+      "ks_ms": 28.77,
+      "winner": "autofind",
+      "label": "AutoFind 127.9×",
+      "ratio": 127.9
+    },
+    {
+      "n": 44,
+      "query": "доступ",
+      "af_ms": 0.2,
+      "ks_ms": 8.85,
+      "winner": "autofind",
+      "label": "AutoFind 43.9×",
+      "ratio": 43.9
+    },
+    {
+      "n": 45,
+      "query": "настройки",
+      "af_ms": 0.43,
+      "ks_ms": 7.21,
+      "winner": "autofind",
+      "label": "AutoFind 16.7×",
+      "ratio": 16.7
+    },
+    {
+      "n": 46,
+      "query": "def search",
+      "af_ms": 0.21,
+      "ks_ms": 15.93,
+      "winner": "autofind",
+      "label": "AutoFind 74.4×",
+      "ratio": 74.4
+    },
+    {
+      "n": 47,
+      "query": "class User",
+      "af_ms": 0.29,
+      "ks_ms": 6.58,
+      "winner": "autofind",
+      "label": "AutoFind 22.6×",
+      "ratio": 22.6
+    },
+    {
+      "n": 48,
+      "query": "import sqlite3",
+      "af_ms": 0.17,
+      "ks_ms": 8.05,
+      "winner": "autofind",
+      "label": "AutoFind 47.9×",
+      "ratio": 47.9
+    },
+    {
+      "n": 49,
+      "query": "JSON API",
+      "af_ms": 0.2,
+      "ks_ms": 8.04,
+      "winner": "autofind",
+      "label": "AutoFind 39.4×",
+      "ratio": 39.4
+    },
+    {
+      "n": 50,
+      "query": "REST endpoint",
+      "af_ms": 0.31,
+      "ks_ms": 7.43,
+      "winner": "autofind",
+      "label": "AutoFind 23.9×",
+      "ratio": 23.9
+    },
+    {
+      "n": 51,
+      "query": "report 2026",
+      "af_ms": 0.32,
+      "ks_ms": 8.71,
+      "winner": "autofind",
+      "label": "AutoFind 27.0×",
+      "ratio": 27.0
+    },
+    {
+      "n": 52,
+      "query": "test run",
+      "af_ms": 0.26,
+      "ks_ms": 6.48,
+      "winner": "autofind",
+      "label": "AutoFind 25.3×",
+      "ratio": 25.3
+    },
+    {
+      "n": 53,
+      "query": "code review",
+      "af_ms": 0.34,
+      "ks_ms": 19.99,
+      "winner": "autofind",
+      "label": "AutoFind 58.7×",
+      "ratio": 58.7
+    },
+    {
+      "n": 54,
+      "query": "unit test",
+      "af_ms": 0.18,
+      "ks_ms": 29.82,
+      "winner": "autofind",
+      "label": "AutoFind 168.1×",
+      "ratio": 168.1
+    },
+    {
+      "n": 55,
+      "query": "token auth",
+      "af_ms": 0.22,
+      "ks_ms": 7.39,
+      "winner": "autofind",
+      "label": "AutoFind 33.7×",
+      "ratio": 33.7
+    },
+    {
+      "n": 56,
+      "query": "user profile",
+      "af_ms": 0.31,
+      "ks_ms": 8.45,
+      "winner": "autofind",
+      "label": "AutoFind 27.5×",
+      "ratio": 27.5
+    },
+    {
+      "n": 57,
+      "query": "data export",
+      "af_ms": 0.35,
+      "ks_ms": 6.45,
+      "winner": "autofind",
+      "label": "AutoFind 18.6×",
+      "ratio": 18.6
+    },
+    {
+      "n": 58,
+      "query": "file index",
+      "af_ms": 0.25,
+      "ks_ms": 7.1,
+      "winner": "autofind",
+      "label": "AutoFind 28.2×",
+      "ratio": 28.2
+    },
+    {
+      "n": 59,
+      "query": "OCR text",
+      "af_ms": 0.23,
+      "ks_ms": 7.31,
+      "winner": "autofind",
+      "label": "AutoFind 32.3×",
+      "ratio": 32.3
+    },
+    {
+      "n": 60,
+      "query": "semantic search",
+      "af_ms": 0.26,
+      "ks_ms": 8.06,
+      "winner": "autofind",
+      "label": "AutoFind 30.6×",
+      "ratio": 30.6
+    },
+    {
+      "n": 61,
+      "query": "quick filter",
+      "af_ms": 0.23,
+      "ks_ms": 11.12,
+      "winner": "autofind",
+      "label": "AutoFind 47.5×",
+      "ratio": 47.5
+    },
+    {
+      "n": 62,
+      "query": "dark theme",
+      "af_ms": 0.23,
+      "ks_ms": 20.58,
+      "winner": "autofind",
+      "label": "AutoFind 88.4×",
+      "ratio": 88.4
+    },
+    {
+      "n": 63,
+      "query": "window mode",
+      "af_ms": 0.18,
+      "ks_ms": 6.95,
+      "winner": "autofind",
+      "label": "AutoFind 37.9×",
+      "ratio": 37.9
+    },
+    {
+      "n": 64,
+      "query": "hotkey change",
+      "af_ms": 0.2,
+      "ks_ms": 8.56,
+      "winner": "autofind",
+      "label": "AutoFind 42.5×",
+      "ratio": 42.5
+    },
+    {
+      "n": 65,
+      "query": "release notes",
+      "af_ms": 0.2,
+      "ks_ms": 21.28,
+      "winner": "autofind",
+      "label": "AutoFind 105.2×",
+      "ratio": 105.2
+    },
+    {
+      "n": 66,
+      "query": "ext:py",
+      "af_ms": 0.31,
+      "ks_ms": 6.09,
+      "winner": "autofind",
+      "label": "AutoFind 19.8×",
+      "ratio": 19.8
+    },
+    {
+      "n": 67,
+      "query": "ext:md",
+      "af_ms": 0.31,
+      "ks_ms": 5.57,
+      "winner": "autofind",
+      "label": "AutoFind 18.2×",
+      "ratio": 18.2
+    },
+    {
+      "n": 68,
+      "query": "ext:json",
+      "af_ms": 0.29,
+      "ks_ms": 6.34,
+      "winner": "autofind",
+      "label": "AutoFind 22.1×",
+      "ratio": 22.1
+    },
+    {
+      "n": 69,
+      "query": "ext:txt",
+      "af_ms": 0.2,
+      "ks_ms": 4.23,
+      "winner": "autofind",
+      "label": "AutoFind 21.5×",
+      "ratio": 21.5
+    },
+    {
+      "n": 70,
+      "query": "ext:png",
+      "af_ms": 0.36,
+      "ks_ms": 0.79,
+      "winner": "autofind",
+      "label": "AutoFind 2.2×",
+      "ratio": 2.2
+    },
+    {
+      "n": 71,
+      "query": "ext:rs",
+      "af_ms": 0.23,
+      "ks_ms": 14.72,
+      "winner": "autofind",
+      "label": "AutoFind 63.1×",
+      "ratio": 63.1
+    },
+    {
+      "n": 72,
+      "query": "ext:html",
+      "af_ms": 0.29,
+      "ks_ms": 0.71,
+      "winner": "autofind",
+      "label": "AutoFind 2.5×",
+      "ratio": 2.5
+    },
+    {
+      "n": 73,
+      "query": "ext:exe",
+      "af_ms": 0.23,
+      "ks_ms": 15.44,
+      "winner": "autofind",
+      "label": "AutoFind 66.3×",
+      "ratio": 66.3
+    },
+    {
+      "n": 74,
+      "query": "path:Downloads",
+      "af_ms": 0.29,
+      "ks_ms": 1.28,
+      "winner": "autofind",
+      "label": "AutoFind 4.5×",
+      "ratio": 4.5
+    },
+    {
+      "n": 75,
+      "query": "path:Documents",
+      "af_ms": 0.29,
+      "ks_ms": 15.04,
+      "winner": "autofind",
+      "label": "AutoFind 51.8×",
+      "ratio": 51.8
+    },
+    {
+      "n": 76,
+      "query": "path:Desktop",
+      "af_ms": 0.28,
+      "ks_ms": 12.78,
+      "winner": "autofind",
+      "label": "AutoFind 45.9×",
+      "ratio": 45.9
+    },
+    {
+      "n": 77,
+      "query": "since:7d",
+      "af_ms": 0.25,
+      "ks_ms": 0.8,
+      "winner": "autofind",
+      "label": "AutoFind 3.2×",
+      "ratio": 3.2
+    },
+    {
+      "n": 78,
+      "query": "since:30d",
+      "af_ms": 0.18,
+      "ks_ms": 0.93,
+      "winner": "autofind",
+      "label": "AutoFind 5.3×",
+      "ratio": 5.3
+    },
+    {
+      "n": 79,
+      "query": "since:1h",
+      "af_ms": 0.25,
+      "ks_ms": 0.74,
+      "winner": "autofind",
+      "label": "AutoFind 2.9×",
+      "ratio": 2.9
+    },
+    {
+      "n": 80,
+      "query": "sort:name",
+      "af_ms": 0.28,
+      "ks_ms": 2.51,
+      "winner": "autofind",
+      "label": "AutoFind 9.1×",
+      "ratio": 9.1
+    },
+    {
+      "n": 81,
+      "query": "static-e5",
+      "af_ms": 0.32,
+      "ks_ms": 28.44,
+      "winner": "autofind",
+      "label": "AutoFind 89.4×",
+      "ratio": 89.4
+    },
+    {
+      "n": 82,
+      "query": "numpy",
+      "af_ms": 0.33,
+      "ks_ms": 8.27,
+      "winner": "autofind",
+      "label": "AutoFind 25.3×",
+      "ratio": 25.3
+    },
+    {
+      "n": 83,
+      "query": "kensaku",
+      "af_ms": 0.34,
+      "ks_ms": 7.12,
+      "winner": "autofind",
+      "label": "AutoFind 21.2×",
+      "ratio": 21.2
+    },
+    {
+      "n": 84,
+      "query": "autofind",
+      "af_ms": 0.3,
+      "ks_ms": 8.55,
+      "winner": "autofind",
+      "label": "AutoFind 28.1×",
+      "ratio": 28.1
+    },
+    {
+      "n": 85,
+      "query": "2026",
+      "af_ms": 0.28,
+      "ks_ms": 8.92,
+      "winner": "autofind",
+      "label": "AutoFind 32.2×",
+      "ratio": 32.2
+    },
+    {
+      "n": 86,
+      "query": "12345",
+      "af_ms": 0.32,
+      "ks_ms": 23.81,
+      "winner": "autofind",
+      "label": "AutoFind 73.5×",
+      "ratio": 73.5
+    },
+    {
+      "n": 87,
+      "query": "API v2",
+      "af_ms": 0.33,
+      "ks_ms": 6.65,
+      "winner": "autofind",
+      "label": "AutoFind 20.4×",
+      "ratio": 20.4
+    },
+    {
+      "n": 88,
+      "query": "TODO",
+      "af_ms": 0.26,
+      "ks_ms": 8.61,
+      "winner": "autofind",
+      "label": "AutoFind 33.6×",
+      "ratio": 33.6
+    },
+    {
+      "n": 89,
+      "query": "FIXME",
+      "af_ms": 0.2,
+      "ks_ms": 7.75,
+      "winner": "autofind",
+      "label": "AutoFind 37.9×",
+      "ratio": 37.9
+    },
+    {
+      "n": 90,
+      "query": "WIP",
+      "af_ms": 0.2,
+      "ks_ms": 6.92,
+      "winner": "autofind",
+      "label": "AutoFind 34.9×",
+      "ratio": 34.9
+    },
+    {
+      "n": 91,
+      "query": "中文数据",
+      "af_ms": 0.31,
+      "ks_ms": 7.33,
+      "winner": "autofind",
+      "label": "AutoFind 23.3×",
+      "ratio": 23.3
+    },
+    {
+      "n": 92,
+      "query": "日本語",
+      "af_ms": 0.25,
+      "ks_ms": 7.76,
+      "winner": "autofind",
+      "label": "AutoFind 30.9×",
+      "ratio": 30.9
+    },
+    {
+      "n": 93,
+      "query": "UPPERCASE",
+      "af_ms": 0.27,
+      "ks_ms": 7.29,
+      "winner": "autofind",
+      "label": "AutoFind 27.3×",
+      "ratio": 27.3
+    },
+    {
+      "n": 94,
+      "query": "mixedCase",
+      "af_ms": 0.28,
+      "ks_ms": 17.39,
+      "winner": "autofind",
+      "label": "AutoFind 62.5×",
+      "ratio": 62.5
+    },
+    {
+      "n": 95,
+      "query": "a.b.c",
+      "af_ms": 0.3,
+      "ks_ms": 7.38,
+      "winner": "autofind",
+      "label": "AutoFind 24.6×",
+      "ratio": 24.6
+    },
+    {
+      "n": 96,
+      "query": "C:\\Users",
+      "af_ms": 0.23,
+      "ks_ms": 28.82,
+      "winner": "autofind",
+      "label": "AutoFind 123.2×",
+      "ratio": 123.2
+    },
+    {
+      "n": 97,
+      "query": "~temp~",
+      "af_ms": 0.24,
+      "ks_ms": 10.7,
+      "winner": "autofind",
+      "label": "AutoFind 44.7×",
+      "ratio": 44.7
+    },
+    {
+      "n": 98,
+      "query": "file_name_2026",
+      "af_ms": 0.23,
+      "ks_ms": 29.99,
+      "winner": "autofind",
+      "label": "AutoFind 131.8×",
+      "ratio": 131.8
+    },
+    {
+      "n": 99,
+      "query": "long phrase with many words",
+      "af_ms": 0.29,
+      "ks_ms": 9.33,
+      "winner": "autofind",
+      "label": "AutoFind 32.5×",
+      "ratio": 32.5
+    },
+    {
+      "n": 100,
+      "query": "xor",
+      "af_ms": 0.17,
+      "ks_ms": 7.78,
+      "winner": "autofind",
+      "label": "AutoFind 44.6×",
+      "ratio": 44.6
+    }
+  ]
+}
