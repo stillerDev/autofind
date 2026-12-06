@@ -1,5 +1,11 @@
 # AutoFind против kensaku: что взято, что хуже, что лучше
 
+> Исторический разбор ниже датирован 1 ноября 2026 года и содержит результаты
+> старых локальных запусков. Актуальный частичный прогон от 7 декабря 2026,
+> его методика и ограничения описаны в
+> [отдельном отчёте](benchmarks/kensaku-vs-autofind-2026-12-07.md); он пока не
+> подтверждает победителя в A/B-тесте.
+
 Сравнение с [yjid/kensaku](https://github.com/yjid/kensaku) — MIT, Tauri/Rust,
 391 коммит, версия 1.0.11. Изучены README, `docs/USAGE.md`, `docs/ARCHITECTURE.md`
 и исходники: `query/` (lexer, parser, intent, scope_trie), `search/` (fuzzy,

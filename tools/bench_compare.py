@@ -34,8 +34,13 @@ import psutil
 
 AF_DIR = pathlib.Path(__file__).resolve().parent.parent
 AF_HOME = pathlib.Path(os.environ.get("AUTOFIND_TEST_HOME", str(pathlib.Path.home() / ".autofind")))
-KS_HOME = pathlib.Path(os.environ.get("APPDATA", "")) / "kensaku"
-KS_EXE = pathlib.Path(tempfile.gettempdir()) / "opencode" / "afbench" / "kensaku-cli-windows-x86_64.exe"
+KS_HOME = pathlib.Path(
+    os.environ.get("KENSAKU_DATA_DIR", str(pathlib.Path(os.environ.get("APPDATA", "")) / "kensaku"))
+)
+KS_EXE = pathlib.Path(os.environ.get(
+    "KENSAKU_EXE",
+    str(pathlib.Path(tempfile.gettempdir()) / "opencode" / "afbench" / "kensaku-cli-windows-x86_64.exe"),
+))
 # Overridable so a rebuilt server on a different port can be measured without
 # stopping the operator's long-running instance.
 AF_PORT = int(os.environ.get("AUTOFIND_TEST_PORT", "8765"))
@@ -179,6 +184,8 @@ def main() -> int:
     report: dict = {
         "date": time.strftime("%Y-%m-%d %H:%M:%S"),
         "machine": os.environ.get("COMPUTERNAME", "unknown"),
+        "kensaku_git_sha": os.environ.get("KENSAKU_GIT_SHA"),
+        "autofind_git_sha": os.environ.get("AUTOFIND_GIT_SHA"),
         "autofind_index_files": None,
         "kensaku_index_files": None,
         "axes": [],
