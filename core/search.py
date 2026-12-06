@@ -477,8 +477,27 @@ def _listing(
     filter-only query does not re-materialise the whole files table.
     """
     index = nameindex.load(store)
+    # Resolve path scopes before asking for usage, tags, or decoded name/path
+    # views. A path that does not exist can return immediately, which is common
+    # when a user types a location from memory.
+    path_scope = None
+    if parsed.in_paths:
+        for prefix in parsed.in_paths:
+            normalized = prefix.lower().rstrip(r"\/")
+            if not normalized:
+                continue
+            positions = index.scope_positions([normalized])
+            ids_in_prefix = {int(index.ids[position]) for position in positions}
+            path_scope = (
+                ids_in_prefix if path_scope is None else path_scope & ids_in_prefix
+            )
+        if path_scope is not None and not path_scope:
+            return [], {}
+
     usage = store.usage_map()
     scope = _tag_collection_scope(store, parsed)
+    if scope is not None and not scope:
+        return [], {}
     excluded = _negative_text_ids(store, parsed, max(10_000, len(index) * 8))
     hits: list[Hit] = []
     kinds: list[str] = []
@@ -493,19 +512,25 @@ def _listing(
     paths = index.paths
     kinds_all = index.kinds
     names_all = index.names
-    for position in range(len(index)):
+    positions = index.name_order if sort == "name" else range(len(index))
+    for position in positions:
         path = paths[position]
         kind = kinds_all[position]
         size = sizes[position]
         mtime = mtimes[position]
         file_id = ids[position]
+        if path_scope is not None:
+            if file_id not in path_scope:
+                continue
         if scope is not None and file_id not in scope:
             continue
         if file_id in excluded:
             continue
         if since is not None and mtime < since:
             continue
-        if not parsed.matches(path, kind, size, mtime):
+        if not parsed.matches(
+            path, kind, size, mtime, skip_in_paths=path_scope is not None
+        ):
             continue
         kinds.append(kind)
         opens, last_open = usage.get(file_id, (0, 0.0))
@@ -538,7 +563,8 @@ def _listing(
     if pins:
         for hit in hits:
             hit.pinned = hit.file_id in pins
-    hits.sort(key=_order_key(sort))
+    if sort != "name":
+        hits.sort(key=_order_key(sort))
     return hits, _facets(kinds)
 
 

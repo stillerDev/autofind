@@ -293,7 +293,7 @@ class ParsedQuery:
     # -- row predicate ---------------------------------------------------
     def matches(
         self, path: str, kind: str, size: int, mtime: float,
-        skip_modified: bool = False,
+        skip_modified: bool = False, skip_in_paths: bool = False,
     ) -> bool:
         if self.kinds and kind not in self.kinds:
             return False
@@ -302,7 +302,8 @@ class ParsedQuery:
         # Lowercasing the path was unconditional, but a kind/size/date-only
         # filter never reads it. A full-corpus listing calls this 52k times.
         needs_path = bool(
-            self.exts or self.not_exts or self.masks or self.in_paths
+            self.exts or self.not_exts or self.masks
+            or (self.in_paths and not skip_in_paths)
             or self.not_in_paths or self.not_paths or self.not_names or self.names
         )
         lowered = path.lower() if needs_path else None
@@ -318,7 +319,7 @@ class ParsedQuery:
             base = _basename(lowered)
             if not any(fnmatchcase(base, mask) for mask in self.masks):
                 return False
-        for prefix in self.in_paths:
+        for prefix in (() if skip_in_paths else self.in_paths):
             prefix = prefix.lower().rstrip("\\/")
             if not prefix:
                 continue

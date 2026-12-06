@@ -130,6 +130,7 @@ class NameIndex:
         "_kinds_view",
         "_lowered_view",
         "_names_view",
+        "_name_order",
         "_paths_view",
         "alpha_positions",
         "alpha_starts",
@@ -174,6 +175,7 @@ class NameIndex:
         self.mtimes = mtimes
         self.build_seconds = build_seconds
         self._names_view = None
+        self._name_order = None
         self._lowered_view = None
         self._paths_view = None
         self._kinds_view = None
@@ -372,6 +374,7 @@ class NameIndex:
         index.mtimes = arrays["mtimes"]
         index.build_seconds = build_seconds
         index._names_view = None
+        index._name_order = None
         index._lowered_view = None
         index._paths_view = None
         index._kinds_view = None
@@ -446,6 +449,21 @@ class NameIndex:
         if self._paths_view is None:
             self._paths_view = [self.path(i) for i in range(len(self))]
         return self._paths_view
+
+    @property
+    def name_order(self) -> list[int]:
+        """Positions in the exact order used by ``sort:name`` listings.
+
+        The file index is immutable for its lifetime, so paying for this sort
+        once lets filter-only name listings avoid sorting every matching Hit
+        on every request.  The tie-break matches ``_order_key("name")``.
+        """
+        if self._name_order is None:
+            names, paths = self.names, self.paths
+            self._name_order = sorted(
+                range(len(self)), key=lambda i: (names[i].lower(), paths[i])
+            )
+        return self._name_order
 
     @property
     def kinds(self) -> list[str]:
