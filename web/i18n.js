@@ -74,6 +74,7 @@ const I18N = {
     "search.clear": "Clear",
     "search.failed": "Search failed: {error}",
     "search.meta": "{shown} of {sign}{total} · {ms} ms",
+    "facets.sample": "Approximate counts: the matched candidate pool, not the whole index.",
 
     "kind.all": "All",
     "kind.docs": "Documents",
@@ -642,6 +643,7 @@ const I18N = {
     "search.clear": "Очистить",
     "search.failed": "Поиск не удался: {error}",
     "search.meta": "{shown} из {sign}{total} · {ms} мс",
+    "facets.sample": "Примерные счётчики: по найденным кандидатам, не по всему индексу.",
 
     "kind.all": "Всё",
     "kind.docs": "Документы",
@@ -1208,6 +1210,7 @@ const I18N = {
     "search.clear": "清除",
     "search.failed": "搜索失败：{error}",
     "search.meta": "{shown} / {sign}{total} · {ms} 毫秒",
+    "facets.sample": "近似计数：基于匹配候选，而非整个索引。",
     "kind.all": "全部",
     "kind.docs": "文档",
     "kind.code": "代码",

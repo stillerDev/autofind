@@ -1257,7 +1257,12 @@ function paintFacets() {
     const key = chip.dataset.i18n;
     const base = (key && t(key)) || chip.dataset.base || chip.textContent;
     chip.dataset.base = base;
-    chip.textContent = count != null ? `${base} · ${count}` : base;
+    // Ranked mode counts only the candidate pool, not the whole index. Mark
+    // them as approximate so nobody reads a sample as an exact facet total.
+    const prefix = state.approx && count != null ? "≈" : "";
+    chip.textContent = count != null ? `${base} · ${prefix}${count}` : base;
+    if (prefix && chip.dataset.i18n) chip.title = t("facets.sample");
+    else if (chip.hasAttribute("title")) chip.removeAttribute("title");
   });
 }
 

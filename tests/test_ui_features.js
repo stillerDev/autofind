@@ -102,6 +102,8 @@ check("content click keeps annotate ids for tag-new",
   source.includes('!event.target.closest("#annotate, [data-tag-new]")'));
 check("global keydown tolerates a non-element target",
   source.includes('event.target instanceof Element'));
+check("ranked facets are marked as approximate",
+  source.includes('state.approx && count != null ? "≈" : ""'));
 check("language radios expose their checked state to screen readers",
   /function paintLang\(\)[\s\S]*?aria-checked/.test(source) &&
   /function paintOnboarding\(\)[\s\S]*?aria-checked/.test(source));
