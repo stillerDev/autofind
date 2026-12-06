@@ -26,6 +26,7 @@ import sqlite3
 import tempfile
 import time
 import zipfile
+from datetime import datetime
 from pathlib import Path
 
 from .__version__ import __version__
@@ -41,6 +42,13 @@ MAGIC = b"AFXP"  # archive marker, first line of the manifest
 ALLOWED_ENTRY = re.compile(
     r"^index\.db(?:\.v\d+\.vec|\.v\d+\.hot|\.nameidx(?:\.[0-9a-fA-F]+\.bin)?|\.bm25seal)?$"
 )
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+REQUIRED_MANIFEST_FIELDS = {
+    "magic", "app", "schema", "exported_at", "sealed", "dim", "files",
+    "chunks", "entries",
+}
+_HASH_CHUNK = 1 << 20
+_MAX_MANIFEST_BYTES = 1 << 20
 
 
 def sidecar_paths(db_path: str | Path) -> list[Path]:
@@ -145,18 +153,65 @@ def _verify(zip_path: Path) -> dict:
     except (zipfile.BadZipFile, OSError) as exc:
         raise ValueError(f"{zip_path} is not an AutoFind archive: {exc}") from exc
     with zf:
-        names = set(zf.namelist())
+        members = zf.infolist()
+        member_names = [info.filename for info in members]
+        names = set(member_names)
+        if len(member_names) != len(names):
+            raise ValueError(f"{zip_path} contains duplicate entry names")
         if MANIFEST_NAME not in names or DB_NAME not in names:
             raise ValueError(f"{zip_path} does not look like an index archive")
-        manifest = json.loads(zf.read(MANIFEST_NAME).decode("utf-8"))
+        manifest_info = zf.getinfo(MANIFEST_NAME)
+        if manifest_info.file_size > _MAX_MANIFEST_BYTES:
+            raise ValueError("archive manifest is too large")
+        try:
+            manifest = json.loads(zf.read(MANIFEST_NAME).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, zipfile.BadZipFile) as exc:
+            raise ValueError("archive manifest is malformed") from exc
+        if not isinstance(manifest, dict) or not REQUIRED_MANIFEST_FIELDS <= manifest.keys():
+            raise ValueError("archive manifest is missing required fields")
         if manifest.get("magic") != MAGIC.decode("ascii"):
             raise ValueError(f"{zip_path} is not an AutoFind index archive")
-        for name, digest in manifest.get("entries", {}).items():
-            if not ALLOWED_ENTRY.match(str(name)):
+        if not isinstance(manifest["app"], str) or not manifest["app"]:
+            raise ValueError("archive manifest has an invalid app field")
+        if (
+            isinstance(manifest["schema"], bool)
+            or not isinstance(manifest["schema"], int)
+            or manifest["schema"] < 0
+        ):
+            raise ValueError("archive manifest has an invalid schema field")
+        if not isinstance(manifest["sealed"], bool):
+            raise ValueError("archive manifest has an invalid sealed field")
+        for field in ("dim", "files", "chunks"):
+            if (
+                isinstance(manifest[field], bool)
+                or not isinstance(manifest[field], int)
+                or manifest[field] < 0
+            ):
+                raise ValueError(f"archive manifest has an invalid {field} field")
+        if not isinstance(manifest["exported_at"], str):
+            raise ValueError("archive manifest has an invalid exported_at field")
+        try:
+            datetime.fromisoformat(manifest["exported_at"])
+        except ValueError as exc:
+            raise ValueError("archive manifest has an invalid exported_at field") from exc
+        entries = manifest["entries"]
+        if not isinstance(entries, dict) or DB_NAME not in entries:
+            raise ValueError("archive manifest entries must include index.db")
+        if names != set(entries) | {MANIFEST_NAME}:
+            raise ValueError("archive contents do not match manifest entries")
+        for name, digest in entries.items():
+            if not isinstance(name, str) or not ALLOWED_ENTRY.fullmatch(name):
                 raise ValueError(f"archive entry is not an index file: {name}")
-            if name not in names:
-                raise ValueError(f"archive is missing {name}")
-            actual = hashlib.sha256(zf.read(name)).hexdigest()
+            if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+                raise ValueError(f"archive entry has an invalid SHA-256: {name}")
+            actual_hash = hashlib.sha256()
+            try:
+                with zf.open(name) as handle:
+                    for block in iter(lambda: handle.read(_HASH_CHUNK), b""):
+                        actual_hash.update(block)
+            except (OSError, EOFError, RuntimeError, zipfile.BadZipFile) as exc:
+                raise ValueError(f"{name} is corrupt; re-export the index") from exc
+            actual = actual_hash.hexdigest()
             if actual != digest:
                 raise ValueError(
                     f"{name} is corrupt (sha256 mismatch); re-export the index"

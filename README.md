@@ -202,7 +202,7 @@ already contains a `key:value`, the intent compiler leaves it alone.
 | `from:anna` / `subject:отчёт` | mail sender / subject |
 | `tag:работа` / `collection:"name"` | a user tag / a collection |
 | `-node_modules` | exclude a path fragment and any file whose text contains it; `-key:value` negates a filter |
-| `"exact phrase"` | every word must be present (prefix match; word order is not enforced) |
+| `"exact phrase"` | every word must be present as a prefix, in the same order |
 | `mode:exhaustive` | every match across the whole index, free text included, unranked — the widest pool instead of the top-k |
 | `sort:newest` | `newest`, `oldest`, `largest`, `name`, `best` |
 
@@ -972,14 +972,11 @@ deliberately limited:
   process running as the same user can read the index file directly, so an HTTP
   token cannot add a security boundary there. A different Windows account is
   not blocked by an HTTP token on a loopback socket either.
-- **Renames and the watcher.** A renamed or moved file is delete + insert, so
-  its pins, tags and notes are lost. A file saved less than a second before a
-  watcher pass may be dropped and re-added the same way.
+- **The watcher.** A file saved less than a second before a watcher pass may be
+  dropped and re-added on the next pass.
 - **PST is best-effort.** Real `.pst` files (`!BDN`) are scanned for MAPI
   property markers and nearby UTF-16/UTF-8 text; records crossing a block
   boundary can be missed. The synthetic tagged fixture layout is fully read.
-- **Quoted phrase order.** A quoted phrase requires all its words but does not
-  require their order.
 - **Some tests still touch the real machine.** HTTP handlers can log failures
   into `~/.autofind/autofind.log`, `/api/delete` tests use the real Recycle Bin,
   and a few CLI tests load the real `vault.key`. The opt-in `verify_*.js`

@@ -9,6 +9,28 @@ All notable changes are recorded here. The format follows
 
 Nothing yet.
 
+## [1.0.2] - 2026-12-07
+
+### Added
+
+- Configurable global hotkeys for all four actions, with visible conflict errors.
+- Bounded optional Parquet row extraction when `pyarrow` is installed.
+
+### Changed
+
+- Preserve pins, tags and notes when an indexed file is renamed or moved.
+- Mark ranked facet totals as estimates when they come from a candidate sample.
+
+### Fixed
+
+- Quoted phrase searches now enforce word order across retrieval channels.
+- OFD XML is read under per-member, aggregate and member-count budgets; a bad
+  OFD or an exceeded budget does not stop indexing other files.
+- Import manifests must declare and hash `index.db`; entry names, hashes and
+  archive contents are checked before the existing index can be changed.
+- Pass `max_file_bytes` consistently to FB2, MOBI, OFD, WPS and PST extractors;
+  these readers no longer load an entire source file before applying the cap.
+
 ## [1.0.1] - 2026-12-06
 
 ### Security
@@ -93,6 +115,7 @@ Nothing yet.
   OCR in 66 languages, pywebview launcher with a global hotkey, MCP over stdio
   and HTTP, and encrypted "paranoid mode".
 
-[Unreleased]: https://github.com/stillerDev/autofind/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/stillerDev/autofind/compare/v1.0.2...HEAD
+[1.0.2]: https://github.com/stillerDev/autofind/releases/tag/v1.0.2
 [1.0.1]: https://github.com/stillerDev/autofind/releases/tag/v1.0.1
 [1.0.0]: https://github.com/stillerDev/autofind/releases/tag/v1.0.0

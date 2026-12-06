@@ -356,7 +356,7 @@ def rules_for_roots(home: Path, roots) -> dict[str, dict]:
     for raw in roots:
         path = Path(raw).expanduser()
         keys = {str(path), str(path.resolve())}
-        rule = next(
+        rule: dict = next(
             (stored["roots"][key] for key in keys if key in stored["roots"]),
             {},
         )

@@ -12,10 +12,14 @@ import re
 import zipfile
 from pathlib import Path
 
+_OFD_MAX_XML_FILES = 1000
+_OFD_READ_CHUNK = 64 * 1024
+
 
 def extract_fb2(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
     """FictionBook 2: readable text from <p> elements plus metadata."""
-    data = Path(path).read_bytes()[:max_bytes]
+    with open(path, "rb") as handle:
+        data = handle.read(max_bytes)
     try:
         text = data.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -34,16 +38,41 @@ def extract_oofd(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
     out: list[str] = []
     try:
         with zipfile.ZipFile(path) as archive:
-            for name in archive.namelist():
-                if not name.lower().endswith(".xml"):
+            total_read = 0
+            xml_count = 0
+            for info in archive.infolist():
+                if not info.filename.lower().endswith(".xml"):
                     continue
-                body = archive.read(name)[:max_bytes].decode("utf-8", "replace")
+                if xml_count >= _OFD_MAX_XML_FILES or total_read >= max_bytes:
+                    break
+                xml_count += 1
+                # ZipInfo's declared size lets us reject over-budget members
+                # before inflating them. Still count actual bytes below: the
+                # archive metadata is not trusted.
+                if info.file_size > max_bytes or info.file_size > max_bytes - total_read:
+                    break
+                data = bytearray()
+                with archive.open(info, "r") as member:
+                    while True:
+                        remaining = min(max_bytes - total_read, max_bytes - len(data))
+                        if remaining <= 0:
+                            break
+                        block = member.read(min(_OFD_READ_CHUNK, remaining))
+                        if not block:
+                            break
+                        data.extend(block)
+                        total_read += len(block)
+                # Do not parse a truncated XML member. Text from earlier pages
+                # remains useful if a later page is corrupt or over budget.
+                if len(data) != info.file_size:
+                    break
+                body = data.decode("utf-8", "replace")
                 # OFD text sits in <Text><TextCode>..</TextCode></Text> nodes.
                 chunks = re.findall(r"<(?:TextCode|Content)[^>]*>(.*?)</(?:TextCode|Content)>",
                                     body, re.DOTALL | re.IGNORECASE)
                 out.extend(re.sub(r"<[^>]+>", "", chunk).strip() for chunk in chunks)
-    except (OSError, zipfile.BadZipFile):
-        return ""
+    except (OSError, EOFError, RuntimeError, zipfile.BadZipFile):
+        pass
     return " ".join(chunk for chunk in out if chunk)[:max_bytes]
 
 
@@ -54,6 +83,8 @@ def extract_wps(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
     except ImportError:
         return ""
     try:
+        if Path(path).stat().st_size > max_bytes:
+            return ""
         book = openpyxl.load_workbook(path, read_only=True, data_only=True)
     except (OSError, ValueError, KeyError):
         return ""
@@ -69,7 +100,8 @@ def extract_wps(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
 
 def extract_mobi(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
     """MOBI/AZW3: uncompressed text or embedded HTML inside the container."""
-    data = Path(path).read_bytes()[:max_bytes]
+    with open(path, "rb") as handle:
+        data = handle.read(max_bytes)
     for encoding in ("utf-8", "cp1252"):
         try:
             text = data.decode(encoding)
