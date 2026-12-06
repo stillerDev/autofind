@@ -200,14 +200,14 @@ class _ListingHits(list[Hit]):
 
 def _listing_hits_for_positions(store, index, positions, matched_total: int) -> _ListingHits:
     """Materialize the requested prefix of a preordered filter result."""
-    sizes = index.sizes.tolist()
-    mtimes = index.mtimes.tolist()
-    ids = index.ids.tolist()
+    sizes = index.sizes
+    mtimes = index.mtimes
+    ids = index.ids
     paths, names, kinds = index.paths, index.names, index.kinds
     usage = store.usage_map()
     hits = []
     for position in positions:
-        file_id = ids[position]
+        file_id = int(ids[position])
         opens, last_open = usage.get(file_id, (0, 0.0))
         hits.append(Hit(
             file_id=file_id,
@@ -217,8 +217,8 @@ def _listing_hits_for_positions(store, index, positions, matched_total: int) -> 
             snippet="",
             name=names[position],
             ord=0,
-            mtime=mtimes[position],
-            size=sizes[position],
+            mtime=float(mtimes[position]),
+            size=int(sizes[position]),
             channels=("filter",),
             opens=int(opens),
             last_open=float(last_open),
