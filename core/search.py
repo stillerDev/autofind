@@ -514,12 +514,12 @@ def _resolve_sort(requested: str | None, parsed: ParsedQuery, listing: bool) -> 
 def _simple_index_filters(parsed: ParsedQuery) -> bool:
     """Whether all row predicates are backed by the compact file arrays."""
     if not any((
-        parsed.exts, parsed.not_exts, parsed.kinds, parsed.not_kinds,
+        parsed.exts, parsed.not_exts, parsed.kinds, parsed.not_kinds, parsed.in_paths,
         parsed.modified, parsed.size,
     )):
         return False
     return not any((
-        parsed.terms, parsed.masks, parsed.in_paths,
+        parsed.terms, parsed.masks,
         parsed.not_paths, parsed.names, parsed.contents, parsed.regexes,
         parsed.not_in_paths, parsed.not_names,
         parsed.not_contents, parsed.not_regexes, parsed.symbols,
@@ -543,19 +543,19 @@ def _listing(
     # Resolve path scopes before asking for usage, tags, or decoded name/path
     # views. A path that does not exist can return immediately, which is common
     # when a user types a location from memory.
-    path_scope = None
+    scope_positions = None
     if parsed.in_paths:
         for prefix in parsed.in_paths:
             normalized = prefix.lower().rstrip(r"\/")
             if not normalized:
                 continue
             positions = index.scope_positions([normalized])
-            ids_in_prefix = {int(index.ids[position]) for position in positions}
-            path_scope = (
-                ids_in_prefix if path_scope is None else path_scope & ids_in_prefix
+            scope_positions = (
+                positions if scope_positions is None
+                else np.intersect1d(scope_positions, positions, assume_unique=True)
             )
-        if path_scope is not None and not path_scope:
-            return [], {}
+            if not len(scope_positions):
+                return [], {}
 
     if (
         keep is not None and sort in ("name", "newest")
@@ -563,7 +563,7 @@ def _listing(
     ):
         only_date_bounds = (
             sort == "newest"
-            and path_scope is None
+            and scope_positions is None
             and not parsed.exts and not parsed.not_exts
             and not parsed.kinds and not parsed.not_kinds
             and parsed.size is None
@@ -607,6 +607,10 @@ def _listing(
             matched[index.extension_positions(tuple(parsed.exts))] = True
         if parsed.not_exts:
             matched[index.extension_positions(tuple(parsed.not_exts))] = False
+        if scope_positions is not None:
+            scope_mask = np.zeros(len(index), dtype=bool)
+            scope_mask[scope_positions] = True
+            matched &= scope_mask
         if parsed.kinds:
             allowed = [
                 code for code, kind in enumerate(index.kind_vocab)
@@ -638,14 +642,9 @@ def _listing(
         facets = _index_facets(index, matched_positions)
         selected = []
         if keep > 0:
-            selected_mask = np.zeros(len(index), dtype=bool)
-            selected_mask[matched_positions] = True
             order = index.name_order if sort == "name" else index.newest_order
-            for position in order:
-                if selected_mask[position]:
-                    selected.append(position)
-                    if len(selected) >= keep:
-                        break
+            ordered = np.frombuffer(order, dtype=np.uint32)
+            selected = ordered[matched[ordered]][:keep].tolist()
         return _listing_hits_for_positions(
             store, index, selected, len(matched_positions)
         ), facets
@@ -660,6 +659,7 @@ def _listing(
             store, index, positions, len(index)
         ), _index_facets(index)
 
+    path_scope = None if scope_positions is None else set(index.ids[scope_positions].tolist())
     usage = store.usage_map()
     scope = _tag_collection_scope(store, parsed)
     if scope is not None and not scope:
@@ -804,9 +804,10 @@ def _tag_collection_scope(store: Store, parsed: ParsedQuery) -> set[int] | None:
 
 # -------------------------------------------------------------------- search
 
-def _files_from_chunks(store: Store, results: Sequence[tuple[int, float]]):
+def _files_from_chunks(store: Store, results: Sequence[tuple[int, float]], *, include_text: bool = True):
     """Collapse a chunk ranking to file ids, keeping the best chunk per file."""
-    rows = store.chunk_rows([chunk_id for chunk_id, _ in results])
+    ids = [chunk_id for chunk_id, _ in results]
+    rows = store.chunk_rows(ids) if include_text else store.chunk_rows(ids, include_text=False)
     ordered: list[int] = []
     seen: set[int] = set()
     best_chunk: dict[int, object] = {}
@@ -849,6 +850,7 @@ def _rank(
     doc_dates: bool = False,
     fuzzy_fast: bool | None = None,
     listing_keep: int | None = None,
+    deferred_snippets: dict[int, int] | None = None,
 ) -> tuple[list[Hit], dict[str, int]]:
     """Rank every matching file. Callers slice; `search_page` needs the total."""
     parsed = parsed or (query if isinstance(query, ParsedQuery) else understand(query))
@@ -910,6 +912,8 @@ def _rank(
     match = build_match_query(bm25_text) if use_bm25 else None
 
     def _lexical_channel():
+        if not bm25_text:
+            return []
         # The in-RAM BM25 (numpy postings) answers in single-digit ms where
         # FTS5 needs ~100; it is built in the background, so the first
         # requests of a fresh server still ride the FTS5 path below. It applies
@@ -964,7 +968,7 @@ def _rank(
     # see the lexical result before paying for the matvec. The vector pass runs
     # on this thread, which still overlaps the fuzzy scan — the pool only had
     # three slots, and one of them was wasted submitting a gated no-op.
-    fuzzy_future = _CHANNEL_POOL.submit(_fuzzy_channel)
+    fuzzy_future = _CHANNEL_POOL.submit(_fuzzy_channel) if "fuzzy" in channels and fuzzy_text else None
     lexical = _lexical_channel()
     # The typo tier runs *before* the vector gate: it only fires when the
     # exact channel came back nearly empty, and its corrected term is real
@@ -973,8 +977,12 @@ def _rank(
     tri = []
     if use_bm25 and len(lexical) < 3 and bm25_text:
         tri = store.bm25_typo(bm25_text, min(pool, 25))
-    semantic = _vector_channel(lexical, tri)
-    fuzzy = fuzzy_future.result()
+    # A pure miss discards hashed matches. Wait for the remaining evidence
+    # before doing the matrix scan in that case, while keeping real semantic
+    # search parallel with fuzzy retrieval.
+    defer_hash = use_bm25 and not lexical and not tri and not getattr(embedder, "semantic", False)
+    semantic = [] if defer_hash else _vector_channel(lexical, tri)
+    fuzzy = fuzzy_future.result() if fuzzy_future is not None else []
     regex_rows = []
     if parsed.regexes:
         regex_rows = store.regex_chunks("|".join(f"(?:{r})" for r in parsed.regexes), pool * 2)
@@ -993,7 +1001,14 @@ def _rank(
     ):
         return [], {}
 
-    lexical_files, chunk_rows = _files_from_chunks(store, lexical)
+    if defer_hash:
+        semantic = _vector_channel(lexical, tri)
+
+    phrases = [term.text for term in parsed.terms if term.phrase and term.text]
+    # Quoted phrases and typo verification need candidate text. For large
+    # ordinary result pools, decode only visible snippets and image OCR.
+    eager = deferred_snippets is None or bool(phrases) or len(lexical) + len(semantic) < 100
+    lexical_files, chunk_rows = _files_from_chunks(store, lexical, include_text=eager)
     tri_files, tri_chunk_rows = _files_from_chunks(store, tri)
     tri_files = _verify_tri(tri_files, tri_chunk_rows, bm25_text)
     chunk_rows.update(tri_chunk_rows)
@@ -1003,11 +1018,12 @@ def _rank(
         semantic_files = [int(file_id) for file_id, _ in semantic]
         semantic_rows: dict = {}
     else:
-        semantic_files, semantic_rows = _files_from_chunks(store, semantic)
+        semantic_files, semantic_rows = _files_from_chunks(store, semantic, include_text=eager)
     chunk_rows.update(semantic_rows)
-    regex_files, regex_chunk_rows = _files_from_chunks(
-        store, [(int(row["id"]), 0.0) for row in regex_rows]
-    )
+    regex_chunk_rows = {}
+    for row in regex_rows:
+        regex_chunk_rows.setdefault(int(row["file_id"]), row)
+    regex_files = list(regex_chunk_rows)
     chunk_rows.update(regex_chunk_rows)
 
     # Negative `re:` / `content:` filters must reject files by their text, not
@@ -1141,13 +1157,22 @@ def _rank(
     now = time.time()
     usage = usage if usage is not None else {}
     hits: list[Hit] = []
-    phrases = [term.text for term in parsed.terms if term.phrase and term.text]
+    snippet_terms = _snippet_terms(bm25_text or parsed.text)
     for file_id, score in fused.items():
         if phrases:
             evidence = f'{chunk_rows.get(file_id, {}).get("text", "")} {file_rows[file_id]["path"]}'
             if not all(phrase_words_in_order(evidence, phrase) for phrase in phrases):
                 continue
         row = file_rows[file_id]
+        chunk = chunk_rows.get(file_id)
+        snippet = ""
+        if file_id in symbol_best:
+            snippet = symbol_snippet(symbol_best[file_id])
+        elif chunk is not None:
+            if "text" in chunk:
+                snippet = _snippet_from_terms(chunk["text"], snippet_terms)
+            elif deferred_snippets is not None:
+                deferred_snippets[file_id] = chunk["id"]
         name = basename(row["path"])
         base = score / max_rrf
         hits.append(
@@ -1160,10 +1185,7 @@ def _rank(
                     usage.get(file_id, (0, 0.0)), parsed.text or parsed.name_text,
                     pinned=file_id in pinned,
                 ), 6),
-                snippet=symbol_snippet(symbol_best.get(file_id))
-                if file_id in symbol_best
-                else (make_snippet(chunk_rows[file_id]["text"], bm25_text or parsed.text)
-                      if file_id in chunk_rows else ""),
+                snippet=snippet,
                 name=name,
                 ord=int(chunk_rows[file_id]["ord"]) if file_id in chunk_rows else 0,
                 mtime=float(row["mtime"]),
@@ -1179,13 +1201,14 @@ def _rank(
             )
         )
 
-    for hit in hits:
-        if hit.is_image:
-            image = store.image_by_file_id(hit.file_id)
-            if image is not None:
-                hit.width = int(image["width"] or 0)
-                hit.height = int(image["height"] or 0)
-                hit.phash = int(image["phash"] or 0)
+    images = [hit for hit in hits if hit.is_image]
+    if images:
+        if deferred_snippets:
+            _fill_snippets(store, images, deferred_snippets, snippet_terms)
+        image_meta = store.image_meta(hit.file_id for hit in images)
+        for hit in images:
+            if hit.file_id in image_meta:
+                hit.width, hit.height, hit.phash = image_meta[hit.file_id]
 
     hits.sort(key=_order_key(order))
     return hits, kind_facets
@@ -1233,6 +1256,16 @@ def hybrid_search(
 # (the vector pack and name index key themselves on the file stamps), and the
 # expensive sub-results — the vector matrix, the name index, the BM25
 # postings — are already shared caches at the store layer.
+def _fill_snippets(store, hits: Sequence[Hit], pending: dict[int, int], terms: Sequence[str]) -> None:
+    selected = [(hit, pending.pop(hit.file_id)) for hit in hits if hit.file_id in pending]
+    if not selected:
+        return
+    rows = store.chunk_rows(dict.fromkeys(chunk_id for _, chunk_id in selected))
+    for hit, chunk_id in selected:
+        if chunk_id in rows:
+            hit.snippet = _snippet_from_terms(rows[chunk_id]["text"], terms)
+
+
 def search_page(
     store: Store,
     embedder,
@@ -1266,9 +1299,11 @@ def search_page(
         and not parsed.content_text and not parsed.symbols
     )
     resolved = _resolve_sort(sort, parsed, listing=listing)
+    deferred_snippets: dict[int, int] = {}
     hits, facets = _rank(
         store, embedder, parsed, sort=resolved, parsed=parsed, usage=usage,
         doc_dates=doc_dates, fuzzy_fast=fuzzy_fast,
+        deferred_snippets=deferred_snippets,
         listing_keep=(
             max(offset + limit, GROUP_WINDOW) + limit if group else offset + limit
         ) if listing and resolved in ("name", "newest") else None,
@@ -1282,26 +1317,32 @@ def search_page(
         # Copies can only collapse when their names also match. Avoid a DB
         # lookup for the common case where every visible result has a unique
         # name; when names repeat, hash just those candidates.
-        repeated_names = Counter(hit.name.lower() for hit in prefix)
+        lower_names = [hit.name.lower() for hit in prefix]
+        repeated_names = Counter(lower_names)
         copy_candidates = [
-            hit.file_id for hit in prefix if repeated_names[hit.name.lower()] > 1
+            hit.file_id for hit, name in zip(prefix, lower_names) if repeated_names[name] > 1
         ]
         grouped = group_hits(
             prefix, hashes=store.sha256_for(copy_candidates)
         )
-        collapsed = sum(item.size - 1 for item in grouped)
+        collapsed = len(prefix) - len(grouped)
         hits = []
         for item in grouped:
             lead = item.representative
-            lead.group_size = item.size
-            lead.group_reason = item.reason if item.size > 1 else ""
-            lead.group_members = tuple(member.file_id for member in item.members)
+            if item.members:
+                lead.group_size = item.size
+                lead.group_reason = item.reason
+                lead.group_members = tuple(member.file_id for member in item.members)
             hits.append(lead)
         hits.extend(tail)
         total -= collapsed
 
+    visible = hits[offset:offset + limit]
+    if deferred_snippets:
+        text = " ".join(part for part in (parsed.text, parsed.content_text) if part)
+        _fill_snippets(store, visible, deferred_snippets, _snippet_terms(text))
     return SearchPage(
-        hits=hits[offset:offset + limit],
+        hits=visible,
         total=total,
         facets=facets,
         chips=[item.as_dict() for item in applied] + [chip.as_dict() for chip in parsed.chips],
@@ -1411,19 +1452,30 @@ def visual_text_search(store: Store, visual, query: str, limit: int = 12) -> lis
     return hits
 
 
-def make_snippet(text: str, query: str) -> str:
+def make_snippet(text: str, query: str, window: int = SNIPPET_WINDOW) -> str:
+    return _snippet_from_terms(text, _snippet_terms(query), window=window)
+
+
+def _snippet_terms(query: str) -> list[str]:
+    return [term for term in TOKEN_RE.findall(query.lower()) if len(term) >= 3]
+
+
+def _snippet_from_terms(
+    text: str, terms: Sequence[str], window: int = SNIPPET_WINDOW
+) -> str:
+    if not terms:
+        return text[:window].strip()
     lowered = text.lower()
-    position = -1
-    for term in TOKEN_RE.findall(query.lower()):
-        if len(term) < 3:
-            continue
+    positions = []
+    for term in terms:
         position = lowered.find(term)
-        if position != -1:
-            break
-    if position == -1:
-        return text[:SNIPPET_WINDOW].strip()
-    start = max(position - SNIPPET_WINDOW // 3, 0)
-    end = min(start + SNIPPET_WINDOW, len(text))
+        if position >= 0:
+            positions.append(position)
+    if not positions:
+        return text[:window].strip()
+    position = min(positions)
+    start = max(position - window // 3, 0)
+    end = min(start + window, len(text))
     prefix = "…" if start > 0 else ""
     suffix = "…" if end < len(text) else ""
     return f"{prefix}{text[start:end].strip()}{suffix}"

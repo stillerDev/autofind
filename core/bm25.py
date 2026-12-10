@@ -74,6 +74,8 @@ def tokenize(text: str) -> list[str]:
     so its IDF is high and it wins on its own.
     """
     tokens = [t.lower() for t in TOKEN_RE.findall(text)]
+    if "_" not in text:
+        return tokens
     for match in RUN_RE.finditer(text):
         run = match.group(0)
         if "_" in run:

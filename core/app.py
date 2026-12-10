@@ -423,8 +423,7 @@ class _WindowApi:
         self._app = app
 
     def hide(self) -> bool:
-        self._app.hide()
-        return True
+        return self._app.hide()
 
     def quit(self) -> bool:
         self._app.quit()
@@ -551,14 +550,20 @@ class _App:
         threading.Thread(target=polish, name="autofind-polish", daemon=True).start()
 
     def _on_closing(self) -> bool:
-        # Closing the window means "get out of my way", not "stop searching":
-        # the index and the server stay warm, which is the whole point of a
-        # launcher. Quitting is an explicit action in the tray menu.
+        # Launcher mode keeps search available from the tray. Quitting is an
+        # explicit tray action; Window mode sends a separate quit request.
         if self.quitting:
             return True
-        # But if neither the tray nor the hotkey came up, hiding would leave a
-        # process with no way back in. Then closing really closes.
-        if self.tray is None and self.listener is None:
+        # A requested tray is part of the user's close behavior. Retry its
+        # startup once; if the shell still cannot create it, keep the window
+        # open and explain why instead of silently exiting.
+        if self.want_tray and self.tray is None:
+            self.start_tray()
+        if self.want_tray and self.tray is None:
+            self._show_tray_unavailable()
+            return False
+        # Without a requested tray, a running hotkey is the only return path.
+        if not self.want_tray and self.listener is None:
             return True
         self.hide()
         return False
@@ -588,13 +593,32 @@ class _App:
             pass
         self.hidden = False
 
-    def hide(self) -> None:
+    def hide(self) -> bool:
         if self.window is None:
-            return
+            return False
+        if self.want_tray and self.tray is None:
+            self.start_tray()
+        if (self.want_tray and self.tray is None) or (not self.want_tray and self.listener is None):
+            self._show_tray_unavailable()
+            return False
         try:
             self.window.hide()
             self.hidden = True
             self._trim_memory()
+            return True
+        except Exception:
+            return False
+
+    def _show_tray_unavailable(self) -> None:
+        if self.window is None:
+            return
+        message = (
+            "Не удалось создать значок в трее. AutoFind оставлен открытым."
+            if _ui_language() == "ru"
+            else "AutoFind could not create its tray icon, so the window stayed open."
+        )
+        try:
+            self.window.evaluate_js(f"alert({json.dumps(message, ensure_ascii=False)})")
         except Exception:
             pass
 

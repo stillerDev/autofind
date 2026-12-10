@@ -91,6 +91,7 @@ mod native {
         pub fn SetLayeredWindowAttributes(hwnd: Hwnd, key: u32, alpha: u8, flags: u32) -> i32;
         pub fn IsZoomed(hwnd: Hwnd) -> i32;
         pub fn ShowWindow(hwnd: Hwnd, command: i32) -> i32;
+        pub fn SystemParametersInfoW(action: u32, param: u32, value: *mut c_void, flags: u32) -> i32;
     }
 
     pub const GWL_EXSTYLE: i32 = -20;
@@ -101,6 +102,16 @@ mod native {
     pub const SW_MAXIMIZE: i32 = 3;
     pub const SW_SHOW: i32 = 5;
     pub const SW_HIDE: i32 = 0;
+
+    pub fn client_animations_enabled() -> bool {
+        const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+        let mut enabled = 0i32;
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION, 0, (&mut enabled as *mut i32).cast(), 0,
+            ) != 0 && enabled != 0
+        }
+    }
 
     pub fn taskbar_rect() -> Option<(i32, i32, i32, i32)> {
         let class: Vec<u16> = "Shell_TrayWnd".encode_utf16().chain(std::iter::once(0)).collect();
@@ -225,7 +236,9 @@ fn in_out_cubic(t: f32) -> f32 {
 }
 
 const TRAY_GUID: u128 = 0x8f3a2d10_6c7b_4e51_9a42_1d0f7c9e5b23;
-const ANIM_MS: u64 = 380;
+const COLLAPSE_MS: u64 = 260;
+const RESTORE_MS: u64 = 280;
+const REDUCED_MOTION_MS: u64 = 100;
 const FRAME_MS: u64 = 16;
 
 fn start_animation(
@@ -236,11 +249,23 @@ fn start_animation(
     was_maximized: bool,
     proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
 ) -> WindowAnimation {
+    let standard_duration_ms = match kind {
+        AnimKind::Collapse => COLLAPSE_MS,
+        AnimKind::Restore => RESTORE_MS,
+    };
+    #[cfg(target_os = "windows")]
+    let duration_ms = if native::client_animations_enabled() {
+        standard_duration_ms
+    } else {
+        REDUCED_MOTION_MS
+    };
+    #[cfg(not(target_os = "windows"))]
+    let duration_ms = standard_duration_ms;
     // Ticks are sent from a worker thread; every window change is applied on
     // the GUI thread. No sleep or animation math blocks the message loop.
     let tick_proxy = proxy.clone();
     thread::spawn(move || {
-        for _ in 0..=((ANIM_MS / FRAME_MS) + 1) {
+        for _ in 0..=((duration_ms / FRAME_MS) + 1) {
             thread::sleep(Duration::from_millis(FRAME_MS));
             if tick_proxy.send_event(UserEvent::Tick).is_err() {
                 break;
@@ -248,7 +273,7 @@ fn start_animation(
         }
     });
     WindowAnimation {
-        kind, started: Instant::now(), duration_ms: ANIM_MS,
+        kind, started: Instant::now(), duration_ms,
         from, to, restore, was_maximized,
     }
 }
@@ -372,10 +397,10 @@ fn build_notify(
     // override it for users whose locale and UI language differ.
     let russian = ui_is_russian();
     let (pill, message, open, close, html_lang) = if russian {
-        ("в трее", "Приложение продолжает работать в системном трее",
-         "Открыть приложение", "Закрыть уведомление", "ru")
+        ("В трее", "AutoFind продолжает работать. Значок — у часов или среди скрытых значков.",
+         "Открыть AutoFind", "Закрыть уведомление", "ru")
     } else {
-        ("in tray", "The app keeps running in the system tray",
+        ("In tray", "AutoFind keeps running. Find its icon by the clock or in hidden icons.",
          "Open app", "Dismiss notification", "en")
     };
     let html = NOTIFY_HTML
@@ -414,7 +439,19 @@ fn collapse_animation(
     if !keep_saved {
         *saved = from;
     }
-    let to = tray_rect.map(|r| {
+    let to = tray_destination(tray_rect, from);
+    let was_maximized = unsafe { native::IsZoomed(hwnd) != 0 };
+    native::enable_alpha(hwnd);
+    let restore = if keep_saved { *saved } else { from };
+    Some(start_animation(AnimKind::Collapse, from, to, restore, was_maximized, proxy))
+}
+
+#[cfg(target_os = "windows")]
+fn tray_destination(tray_rect: Option<tray_icon::Rect>, from: Rect4) -> Rect4 {
+    if !native::client_animations_enabled() {
+        return from;
+    }
+    tray_rect.map(|r| {
         let (x, y) = (r.position.x as i32, r.position.y as i32);
         let (w, h) = (r.size.width.max(16) as i32, r.size.height.max(16) as i32);
         (x, y, w, h)
@@ -422,10 +459,31 @@ fn collapse_animation(
         // No tray geometry: shrink toward the window's own centre instead of
         // guessing a screen corner. Still a real, visible transition.
         ((from.0 + from.2 / 2 - 12), (from.1 + from.3 / 2 - 12), 24, 24)
-    });
-    let was_maximized = unsafe { native::IsZoomed(hwnd) != 0 };
-    native::enable_alpha(hwnd);
-    Some(start_animation(AnimKind::Collapse, from, to, from, was_maximized, proxy))
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn hide_animation(
+    hwnd: *mut std::ffi::c_void,
+    tray_rect: Option<tray_icon::Rect>,
+    saved: &mut Rect4,
+    palette_mode: bool,
+    current: Option<WindowAnimation>,
+    proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
+) -> Option<WindowAnimation> {
+    if let Some(animation) = current {
+        if animation.kind == AnimKind::Collapse {
+            return Some(animation);
+        }
+        let from = native::window_rect(hwnd).unwrap_or(animation.from);
+        let restore = if palette_mode { *saved } else { animation.restore };
+        let to = tray_destination(tray_rect, from);
+        native::enable_alpha(hwnd);
+        return Some(start_animation(
+            AnimKind::Collapse, from, to, restore, animation.was_maximized, proxy,
+        ));
+    }
+    collapse_animation(hwnd, tray_rect, saved, palette_mode, proxy)
 }
 
 #[cfg(target_os = "windows")]
@@ -435,10 +493,16 @@ fn restore_animation(
     tray_rect: Option<tray_icon::Rect>,
     proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
 ) -> WindowAnimation {
-    let from = tray_rect.map(|r| {
-        let (x, y) = (r.position.x as i32, r.position.y as i32);
-        (x, y, r.size.width.max(16) as i32, r.size.height.max(16) as i32)
-    }).unwrap_or((saved.0 + saved.2 / 2 - 12, saved.1 + saved.3 / 2 - 12, 24, 24));
+    let from = if native::client_animations_enabled() {
+        tray_rect
+            .map(|r| {
+                let (x, y) = (r.position.x as i32, r.position.y as i32);
+                (x, y, r.size.width.max(16) as i32, r.size.height.max(16) as i32)
+            })
+            .unwrap_or((saved.0 + saved.2 / 2 - 12, saved.1 + saved.3 / 2 - 12, 24, 24))
+    } else {
+        saved
+    };
     native::enable_alpha(hwnd);
     native::place(hwnd, from.0, from.1, from.2, from.3);
     native::alpha(hwnd, 0);
@@ -1788,8 +1852,12 @@ fn main() -> wry::Result<()> {
                                 } else if let Some(tray) = tray.as_ref() {
                                     // Fallback: the native balloon if the card
                                     // could not be created.
-                                    tray_notification(tray.window_handle(), "AutoFind",
-                                        "Приложение продолжает работать в системном трее");
+                                    let body = if ui_is_russian() {
+                                        "AutoFind продолжает работать. Значок — у часов или среди скрытых значков."
+                                    } else {
+                                        "AutoFind keeps running. Find its icon by the clock or in hidden icons."
+                                    };
+                                    tray_notification(tray.window_handle(), "AutoFind", body);
                                 }
                             }
                             #[cfg(target_os = "windows")]
@@ -1820,9 +1888,11 @@ fn main() -> wry::Result<()> {
             }
             Event::UserEvent(UserEvent::Hide) => {
                 #[cfg(target_os = "windows")]
-                if animation.is_none() {
+                {
                     let rect = tray.as_ref().and_then(|t| t.rect());
-                    animation = collapse_animation(hwnd, rect, &mut saved_rect, palette_mode, &proxy);
+                    animation = hide_animation(
+                        hwnd, rect, &mut saved_rect, palette_mode, animation, &proxy,
+                    );
                 }
             }
             Event::UserEvent(UserEvent::Show) => {
@@ -1874,9 +1944,11 @@ fn main() -> wry::Result<()> {
                 "quit" => *control_flow = ControlFlow::Exit,
                 "hide" => {
                     #[cfg(target_os = "windows")]
-                    if animation.is_none() {
+                    {
                         let rect = tray.as_ref().and_then(|t| t.rect());
-                        animation = collapse_animation(hwnd, rect, &mut saved_rect, palette_mode, &proxy);
+                        animation = hide_animation(
+                            hwnd, rect, &mut saved_rect, palette_mode, animation, &proxy,
+                        );
                     }
                 }
                 "show" => {
@@ -1909,9 +1981,11 @@ fn main() -> wry::Result<()> {
                 // AUTOFIND_NO_TRAY still exits, but a failed icon lookup must
                 // not strand the window: the hotkey can bring it back.
                 #[cfg(target_os = "windows")]
-                if animation.is_none() && !env_flag("AUTOFIND_NO_TRAY") {
+                if !env_flag("AUTOFIND_NO_TRAY") {
                     let rect = tray.as_ref().and_then(|t| t.rect());
-                    animation = collapse_animation(hwnd, rect, &mut saved_rect, palette_mode, &proxy);
+                    animation = hide_animation(
+                        hwnd, rect, &mut saved_rect, palette_mode, animation, &proxy,
+                    );
                     return;
                 }
                 #[cfg(not(target_os = "windows"))]

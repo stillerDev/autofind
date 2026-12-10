@@ -20,6 +20,7 @@ import json
 import os
 import re
 import sqlite3
+import struct
 import threading
 import time
 import zlib
@@ -28,8 +29,8 @@ from bisect import bisect_right
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from functools import lru_cache, wraps
-from itertools import groupby
 from pathlib import Path
+from sys import getsizeof
 from typing import Any
 from urllib.parse import quote
 
@@ -83,6 +84,8 @@ _DATA_CACHE_MAX_ENTRIES = 8192
 # both the pattern and the total text one request may scan.
 MAX_REGEX_PATTERN = 256
 MAX_REGEX_SCAN_BYTES = 64 * 1024 * 1024
+REGEX_TEXT_CACHE_BYTES = 4 * 1024 * 1024
+REGEX_TEXT_CACHE_FILES = 16_384
 MAX_REGEX_QUANTIFIERS = 16
 MAX_REGEX_GROUPS = 16
 _NESTED_QUANTIFIER = re.compile(r"\([^)]{0,80}(?:\*|\+|\{[^}]*\})[^)]{0,80}\)\s*(?:\*|\+|\?|\{)")
@@ -908,7 +911,13 @@ def _row_text(row: sqlite3.Row) -> str:
         return ""
     if not int(row["block_size"] or 0):
         return _unpack_text(data)
-    return _row_slice(row, 0, int(row["raw_len"] or 0))
+    offsets = row["offsets"]
+    # Short documents use one stream. When it covers the entire blob, the
+    # block slicer would only redo decryption checks and copy the same text.
+    length = max(0, int(row["raw_len"] or 0))
+    if offsets == struct.pack("=ii", 0, len(data)):
+        return _unpack_text(data)[:length]
+    return _row_slice(row, 0, length)
 
 
 def _text_row(conn: sqlite3.Connection, digest: str | None) -> sqlite3.Row | None:
@@ -1372,6 +1381,10 @@ class Store:
         self.conn.row_factory = sqlite3.Row
         self.conn.create_function("regexp", 2, _regexp, deterministic=True)
         self._vec_key: tuple | None = None
+        self._regex_texts: list[tuple[int, str]] = []
+        self._regex_text_version: int | None = None
+        self._regex_text_bytes = 0
+        self._regex_text_complete = False
         self._vec_gen = 0  # bumped by `_invalidate_vectors`, part of that key
         # The indexer's decide phase already proved these paths absent from the
         # table. A writer can then skip the "did this file exist?" queries and
@@ -3168,7 +3181,7 @@ class Store:
         ids, matrix = self.image_index(dim=int(query_vector.shape[0]))
         return _top_k(ids, matrix, query_vector, limit)
 
-    def chunk_rows(self, ids: Iterable[int]) -> dict[int, dict]:
+    def chunk_rows(self, ids: Iterable[int], *, include_text: bool = True) -> dict[int, dict]:
         """Chunk metadata plus its text slice, keyed by chunk id.
 
         The text is cut from the file's stored blocks: a chunk is ~1 200 chars
@@ -3185,7 +3198,7 @@ class Store:
             f"FROM chunks c JOIN files f ON f.id = c.file_id WHERE c.id IN ({placeholders})",
             ids,
         ).fetchall()
-        texts = self.text_rows({row["text_hash"] for row in rows})
+        texts = self.text_rows({row["text_hash"] for row in rows}) if include_text else {}
         out: dict[int, dict] = {}
         for row in rows:
             stored = texts.get(row["text_hash"] or "")
@@ -3193,13 +3206,16 @@ class Store:
             out[int(row["id"])] = {
                 "id": int(row["id"]),
                 "ord": int(row["ord"]),
-                "text": _row_slice(stored, start, start + int(row["len"])) if stored else "",
                 "file_id": int(row["file_id"]),
                 "path": row["path"],
                 "kind": row["kind"],
                 "size": int(row["size"]),
                 "mtime": float(row["mtime"]),
             }
+            if include_text:
+                out[int(row["id"])]["text"] = (
+                    _row_slice(stored, start, start + int(row["len"])) if stored else ""
+                )
         return out
 
     # ------------------------------------------------------- fuzzy / listing
@@ -3251,6 +3267,48 @@ class Store:
             ids,
         ).fetchall()
 
+    def _regex_documents(self) -> Iterator[tuple[int, str]]:
+        """Stream documents in file order, reusing a bounded decoded prefix."""
+        use_cache = self.readonly and self.cache is not None and not self.sealed
+        version = self.conn.execute("PRAGMA data_version").fetchone()[0] if use_cache else None
+        if self._regex_text_version != version:
+            self._regex_texts.clear()
+            self._regex_text_version = version
+            self._regex_text_bytes = 0
+            self._regex_text_complete = False
+
+        args: tuple[int, ...] = ()
+        lower_bound = ""
+        if self._regex_texts:
+            yield from self._regex_texts
+            lower_bound = " AND f.id > ?"
+            args = (self._regex_texts[-1][0],)
+        if self._regex_text_complete:
+            return
+
+        # EXISTS preserves the scan budget for indexes containing text records
+        # without searchable chunks. Resume after the last cached file.
+        cursor = self.conn.execute(
+            "SELECT f.id AS file_id, t.hash, t.raw_len, t.block_size, t.offsets, t.data "
+            "FROM files f JOIN file_texts t ON t.hash = f.text_hash "
+            "WHERE EXISTS (SELECT 1 FROM chunks c WHERE c.file_id = f.id)"
+            + lower_bound + " ORDER BY f.id",
+            args,
+        )
+        for row in cursor:
+            document = (row["file_id"], _row_text(row))
+            if use_cache:
+                cost = getsizeof(document) + getsizeof(document[0]) + getsizeof(document[1]) + 16
+                if (len(self._regex_texts) < REGEX_TEXT_CACHE_FILES
+                        and self._regex_text_bytes + cost <= REGEX_TEXT_CACHE_BYTES):
+                    self._regex_texts.append(document)
+                    self._regex_text_bytes += cost
+                else:
+                    # The cache must remain contiguous in file order.
+                    use_cache = False
+            yield document
+        self._regex_text_complete = use_cache
+
     def regex_chunks(self, pattern: str, limit: int) -> list[dict]:
         """Bounded regex scan over the stored document text.
 
@@ -3267,33 +3325,40 @@ class Store:
             rx = re.compile(pattern)
         except re.error:
             return []
-        cursor = self.conn.execute(
-            "SELECT c.id, c.ord, c.start, c.len, f.id AS file_id, f.path, f.kind, "
-            "f.size, f.mtime, f.text_hash "
-            "FROM chunks c JOIN files f ON f.id = c.file_id ORDER BY c.file_id, c.ord"
-        )
-        # Load every text row up front in a handful of queries: asking per file
-        # would add 12 000 round trips (~0.6 s) to a scan that is already the
-        # most expensive query in the app.
-        stored = self.text_rows(
-            row[0] for row in self.conn.execute(
-                "SELECT text_hash FROM files WHERE text_hash IS NOT NULL"
-            )
-        )
+        # A cached prefix and newly fetched spans must see one SQLite version
+        # even if the watcher commits while a search is reading the corpus.
+        snapshot = self.readonly and self.cache is not None and not self.conn.in_transaction
+        if snapshot:
+            self.conn.execute("BEGIN")
+        try:
+            return self._match_regex_chunks(rx, limit)
+        finally:
+            if snapshot:
+                self.conn.rollback()
+
+    def _match_regex_chunks(self, rx: re.Pattern[str], limit: int) -> list[dict]:
         out: list[dict] = []
         scanned = 0
-        for _, group in groupby(cursor, key=lambda row: int(row["file_id"])):
-            rows = list(group)
-            stored_row = stored.get(rows[0]["text_hash"] or "")
-            text = _row_text(stored_row) if stored_row else ""
+        for file_id, text in self._regex_documents():
             if not text:
                 continue
             scanned += len(text)
             if scanned > MAX_REGEX_SCAN_BYTES:
                 break  # a pathological query must not inflate the whole corpus
-            starts = [int(row["start"]) for row in rows]
-            seen: set[int] = set()
+            rows = None
             for match in rx.finditer(text):
+                if rows is None:
+                    rows = self.conn.execute(
+                        "SELECT c.id, c.ord, c.start, c.len, f.id AS file_id, "
+                        "f.path, f.kind, f.size, f.mtime "
+                        "FROM chunks c JOIN files f ON f.id = c.file_id "
+                        "WHERE c.file_id = ? ORDER BY c.ord",
+                        (file_id,),
+                    ).fetchall()
+                    if not rows:
+                        break
+                    starts = [int(row["start"]) for row in rows]
+                    seen: set[int] = set()
                 position = match.start()
                 index = bisect_right(starts, position) - 1
                 if index < 0:

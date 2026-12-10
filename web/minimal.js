@@ -44,6 +44,8 @@ const state = {
   detailsSeq: 0,
   filter: "",   // "" = all, or docs / image / screenshot
   order: "desc", // date direction for the recents feed and search sort
+  compareAvailable: false,
+  compareActive: false,
 };
 
 // Borderless native shell controls. The bridge is injected by shell-app;
@@ -52,7 +54,10 @@ function shellAction(action) {
   try { window.pywebview?.api?.[action]?.(); } catch (error) { /* not in a shell */ }
 }
 $("win-hide")?.addEventListener("click", () => shellAction("hide"));
-$("win-quit")?.addEventListener("click", () => shellAction("quit"));
+$("win-quit")?.addEventListener("click", () => {
+  const action = $("win-quit").dataset.closeAction || "hide";
+  shellAction(action);
+});
 
 // While the settings pane is open (or under the pointer) the result grid must
 // stay still: no requests, no repaint, no wheel scrolling through it.
@@ -153,6 +158,114 @@ function render() {
   closeHover();
 }
 
+function renderCompareColumn(engine, data, elapsed, error) {
+  const pane = $(`compare-${engine}`);
+  const results = $(`compare-${engine}-results`);
+  const count = $(`compare-${engine}-count`);
+  pane.setAttribute("aria-busy", "false");
+  if (error) {
+    count.textContent = "";
+    const code = ["start_failed", "start_timeout", "not_running", "search_failed", "cli_not_found", "index_not_found"].includes(error)
+      ? error : "search_failed";
+    results.innerHTML = `<div class="compare-message error" role="status">${esc(t(`compare.error.${code}`))}</div>`;
+    return;
+  }
+  const rows = engine === "kensaku" ? (data.results || []) : (data.hits || []);
+  count.textContent = t("compare.count", { count: data.total ?? rows.length, ms: Math.round(elapsed) });
+  results.innerHTML = rows.length ? rows.map((row) => {
+    const path = String(row.path || row.name || "");
+    const name = String(row.name || path.split(/[\\/]/).pop() || path);
+    const snippet = String(row.snippet || "").trim();
+    return `<article class="compare-result">
+      <div class="compare-result-name" title="${esc(name)}">${esc(name)}</div>
+      <div class="compare-result-path" title="${esc(path)}">${esc(path)}</div>
+      <div class="compare-result-snippet">${esc(snippet || t("compare.noSnippet"))}</div>
+    </article>`;
+  }).join("") : `<div class="compare-message">${esc(t("compare.noMatches"))}</div>`;
+}
+
+async function loadComparison(seq, query) {
+  const panel = $("compare-panel");
+  panel.hidden = false;
+  const kensakuPane = $("compare-kensaku");
+  const autofindPane = $("compare-autofind");
+  if (!query) {
+    for (const [pane, engine] of [[kensakuPane, "kensaku"], [autofindPane, "autofind"]]) {
+      pane.setAttribute("aria-busy", "false");
+      $(`compare-${engine}-count`).textContent = "";
+      $(`compare-${engine}-results`).innerHTML = `<div class="compare-message">${esc(t("compare.empty"))}</div>`;
+    }
+    return;
+  }
+  for (const [pane, engine] of [[kensakuPane, "kensaku"], [autofindPane, "autofind"]]) {
+    pane.setAttribute("aria-busy", "true");
+    $(`compare-${engine}-count`).textContent = "";
+    $(`compare-${engine}-results`).innerHTML = `<div class="compare-message" role="status">${esc(t("compare.searching"))}</div>`;
+  }
+  const timed = async (request) => {
+    const start = performance.now();
+    try { return { data: await request(), elapsed: performance.now() - start, error: null }; }
+    catch (error) { return { data: null, elapsed: performance.now() - start, error: error.message }; }
+  };
+  const params = new URLSearchParams({ q: query, limit: "12" });
+  await Promise.all(["kensaku", "autofind"].map(async (engine) => {
+    const result = await timed(() => api(`/api/compare/${engine}/search?${params}`));
+    if (seq === state.seq && state.compareActive) {
+      renderCompareColumn(engine, result.data, result.elapsed, result.error);
+    }
+  }));
+}
+
+async function loadCompareAvailability() {
+  const button = $("compare-toggle");
+  const hint = $("compare-hint");
+  try {
+    const status = await api("/api/compare/kensaku/status");
+    state.compareAvailable = Boolean(status.available);
+    const reason = status.reason === "cli_not_found" ? "cli" : status.reason === "index_not_found" ? "index" : "failed";
+    button.title = state.compareAvailable ? t("compare.toggleTitle") : t(`compare.disabled.${reason}`);
+    hint.textContent = state.compareAvailable ? "" : t(`compare.disabled.${reason}`);
+  } catch (error) {
+    state.compareAvailable = false;
+    button.title = t("compare.disabled.failed");
+    hint.textContent = t("compare.disabled.failed");
+  }
+  button.disabled = !state.compareAvailable;
+  hint.hidden = state.compareAvailable;
+}
+
+$("compare-toggle").addEventListener("click", async () => {
+  const button = $("compare-toggle");
+  if (button.disabled) return;
+  button.disabled = true;
+  if (!state.compareActive) {
+    $("compare-hint").hidden = false;
+    $("compare-hint").textContent = t("compare.starting");
+    try {
+      await api("/api/compare/kensaku/start", { method: "POST" });
+      state.compareActive = true;
+      document.querySelector(".app").classList.add("kensaku-compare");
+      button.setAttribute("aria-pressed", "true");
+      $("compare-hint").hidden = true;
+      await load();
+    } catch (error) {
+      const code = ["start_failed", "start_timeout", "cli_not_found", "index_not_found"].includes(error.message)
+        ? error.message : "start_failed";
+      $("compare-hint").textContent = t(`compare.error.${code}`);
+      $("compare-hint").hidden = false;
+    }
+  } else {
+    state.compareActive = false;
+    state.seq += 1;
+    document.querySelector(".app").classList.remove("kensaku-compare");
+    button.setAttribute("aria-pressed", "false");
+    $("compare-panel").hidden = true;
+    await api("/api/compare/kensaku/stop", { method: "POST" }).catch(() => {});
+    await load();
+  }
+  button.disabled = !state.compareAvailable;
+});
+
 function select(index) {
   if (!state.items.length) return;
   const next = Math.max(0, Math.min(index, state.items.length - 1));
@@ -193,6 +306,7 @@ async function load() {
   state.pending = false;
   const seq = ++state.seq;
   const query = state.query.trim();
+  if (state.compareActive) return loadComparison(seq, query);
   const kind = state.filter ? `&kind=${state.filter}` : "";
   const order = state.order === "asc" ? "&order=asc" : "";
   const sort = state.order === "asc" ? "oldest" : "newest";
@@ -809,6 +923,7 @@ function refreshMinimalText() {
   if (!$("details").hidden) showDetails();
 }
 
+loadCompareAvailability();
 load();
 loadStats();
 loadWatchState();

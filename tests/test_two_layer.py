@@ -399,6 +399,29 @@ class StoreLevelTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_regex_cache_resumes_and_detects_database_changes(self):
+        from core.store import Store, VectorCache
+
+        writer = self._store()
+        try:
+            first = writer.upsert_file("first.txt", 10, 1.0, "x", "doc")
+            writer.replace_chunks(first, "old first", None, None)
+            second = writer.upsert_file("second.txt", 10, 1.0, "y", "doc")
+            writer.replace_chunks(second, "old second", None, None)
+            writer.commit()
+            reader = Store(self.db, readonly=True, cache=VectorCache())
+            try:
+                self.assertEqual([r["file_id"] for r in reader.regex_chunks("old", 1)], [first])
+                self.assertEqual([r["file_id"] for r in reader.regex_chunks("old", 10)], [first, second])
+                writer.replace_chunks(first, "new first", None, None)
+                writer.commit()
+                self.assertEqual([r["file_id"] for r in reader.regex_chunks("old", 10)], [second])
+                self.assertEqual([r["file_id"] for r in reader.regex_chunks("new", 10)], [first])
+            finally:
+                reader.close()
+        finally:
+            writer.close()
+
 
 if __name__ == "__main__":
     unittest.main()

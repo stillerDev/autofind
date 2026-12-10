@@ -41,8 +41,6 @@ import numpy as np
 from . import (
     DEFAULT_PORT,  # one definition in core/__init__.py, re-exported
     autostart,
-    migrate,
-    transfer,
 )
 from . import vault as vault_mod
 from .__version__ import __version__ as _APP_VERSION
@@ -79,12 +77,9 @@ from .hotkeys import (
 from .hotkeys import (
     conflicts as hotkey_conflicts,
 )
-from .indexer import IndexStats, run_index
 from .logger import Logger
-from .mcp import McpServer
 from .memguard import SoftLimit
 from .nameindex import NAME_CACHE
-from .ocr import engine_report
 from .personal import expand_aliases
 from .privacy import describe as describe_privacy
 from .privacy import indexed_sensitive, purge_indexed
@@ -92,7 +87,6 @@ from .query import Range, understand
 from .scanner import dedupe_roots
 from .search import search_page, similar_images, visual_text_search
 from .store import Store, VectorCache
-from .watch import Watcher
 
 # Paranoid-mode job state: one (un)seal at a time, polled by /api/seal.
 _SEAL: dict = {"working": False, "action": None, "done": 0, "total": 0,
@@ -249,7 +243,9 @@ class IndexJob:
                 self.status = status
                 self.path = path
 
-            stats: IndexStats = run_index(
+            from .indexer import run_index
+
+            stats = run_index(
                 roots, config, store, embedder, visual, prune=prune, progress=progress,
                 # Started from the window, so the window keeps its cores: the
                 # extractors run below normal and the pool leaves headroom.
@@ -590,6 +586,9 @@ GET_ROUTES: dict[str, tuple[str, str]] = {
     "/api/log": ("_log", "query"),
     "/api/onboarding": ("_onboarding", "none"),
     "/api/import/kensaku": ("_kensaku_scan", "none"),
+    "/api/compare/kensaku/status": ("_kensaku_compare_status", "none"),
+    "/api/compare/kensaku/search": ("_kensaku_compare_search", "query"),
+    "/api/compare/autofind/search": ("_autofind_compare_search", "query"),
     "/api/thumb": ("_thumb", "query"),
     "/api/ocr-boxes": ("_ocr_boxes", "query"),
     "/api/preview": ("_preview", "query"),
@@ -669,6 +668,8 @@ POST_ROUTES: dict[str, tuple[str, str]] = {
     "/api/onboarding/reset": ("_onboarding_reset", "none"),
     "/api/autostart": ("_autostart", "payload"),
     "/api/import/kensaku": ("_kensaku_import", "none"),
+    "/api/compare/kensaku/start": ("_kensaku_compare_start", "none"),
+    "/api/compare/kensaku/stop": ("_kensaku_compare_stop", "none"),
     "/api/focus": ("_post_focus", "none"),
     "/api/vault": ("_set_vault", "payload"),
     "/api/vault/passphrase": ("_set_vault", "payload"),
@@ -909,6 +910,7 @@ class Handler(BaseHTTPRequestHandler):
     # which intermittently costs ~15 ms on Windows and wrecks p95 even when
     # the cached search itself takes under a millisecond.
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
     config: IndexConfig
     db_path: Path
     # Set by the desktop app so a second launch can raise the existing window
@@ -1100,6 +1102,8 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def _ocr_report(self) -> None:
+        from .ocr import engine_report
+
         self._json(engine_report(self.config.ocr_languages))
 
     def _log(self, query: dict) -> None:
@@ -1535,7 +1539,8 @@ class Handler(BaseHTTPRequestHandler):
             },
         })
 
-    def _run_search(self, query: dict, limit: int | None = None, visual: bool = True) -> dict:
+    def _run_search(self, query: dict, limit: int | None = None, visual: bool = True,
+                    comparison: bool = False) -> dict:
         """Parse the request and run one page.
 
         Both the window and the export button go through here, so an exported
@@ -1599,7 +1604,7 @@ class Handler(BaseHTTPRequestHandler):
                 parsed=parsed, usage=store.usage_map(), applied=applied,
                 doc_dates=docdate, fuzzy_fast=True,
             )
-            tags = store.tags_for(hit.file_id for hit in page.hits)
+            tags = {} if comparison else store.tags_for(hit.file_id for hit in page.hits)
             # Visual text search only makes sense when the query still has free
             # text and the corpus has images to match against; a pure filter
             # query would send nonsense to the image model, and loading a
@@ -1612,7 +1617,7 @@ class Handler(BaseHTTPRequestHandler):
                     if getattr(visual_embedder, "supports_text", False)
                     else []
                 )
-            if page.total == 0 and parsed.text:
+            if not comparison and page.total == 0 and parsed.text:
                 # Must run before the store goes back to the pool: a lent Store
                 # belongs to one request at a time, and using it after release
                 # would race the next request that acquires it.
@@ -1644,8 +1649,13 @@ class Handler(BaseHTTPRequestHandler):
             "translation": translation,
         }
 
-    def _search(self, query: dict) -> None:
-        cache_key = json.dumps(query, sort_keys=True, default=str)
+    def _autofind_compare_search(self, query: dict) -> None:
+        self._search(query, comparison=True)
+
+    def _search(self, query: dict, *, comparison: bool = False) -> None:
+        cache_key = ("compare:" if comparison else "") + json.dumps(
+            query, sort_keys=True, default=str
+        )
         with STATE.search_lock:
             cached = STATE.search_cache.get(cache_key)
         if cached is not None:
@@ -1655,13 +1665,27 @@ class Handler(BaseHTTPRequestHandler):
         # The boot warm-up replays searches on behalf of the app; those must
         # not appear in the user's own recent-search history.
         warmup = (query.get("warmup") or [""])[0] in ("1", "true", "True")
-        if text and len(text) > 2 and not warmup:
+        if text and len(text) > 2 and not warmup and not comparison:
             try:
                 # recent searches are a write; on a read-only connection the
                 # table would silently stay empty forever
                 self._write(lambda store: store.save_search_query(text), invalidate=False)
             except Exception:
                 pass
+        if comparison:
+            result = self._run_search(query, visual=False, comparison=True)
+            page = result["page"]
+            payload = {
+                "ms": round(result["elapsed"], 1),
+                "total": page.total if page else 0,
+                "approx": page.approx if page else False,
+                "hits": [
+                    {"path": hit.path, "name": hit.name, "snippet": hit.snippet}
+                    for hit in (page.hits if page else [])
+                ],
+            }
+            self._send_search_result(cache_key, payload)
+            return
         result = self._run_search(query)
         text = result["text"]
         if not text:
@@ -1727,8 +1751,11 @@ class Handler(BaseHTTPRequestHandler):
                     for image in result["images"]
                 ],
         }
+        self._send_search_result(cache_key, payload)
+
+    def _send_search_result(self, cache_key: str, payload: dict) -> None:
+        blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         with STATE.search_lock:
-            blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             STATE.search_cache[cache_key] = blob
             prune_search_cache()
         self._send(200, blob)
@@ -1828,6 +1855,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"db": str(self.db_path), **stats})
 
     def _status(self) -> None:
+        from .ocr import engine_report
+
         text_embedder = get_embedder("auto", self.config.model_dir)
         visual = get_visual_embedder(self.config.model_dir)
         self._json(
@@ -1861,6 +1890,8 @@ class Handler(BaseHTTPRequestHandler):
     def _kensaku_scan(self) -> None:
         """Report what a kensaku config would give us, without writing anything."""
         try:
+            from . import migrate
+
             sources = migrate.find_sources()
         except Exception as exc:  # a broken foreign config must not break setup
             self._error(f"{type(exc).__name__}: {exc}", 500)
@@ -1878,12 +1909,65 @@ class Handler(BaseHTTPRequestHandler):
             }
         )
 
+    def _kensaku_compare_status(self) -> None:
+        """Whether the read-only Kensaku CLI and its local index are available."""
+        from . import kensaku_compare
+
+        try:
+            self._json(kensaku_compare.COMPARISON.status())
+        except Exception:
+            self._json({"available": False, "running": False, "reason": "check_failed"})
+
+    def _kensaku_compare_start(self) -> None:
+        """Start the local Kensaku search bridge after an explicit UI opt-in."""
+        from . import kensaku_compare
+
+        try:
+            self._json(kensaku_compare.COMPARISON.start())
+        except kensaku_compare.KensakuCompareError as exc:
+            self._json({"available": False, "running": False, "error": exc.code}, 503)
+        except Exception:
+            self._json({"available": False, "running": False, "error": "start_failed"}, 503)
+
+    def _kensaku_compare_stop(self) -> None:
+        """Stop only the Kensaku CLI process started by this AutoFind session."""
+        from . import kensaku_compare
+
+        try:
+            self._json(kensaku_compare.COMPARISON.stop())
+        except Exception:
+            self._json({"running": False, "error": "stop_failed"}, 500)
+
+    def _kensaku_compare_search(self, query: dict) -> None:
+        """Proxy one read-only query to Kensaku's loopback HTTP search API."""
+        from . import kensaku_compare
+
+        text = (query.get("q") or [""])[0].strip()
+        if not text:
+            self._json({"results": [], "total": 0})
+            return
+        if len(text) > 2048:
+            self._json({"error": "query_too_long"}, 400)
+            return
+        try:
+            limit = int((query.get("limit") or [12])[0])
+        except (TypeError, ValueError):
+            limit = 12
+        try:
+            self._json(kensaku_compare.COMPARISON.search(text, limit))
+        except kensaku_compare.KensakuCompareError as exc:
+            self._json({"error": exc.code}, 502)
+        except Exception:
+            self._json({"error": "search_failed"}, 502)
+
     def _kensaku_import(self) -> None:
         """Copy pins, saved searches and dictionary words from a kensaku install."""
         if STATE.job.running:
             self._error("indexing is running; try again when it finishes", 409)
             return
         try:
+            from . import migrate
+
             sources = migrate.find_sources()
         except Exception as exc:
             self._error(f"{type(exc).__name__}: {exc}", 500)
@@ -2637,6 +2721,8 @@ class Handler(BaseHTTPRequestHandler):
                 f"autofind-backup-{time.strftime('%Y%m%d-%H%M%S')}"
                 f"-{secrets.token_hex(2)}.zip"
             )
+            from . import transfer
+
             manifest = transfer.export_index(self.db_path, archive)
             archive_size = archive.stat().st_size
         except (OSError, ValueError) as exc:
@@ -2901,6 +2987,9 @@ class Handler(BaseHTTPRequestHandler):
         """
         file_id = _int_param(query, "id", 0, 0)
         limit = _int_param(query, "chars", 1600, 1, 8000)
+        requested_query = (query.get("q") or [""])[0][:512]
+        if requested_query:
+            from .search import make_snippet
         store = self._store()
         try:
             row = store.file_by_id(file_id)
@@ -2912,11 +3001,17 @@ class Handler(BaseHTTPRequestHandler):
                 "SELECT opens FROM usage WHERE file_id = ?", (file_id,)
             ).fetchone()
             try:
-                text = store.file_text(file_id)[:limit]
+                full_text = store.file_text(file_id)
+                if requested_query:
+                    text = make_snippet(full_text, requested_query, window=limit)
+                else:
+                    text = full_text[:limit]
+                text_truncated = len(full_text) > len(text)
             except vault_mod.VaultError:
                 # A sealed text row without a loaded key must not kill the
                 # whole Quick Look: meta, thumbnail and actions stay usable.
                 text = ""
+                text_truncated = False
             # Older indexes have no extracted body for files that used to be
             # "other". Parse on demand so Quick Look shows what is inside even
             # before the next full index run.
@@ -2942,14 +3037,20 @@ class Handler(BaseHTTPRequestHandler):
                 "opens": int(usage["opens"]) if usage else 0,
                 "exists": Path(row["path"]).exists(),
                 "text": text,
-                "truncated": len(text) >= limit,
+                "truncated": text_truncated,
                 "image": None
                 if image is None
                 else {
                     "width": image["width"],
                     "height": image["height"],
                     "thumb": _thumb_url(file_id),
-                    "ocr": _json_text(image["ocr_text"])[:limit],
+                    "ocr": (
+                        make_snippet(
+                            _json_text(image["ocr_text"]), requested_query, window=limit
+                        )
+                        if requested_query
+                        else _json_text(image["ocr_text"])[:limit]
+                    ),
                 },
             }
         )
@@ -3180,9 +3281,6 @@ class Handler(BaseHTTPRequestHandler):
         if not _mcp_token_ok(self.headers.get("Authorization")):
             self._json({"error": "unauthorized"}, 401)
             return
-        if STATE.mcp is None:
-            self._json({"error": "mcp not enabled"}, 503)
-            return
 
         messages = payload if isinstance(payload, list) else [payload]
         responses = []
@@ -3194,6 +3292,10 @@ class Handler(BaseHTTPRequestHandler):
                 # is off, but that removes the error, not the race. Serialize
                 # tool calls so two HTTP requests cannot use it at once.
                 with MCP_LOCK:
+                    if STATE.mcp is None:
+                        from .mcp import McpServer
+
+                        STATE.mcp = McpServer(self.db_path, self.config)
                     response = STATE.mcp.handle(message)
             except Exception as exc:  # a bad call must not drop the session
                 response = {
@@ -3260,6 +3362,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if STATE.watcher is not None:
                 STATE.watcher.stop()
+            from .watch import Watcher
+
             STATE.watcher = Watcher(
                 wanted, self.config, self.db_path,
                 pause_when=lambda: STATE.job.running,
@@ -3459,7 +3563,7 @@ def start_server(
     # bind. Either way the URL must describe the socket we actually own.
     bound_port = server.server_address[1]
 
-    STATE.mcp = McpServer(db_path, config)
+    STATE.mcp = None
     STATE.mcp_token = mcp_token(config)
     # A fresh CSRF token per boot: a stale page from a previous run (or one
     # left open across a restart) must not keep working.

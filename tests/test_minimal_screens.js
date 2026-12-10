@@ -206,7 +206,8 @@ check("screens scroll with a quiet thin bar, not the fat default",
   css.includes("::-webkit-scrollbar-thumb") && css.includes("scrollbar-width: thin") &&
   css.includes("::-webkit-scrollbar-track { background: transparent; }"));
 check("the eye icon is replaced by the menu-layout tiles",
-  !html.includes('M2 12s3.5-6.5') && (html.match(/rx="1\.5"/g) || []).length === 12);
+  !html.includes('M2 12s3.5-6.5') &&
+  /data-menu-style="minimal"[\s\S]*?class="p-filters"[\s\S]*?class="m-tile"/.test(html));
 
 // Progress tells the truth: statuses are localized, the scan phase shows
 // found files instead of a percent, the bar holds 99% until the run really

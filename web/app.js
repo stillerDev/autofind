@@ -417,6 +417,8 @@ const state = {
   exclusions: [],
   noteText: "",
   previewId: 0,
+  compareAvailable: false,
+  compareActive: false,
 };
 
 /* ----------------------------------------------------------------- hotkeys */
@@ -970,6 +972,86 @@ function searchParams(offset) {
   return params;
 }
 
+function compareErrorText(code) {
+  const known = ["start_failed", "start_timeout", "not_running", "search_failed", "cli_not_found", "index_not_found"];
+  return t(`compare.error.${known.includes(code) ? code : "search_failed"}`);
+}
+
+function renderCompareShell() {
+  const content = $("content");
+  content.innerHTML = `
+    <section class="compare-workbench" aria-labelledby="compare-heading">
+      <header class="compare-intro">
+        <h1 id="compare-heading">${esc(t("compare.title"))}</h1>
+        <p>${esc(t("compare.note"))}</p>
+      </header>
+      <div class="compare-grid">
+        <section class="compare-pane" id="compare-kensaku" aria-labelledby="compare-kensaku-title" aria-busy="false">
+          <div class="compare-pane-head"><span class="compare-engine-mark" aria-hidden="true">K</span>
+            <div><div class="compare-engine-title" id="compare-kensaku-title">${esc(t("compare.kensaku"))}</div><div class="compare-engine-meta">${esc(t("compare.local"))}</div></div>
+            <div class="compare-result-count" id="compare-kensaku-count"></div>
+          </div><div class="compare-results" id="compare-kensaku-results" aria-live="polite"></div>
+        </section>
+        <section class="compare-pane" id="compare-autofind" aria-labelledby="compare-autofind-title" aria-busy="false">
+          <div class="compare-pane-head"><span class="compare-engine-mark" aria-hidden="true">A</span>
+            <div><div class="compare-engine-title" id="compare-autofind-title">${esc(t("compare.autofind"))}</div><div class="compare-engine-meta">${esc(t("compare.local"))}</div></div>
+            <div class="compare-result-count" id="compare-autofind-count"></div>
+          </div><div class="compare-results" id="compare-autofind-results" aria-live="polite"></div>
+        </section>
+      </div>
+    </section>`;
+}
+
+function renderCompareColumn(engine, data, elapsed, error) {
+  const pane = $(`compare-${engine}`);
+  const results = $(`compare-${engine}-results`);
+  const count = $(`compare-${engine}-count`);
+  if (!pane || !results || !count) return;
+  pane.setAttribute("aria-busy", "false");
+  if (error) {
+    count.textContent = "";
+    results.innerHTML = `<div class="compare-error" role="status">${esc(compareErrorText(error))}</div>`;
+    return;
+  }
+  const rows = engine === "kensaku" ? (data.results || []) : (data.hits || []);
+  const total = data.total ?? rows.length;
+  count.textContent = t("compare.count", { count: total, ms: Math.round(elapsed) });
+  results.innerHTML = rows.length ? rows.map((row) => {
+    const path = String(row.path || row.name || "");
+    const name = String(row.name || path.split(/[\\/]/).pop() || path);
+    const snippet = String(row.snippet || "").trim();
+    return `<article class="compare-result">
+      <div class="compare-result-name" title="${esc(name)}">${esc(name)}</div>
+      <div class="compare-result-path" title="${esc(path)}">${esc(path)}</div>
+      <div class="compare-result-snippet">${esc(snippet || t("compare.noSnippet"))}</div>
+    </article>`;
+  }).join("") : `<div class="compare-empty">${esc(t("compare.noMatches"))}</div>`;
+}
+
+async function runCompareSearch(seq) {
+  renderCompareShell();
+  const query = state.query;
+  const kensakuPane = $("compare-kensaku");
+  const autofindPane = $("compare-autofind");
+  kensakuPane.setAttribute("aria-busy", "true");
+  autofindPane.setAttribute("aria-busy", "true");
+  $("compare-kensaku-results").innerHTML = `<div class="compare-empty" role="status">${esc(t("compare.searching"))}</div>`;
+  $("compare-autofind-results").innerHTML = `<div class="compare-empty" role="status">${esc(t("compare.searching"))}</div>`;
+  const timed = async (request) => {
+    const started = performance.now();
+    try { return { data: await request(), elapsed: performance.now() - started, error: null }; }
+    catch (error) { return { data: null, elapsed: performance.now() - started, error: error.message }; }
+  };
+  $("meta").textContent = "";
+  const params = new URLSearchParams({ q: query, limit: String(RESULT_PAGE_SIZE) });
+  await Promise.all(["kensaku", "autofind"].map(async (engine) => {
+    const result = await timed(() => api(`/api/compare/${engine}/search?${params}`));
+    if (seq === state.searchSeq && state.compareActive) {
+      renderCompareColumn(engine, result.data, result.elapsed, result.error);
+    }
+  }));
+}
+
 async function runSearch(options = {}) {
   const append = Boolean(options.append);
   const rawQuery = $("q").value.trim();
@@ -983,6 +1065,17 @@ async function runSearch(options = {}) {
     noteNaturalDate(compiled.changes);
   }
   $("save-btn").classList.toggle("show", Boolean(state.query));
+  if (state.compareActive) {
+    const seq = ++state.searchSeq;
+    if (!state.query) {
+      renderCompareShell();
+      $("compare-kensaku-results").innerHTML = `<div class="compare-empty">${esc(t("compare.empty"))}</div>`;
+      $("compare-autofind-results").innerHTML = `<div class="compare-empty">${esc(t("compare.empty"))}</div>`;
+      return;
+    }
+    runCompareSearch(seq);
+    return;
+  }
   if (!state.query) {
     // Invalidate a response already in flight for the previous query.
     state.searchSeq += 1;
@@ -1169,7 +1262,7 @@ function card(hit, index, order = 0) {
       ${thumbZone(hit)}
       <div class="gbody">
         <div class="gtitle">
-          <a class="gname" data-open="${hit.file_id}" title="${esc(hit.path)}">${esc(hit.name)}</a>
+          <a class="gname" data-preview="${hit.file_id}" title="${esc(hit.path)}">${esc(hit.name)}</a>
           <span class="badge">${esc(hit.kind)}</span>
           ${channels}
           ${group}
@@ -1907,6 +2000,7 @@ function selectedDups() {
 /* ------------------------------------------------------------ open + delete */
 
 async function openFile(id, reveal) {
+  hideHoverPreview();
   try {
     // POST, not GET: a GET would be reachable as <img src="/api/open?id=1">
     // from any page the user visits, and the response is an executable file.
@@ -2150,6 +2244,7 @@ function paintBoxesInto(holder, data, hotWord) {
 }
 
 async function openPreview(fileId) {
+  hideHoverPreview();
   const seq = state.previewSeq = (state.previewSeq || 0) + 1;
   state.previewId = Number(fileId) || 0;
   state.noteText = "";
@@ -2157,7 +2252,7 @@ async function openPreview(fileId) {
   const body = $("preview-body");
   body.innerHTML = `<p class="settings-note">${esc(t("status.checking"))}</p>`;
   try {
-    const data = await api(`/api/preview?id=${fileId}&chars=${QUICKLOOK_PREVIEW_CHARS}`);
+    const data = await api(`/api/preview?id=${fileId}&chars=${QUICKLOOK_PREVIEW_CHARS}&q=${encodeURIComponent(state.query || "")}`);
     if (seq !== state.previewSeq) return;  // a newer preview already won
     const meta = `<p class="pv-meta"><b>${esc(data.name)}</b><br>${esc(data.path)}<br>
       ${fmtSize(data.size)} · ${fmtDate(data.mtime)} · ${esc(t("preview.opened", { n: data.opens }))}</p>`;
@@ -2570,6 +2665,19 @@ function wireWindowControls() {
 
   const wireDataWin = (box) => {
     if (!box) return;
+    if (box.id === "win-controls") {
+      const close = box.querySelector('[data-win="hide"]');
+      let mode = "launcher";
+      try { mode = localStorage.getItem("autofind.minimal.openMode") || "launcher"; } catch (error) { /* default */ }
+      if (close) {
+        const key = mode === "window" ? "win.quit" : "win.hide";
+        close.dataset.win = mode === "window" ? "quit" : "hide";
+        close.dataset.i18nTitle = key;
+        close.dataset.i18nAria = key;
+        close.title = t(key);
+        close.setAttribute("aria-label", t(key));
+      }
+    }
     box.addEventListener("click", (event) => {
       const button = event.target.closest("[data-win]");
       if (!button) return;
@@ -3028,6 +3136,47 @@ function copyText(text) {
 /* ---------------------------------------------------------- event wiring */
 
 function wire() {
+  const compareSwitch = $("compare-switch");
+  api("/api/compare/kensaku/status").then((status) => {
+    state.compareAvailable = Boolean(status.available);
+    compareSwitch.disabled = !state.compareAvailable;
+    const reason = status.reason === "cli_not_found" ? "cli" : status.reason === "index_not_found" ? "index" : "failed";
+    compareSwitch.title = state.compareAvailable ? t("compare.toggleTitle") : t(`compare.disabled.${reason}`);
+    $("compare-status").textContent = state.compareAvailable ? "" : t(`compare.disabled.${reason}`);
+  }).catch(() => {
+    state.compareAvailable = false;
+    compareSwitch.disabled = true;
+    compareSwitch.title = t("compare.disabled.failed");
+    $("compare-status").textContent = t("compare.disabled.failed");
+  });
+  compareSwitch.addEventListener("click", async () => {
+    if (compareSwitch.disabled) return;
+    compareSwitch.disabled = true;
+    if (!state.compareActive) {
+      $("compare-status").textContent = t("compare.starting");
+      try {
+        await api("/api/compare/kensaku/start", { method: "POST" });
+        $("compare-status").textContent = "";
+        state.compareActive = true;
+        document.querySelector(".app").classList.add("compare-mode");
+        compareSwitch.setAttribute("aria-pressed", "true");
+        closeSuggest();
+        await runSearch();
+      } catch (error) {
+        $("compare-status").textContent = "";
+        toast(compareErrorText(error.message));
+      }
+    } else {
+      state.compareActive = false;
+      state.searchSeq += 1;
+      document.querySelector(".app").classList.remove("compare-mode");
+      compareSwitch.setAttribute("aria-pressed", "false");
+      await api("/api/compare/kensaku/stop", { method: "POST" }).catch(() => {});
+      await runSearch();
+    }
+    compareSwitch.disabled = !state.compareAvailable;
+  });
+
   // The Rust shell saves Ctrl+Alt+S screenshots and dispatches this event.
   document.addEventListener("autofind:screenshot", async (event) => {
     const info = event.detail || window.__autofindLastScreenshot || {};
@@ -3072,13 +3221,13 @@ function wire() {
 
   // search box
   const q = $("q");
-  q.addEventListener("input", () => { paintSuggest(); scheduleSearch(); });
-  q.addEventListener("focus", () => { if (q.value) paintSuggest(); });
+  q.addEventListener("input", () => { if (!state.compareActive) paintSuggest(); scheduleSearch(); });
+  q.addEventListener("focus", () => { if (q.value && !state.compareActive) paintSuggest(); });
   q.addEventListener("keydown", (event) => {
     if (event.key === "ArrowDown") { event.preventDefault(); moveSuggest(1); }
     else if (event.key === "ArrowUp") { event.preventDefault(); moveSuggest(-1); }
     else if (event.key === "Enter") {
-      const items = suggestItems(q.value);
+      const items = state.compareActive ? [] : suggestItems(q.value);
       if (suggestIndex >= 0 && items[suggestIndex]) {
         event.preventDefault();
         applySuggestion(items[suggestIndex]);
@@ -4048,16 +4197,23 @@ function wireHover() {
   host.addEventListener("mouseleave", hide);
 }
 
+function hideHoverPreview() {
+  clearTimeout(state.hoverTimer);
+  state.hoverId = 0;
+  const host = $("hover-preview");
+  if (host) host.hidden = true;
+}
+
 async function showHover(id, cardNode) {
   const host = $("hover-preview");
   if (!host || id !== state.hoverId || !cardNode.isConnected) return;
   try {
-    const data = await api(`/api/preview?id=${id}&chars=${HOVER_PREVIEW_CHARS}`);
+    const data = await api(`/api/preview?id=${id}&chars=${HOVER_PREVIEW_CHARS}&q=${encodeURIComponent(state.query || "")}`);
     if (id !== state.hoverId) return;
     const body = data.image
       ? `${data.image.thumb ? `<img class="hv-thumb" src="${data.image.thumb}" alt="">` : ""}
-         ${data.image.ocr ? `<div class="hv-text">${highlight(String(data.image.ocr).slice(0, 300), state.query, 2)}</div>` : ""}`
-      : `<div class="hv-text">${highlight(String(data.text || "").slice(0, 600), state.query, 2)}</div>`;
+         ${data.image.ocr ? `<div class="hv-text">${highlight(String(data.image.ocr), state.query, 2)}</div>` : ""}`
+      : `<div class="hv-text">${highlight(String(data.text || ""), state.query, 2)}</div>`;
     host.innerHTML = `<div class="hv-head">${esc(data.name || "")}</div>${body}`;
     const rect = cardNode.getBoundingClientRect();
     host.hidden = false;

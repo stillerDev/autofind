@@ -51,18 +51,27 @@ if not defined PY (
   exit /b 1
 )
 
+set "PYW="
+for %%I in (pythonw.exe) do if exist "%%~$PATH:I" set "PYW=%%~$PATH:I"
+if defined PYW (
+  call :check_dependencies
+  if errorlevel 1 (
+    echo Не удалось установить зависимости AutoFind.
+    pause
+    exit /b 1
+  )
+  start "" "%PYW%" "%~dp0run.py" %*
+  exit /b 0
+)
+
+%PY% "%~dp0tools\launch_checked.py" %*
+if errorlevel 1 pause
+exit /b
+
+:check_dependencies
 %PY% -c "import numpy, PIL" >nul 2>nul
 if errorlevel 1 (
   echo Устанавливаются зависимости: это займёт минуту при первом запуске...
   %PY% -m pip install -r requirements.txt
 )
-
-set "PYW="
-for %%I in (pythonw.exe) do if exist "%%~$PATH:I" set "PYW=%%~$PATH:I"
-if defined PYW (
-  start "" "%PYW%" "%~dp0run.py" %*
-  exit /b 0
-)
-
-%PY% run.py %*
-if errorlevel 1 pause
+exit /b

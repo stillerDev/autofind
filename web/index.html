@@ -252,7 +252,7 @@
       </div>
     </div>
 
-    <nav class="menu" aria-label="File type">
+    <nav class="menu" data-i18n-aria="compare.menuAria" aria-label="Search options">
       <button class="chip active" data-kind="" data-i18n="kind.all">All</button>
       <button class="chip" data-kind="docs" data-i18n="kind.docs">Documents</button>
       <button class="chip" data-kind="code" data-i18n="kind.code">Code</button>
@@ -261,6 +261,16 @@
       <button class="chip" data-kind="image" data-i18n="kind.image">Screenshots</button>
       <button class="chip" data-kind="email" data-i18n="kind.email">Mail</button>
       <button class="chip" data-kind="archive" data-i18n="kind.archive">Archives</button>
+      <button class="chip compare-switch" id="compare-switch" type="button"
+              aria-pressed="false" disabled data-i18n-title="compare.disabled.failed">
+        <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="2.5" y="3.5" width="6" height="13" rx="1.5"></rect>
+          <rect x="11.5" y="3.5" width="6" height="13" rx="1.5"></rect>
+          <path d="M5 6.5h1M5 9h1M13.5 6.5h1M13.5 9h1"></path>
+        </svg>
+        <span data-i18n="compare.toggle">Compare with Kensaku</span>
+      </button>
+      <span class="compare-availability" id="compare-status" role="status" aria-live="polite"></span>
     </nav>
 
     <div class="tools">

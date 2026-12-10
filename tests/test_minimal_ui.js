@@ -104,7 +104,8 @@ check("gear is the smooth cog in both styles",
 const i18nSource = fs.readFileSync(path.join(root, "web/i18n.js"), "utf8");
 
 check("quick filter chips sit above the grid",
-  /id="grid-filters"[\s\S]{0,900}id="grid"/.test(html));
+  html.indexOf('id="grid-filters"') >= 0 &&
+  html.indexOf('id="grid-filters"') < html.indexOf('id="grid"'));
 check("filter chips cover docs, images and screenshots",
   ["docs", "image", "screenshot"]
     .every((kind) => html.includes(`data-filter="${kind}"`)));

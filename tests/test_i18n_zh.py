@@ -41,6 +41,8 @@ NEUTRAL_IN_ZH = {
     "kind.pdf", "kind.docx", "typeVal.pdf", "cal.monthYear",
     "alias.added", "types.mask", "panel.sealWorking",
     "unit.kb", "unit.mb", "unit.gb",
+    # Product names are brand labels, not untranslated interface copy.
+    "compare.kensaku", "compare.autofind",
 }
 
 PLACEHOLDER = re.compile(r"\{(\w+)\}")

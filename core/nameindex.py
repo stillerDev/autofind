@@ -26,12 +26,13 @@ UI server picks up an index run without a restart.
 
 from __future__ import annotations
 
-from array import array
 import hashlib
 import re
 import threading
 import time
+from array import array
 from collections.abc import Sequence
+from itertools import chain
 from pathlib import Path
 
 from .lazynp import np
@@ -130,8 +131,8 @@ class NameIndex:
     __slots__ = (
         "_kinds_view",
         "_lowered_view",
-        "_names_view",
         "_name_order",
+        "_names_view",
         "_newest_order",
         "_newest_times",
         "_paths_view",
@@ -570,16 +571,10 @@ class NameIndex:
         return sorted(best.items(), key=lambda item: -item[1])[:limit]
 
     @staticmethod
-    def _literal_positions(buf, offsets, needle: str) -> set[int]:
-        """File positions whose record in `buf` contains `needle` verbatim.
-
-        One C-level regex scan over the joined blob plus one searchsorted per
-        hit; the same primitive the literal tier uses, reused for paths so a
-        folder token can satisfy one word of a multi-word query.
-        """
-        encoded = needle.encode("utf-8", "surrogatepass")
+    def _literal_positions(matches, offsets) -> set[int]:
+        """Map byte positions in the joined blob to file positions."""
         starts = np.fromiter(
-            (match.start() for match in re.finditer(re.escape(encoded), memoryview(buf))),
+            (match.start() for match in matches),
             dtype=np.int64,
         )
         if not len(starts):
@@ -590,16 +585,30 @@ class NameIndex:
 
     def _all_tokens(self, tokens: Sequence[str], limit: int) -> list[tuple[int, float]]:
         """Names/paths containing every token, ranked above single-token hits."""
-        name_hits: list[set[int]] = []
-        path_hits: list[set[int]] = []
-        matched: set[int] | None = None
+        names = memoryview(self.blob)
+        paths = memoryview(self.path_lower_array)
+        probes = []
+        # If any token is absent, skip expanding the other tokens into
+        # positions. Their first matches also seed the real scan on success.
         for token in tokens:
             if len(token) < 2:
                 return []
-            in_name = self._literal_positions(self.blob, self.offsets, token)
-            in_path = self._literal_positions(
-                self.path_lower_array, self.path_lower_offsets, token
-            )
+            pattern = re.compile(re.escape(token.encode("utf-8", "surrogatepass")))
+            name_matches, path_matches = pattern.finditer(names), pattern.finditer(paths)
+            first_name, first_path = next(name_matches, None), next(path_matches, None)
+            if first_name is None and first_path is None:
+                return []
+            probes.append((
+                chain((first_name,), name_matches) if first_name is not None else (),
+                chain((first_path,), path_matches) if first_path is not None else (),
+            ))
+
+        name_hits: list[set[int]] = []
+        path_hits: list[set[int]] = []
+        matched: set[int] | None = None
+        for name_matches, path_matches in probes:
+            in_name = self._literal_positions(name_matches, self.offsets)
+            in_path = self._literal_positions(path_matches, self.path_lower_offsets)
             name_hits.append(in_name)
             path_hits.append(in_path)
             union = in_name | in_path

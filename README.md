@@ -400,9 +400,9 @@ is bundled and the CSS renders as in a browser.
   so it stops above the taskbar; a ✕ in the header is wired to the pywebview
   bridge (`js_api`). `--windowed` brings the frame, the saved geometry and a
   resizable edge back.
-- **Close means hide.** The window goes to the tray; the index and the server
-  stay warm. Quitting is explicit, in the tray menu. If the tray and the hotkey
-  both failed to start, closing really closes.
+- **Close follows the selected mode.** In Launcher mode, X hides the window in
+  the tray; in Window mode, AutoFind quits. If a requested tray icon fails to
+  start, the window stays open and explains why.
 - **A global hotkey** shows and hides it from anywhere: `--hotkey` sets the chord,
   `--no-hotkey` removes it; the default is `Ctrl+Alt+Space`.
 - **A second launch raises the first.** The running app writes its port to
@@ -559,6 +559,10 @@ on Windows. Lines that start with a comment marker are skipped, so
 All of it lives in the same SQLite file as the index. That means it travels with
 a backup, any SQLite client can read it, and it never leaves the machine — which
 is also what makes the migration a copy rather than a retyping:
+
+The main-menu **Compare with Kensaku** toggle runs the same query against both
+local indexes side by side when the Kensaku CLI is installed. See
+[comparison setup and timing notes](docs/compare-mode.md).
 
 ```bash
 autofind import kensaku              # find the config, show what would move

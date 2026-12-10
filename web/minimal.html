@@ -118,12 +118,35 @@
     <div class="window-controls" role="toolbar" aria-label="Window">
       <button type="button" id="win-hide" class="icon-btn" aria-label="Minimize"
               title="Minimize">−</button>
-      <button type="button" id="win-quit" class="icon-btn" aria-label="Quit"
-              title="Quit">×</button>
+      <button type="button" id="win-quit" class="icon-btn" aria-label="Hide the window"
+              title="Hide the window" data-close-action="hide" data-i18n-title="win.hide"
+              data-i18n-aria="win.hide">×</button>
     </div>
   </header>
 
   <main class="content" id="content">
+    <section class="compare-panel" id="compare-panel" aria-labelledby="compare-heading" hidden>
+      <header class="compare-heading">
+        <h1 id="compare-heading" data-i18n="compare.title">Side-by-side search</h1>
+        <p data-i18n="compare.note">Both searches start together.</p>
+      </header>
+      <div class="compare-grid">
+        <section class="compare-pane" id="compare-kensaku" aria-labelledby="compare-kensaku-title" aria-busy="false">
+          <div class="compare-pane-head">
+            <h2 id="compare-kensaku-title" data-i18n="compare.kensaku">Kensaku</h2>
+            <span class="compare-count" id="compare-kensaku-count"></span>
+          </div>
+          <div class="compare-results" id="compare-kensaku-results" aria-live="polite"></div>
+        </section>
+        <section class="compare-pane" id="compare-autofind" aria-labelledby="compare-autofind-title" aria-busy="false">
+          <div class="compare-pane-head">
+            <h2 id="compare-autofind-title" data-i18n="compare.autofind">AutoFind</h2>
+            <span class="compare-count" id="compare-autofind-count"></span>
+          </div>
+          <div class="compare-results" id="compare-autofind-results" aria-live="polite"></div>
+        </section>
+      </div>
+    </section>
     <div class="section-head">
       <span id="section-title" data-i18n="minimal.recent">Недавние</span>
       <span class="count" id="count"></span>
@@ -135,7 +158,17 @@
       <button type="button" class="chip" data-filter="image" data-i18n="minimal.filter.image">Картинки</button>
       <button type="button" class="chip" data-filter="screenshot" data-i18n="minimal.filter.screenshot">Скриншоты</button>
       <button type="button" class="chip sort" id="sort-order" data-i18n="minimal.sort.new">Сначала новые</button>
+      <button id="compare-toggle" class="chip compare-toggle" type="button" aria-pressed="false"
+              disabled data-i18n-title="compare.disabled.failed">
+        <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="2.5" y="3.5" width="6" height="13" rx="1.5"></rect>
+          <rect x="11.5" y="3.5" width="6" height="13" rx="1.5"></rect>
+          <path d="M5 6.5h1M5 9h1M13.5 6.5h1M13.5 9h1"></path>
+        </svg>
+        <span data-i18n="compare.toggle">Compare with Kensaku</span>
+      </button>
     </div>
+    <p class="compare-hint" id="compare-hint" role="status" aria-live="polite" hidden></p>
     <div class="grid" id="grid" role="listbox" aria-label="Файлы"
          data-i18n-aria="minimal.files.aria"></div>
     <p class="empty" id="empty" hidden data-i18n="minimal.empty">Ничего не найдено</p>
