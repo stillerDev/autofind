@@ -244,6 +244,15 @@ class _MatchState:
     fragments: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _FileMatchers:
+    exact: dict[str, tuple[int, str, bool]]
+    suffixes: dict[str, tuple[tuple[int, str, str, bool], ...]]
+    prefixes: tuple[tuple[int, str, str, bool], ...]
+    substrings: tuple[tuple[int, str, str, bool], ...]
+    complex: tuple[tuple[int, object, str, bool], ...]
+
+
 @lru_cache(maxsize=32)
 def _build_match_state(categories: frozenset) -> _MatchState:
     """Compile the active categories once, not once per indexed file."""
@@ -261,6 +270,38 @@ def _build_match_state(categories: frozenset) -> _MatchState:
     return _MatchState(dirs, files, fragments)
 
 
+@lru_cache(maxsize=32)
+def _build_file_matchers(categories: frozenset) -> _FileMatchers:
+    """Index simple filename globs so each path checks only plausible rules."""
+    state = _build_match_state(categories)
+    exact: dict[str, tuple[int, str, bool]] = {}
+    suffixes: dict[str, list[tuple[int, str, str, bool]]] = {}
+    prefixes: list[tuple[int, str, str, bool]] = []
+    substrings: list[tuple[int, str, str, bool]] = []
+    complex_patterns: list[tuple[int, object, str, bool]] = []
+    for ordinal, (predicate, pattern, broad) in enumerate(state.files):
+        stars = pattern.count("*")
+        simple = "?" not in pattern and "[" not in pattern
+        if simple and stars == 0:
+            exact[pattern] = (ordinal, pattern, broad)
+        elif simple and stars == 1 and pattern.startswith("*"):
+            suffix = pattern[1:]
+            suffixes.setdefault(suffix[-1:], []).append((ordinal, suffix, pattern, broad))
+        elif simple and stars == 1 and pattern.endswith("*"):
+            prefixes.append((ordinal, pattern[:-1], pattern, broad))
+        elif simple and stars == 2 and pattern.startswith("*") and pattern.endswith("*"):
+            substrings.append((ordinal, pattern[1:-1], pattern, broad))
+        else:
+            complex_patterns.append((ordinal, predicate, pattern, broad))
+    return _FileMatchers(
+        exact,
+        {last: tuple(items) for last, items in suffixes.items()},
+        tuple(prefixes),
+        tuple(substrings),
+        tuple(complex_patterns),
+    )
+
+
 def match_reason(
     path: str | Path, categories: frozenset[str] | set[str] | None = None
 ) -> str | None:
@@ -274,11 +315,12 @@ def match_reason(
         return None
     # The config passes a frozenset; a plain set from a programmatic caller
     # cannot be a cache key, so normalise that (rarer) case once per call.
-    state = _build_match_state(
+    active = (
         categories if isinstance(categories, frozenset)
         else DEFAULT_CATEGORIES if categories is None
         else frozenset(categories)
     )
+    state = _build_match_state(active)
 
     for part in parts[:-1]:
         if part in state.dirs:
@@ -287,11 +329,40 @@ def match_reason(
     name = parts[-1]
     dot = name.rfind(".")
     suffix = name[dot:] if dot > 0 else ""
-    for predicate, pattern, broad in state.files:
+    matchers = _build_file_matchers(active)
+    matches: list[tuple[int, str]] = []
+
+    exact = matchers.exact.get(name)
+    if exact is not None and not (exact[2] and suffix in CODE_SUFFIXES):
+        matches.append((exact[0], exact[1]))
+
+    # A dotted tail lookup handles both simple suffixes and compound ones
+    # such as *.sql.gz without trying every suffix pattern for every file.
+    start = 0
+    while True:
+        dot = name.find(".", start)
+        if dot < 0:
+            break
+        tail = name[dot:]
+        for ordinal, wanted, pattern, broad in matchers.suffixes.get(tail[-1:], ()):
+            if tail == wanted and not (broad and suffix in CODE_SUFFIXES):
+                matches.append((ordinal, pattern))
+        start = dot + 1
+
+    for ordinal, prefix, pattern, broad in matchers.prefixes:
+        if name.startswith(prefix) and not (broad and suffix in CODE_SUFFIXES):
+            matches.append((ordinal, pattern))
+    for ordinal, needle, pattern, broad in matchers.substrings:
+        if needle in name and not (broad and suffix in CODE_SUFFIXES):
+            matches.append((ordinal, pattern))
+    for ordinal, predicate, pattern, broad in matchers.complex:
         if broad and suffix in CODE_SUFFIXES:
             continue
         if predicate(name):
-            return f"filename matches '{pattern}'"
+            matches.append((ordinal, pattern))
+    if matches:
+        _ordinal, pattern = min(matches, key=lambda item: item[0])
+        return f"filename matches '{pattern}'"
 
     for fragment in state.fragments:
         if fragment in text:

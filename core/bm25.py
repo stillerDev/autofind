@@ -250,7 +250,14 @@ class InRamBM25:
         lo, hi = self.indptr[index], self.indptr[index + 1]
         return self.flat_pos[lo:hi], self.flat_tfs[lo:hi]
 
-    def search(self, text: str, limit: int) -> list[tuple[int, float]]:
+    def search(
+        self,
+        text: str,
+        limit: int,
+        *,
+        include_ties: bool = False,
+        max_ties: int | None = None,
+    ) -> list[tuple[int, float]] | None:
         """Rank chunks for free text; returns (chunk_id, score) best first.
 
         Every query token matches its exact term plus every vocabulary term
@@ -326,7 +333,16 @@ class InRamBM25:
             return []
         take = min(limit, len(hits))
         top = hits[np.argpartition(-scores[hits], take - 1)[:take]]
-        top = top[np.argsort(-scores[top])]
+        if include_ties and take < len(hits):
+            # Keep the whole boundary tie so the search layer can apply a
+            # stable path/ordinal order before truncating to its result pool.
+            cutoff = float(scores[top].min())
+            top = hits[scores[hits] >= cutoff]
+            if max_ties is not None and len(top) > max_ties:
+                # The caller can use the indexed SQLite query to choose a
+                # bounded stable top-N rather than materialising a huge tie.
+                return None
+        top = top[np.argsort(-scores[top], kind="stable")]
         return [(int(self.ids[i]), float(scores[i])) for i in top]
 
     def _score_index(self, index: int, scores: np.ndarray) -> None:

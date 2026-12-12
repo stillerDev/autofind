@@ -1431,6 +1431,8 @@ class Store:
             self.conn.execute("PRAGMA foreign_keys=ON")
             self.conn.executescript(SCHEMA)
             self._migrate()
+            # Relocation probes the digest for each indexed file.
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_files_sha256 ON file_rows(sha256)")
             self._check_embedder(embedder, dim)
             self._vec_backend = self._setup_vectors(dim, writable=True)
         else:
@@ -1626,6 +1628,21 @@ class Store:
     def file_by_id(self, file_id: int) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
 
+    def file_stats_batch(self, paths: Sequence[str]) -> list[sqlite3.Row]:
+        """Return file size and mtime in input order for scanner entries."""
+        if not paths:
+            return []
+        wanted = [(position, *_split_path(path)) for position, path in enumerate(paths)]
+        values = ",".join(["(?,?,?)"] * len(wanted))
+        return self.conn.execute(
+            f"WITH wanted(position, directory, name) AS (VALUES {values}) "
+            "SELECT r.size, r.mtime FROM wanted "
+            "LEFT JOIN dirs d ON d.path = wanted.directory "
+            "LEFT JOIN file_rows r ON r.dir_id = d.dir_id AND r.name = wanted.name "
+            "ORDER BY wanted.position",
+            tuple(value for item in wanted for value in item),
+        ).fetchall()
+
     def mark_new(self, path: str) -> None:
         """Remember a path the caller proved absent, enabling the insert fast
         path used by a first-time index run."""
@@ -1722,6 +1739,7 @@ class Store:
             self.conn.execute(
                 "UPDATE images SET path = ? WHERE file_id = ?", (new_path, int(row["id"]))
             )
+            self.end_new(new_path)
             return int(row["id"])
         return None
 
@@ -2938,11 +2956,40 @@ class Store:
             rows = self.conn.execute(
                 "SELECT rowid AS id, bm25(chunks_fts) AS score FROM chunks_fts "
                 "WHERE chunks_fts MATCH ? ORDER BY score LIMIT ?",
-                (match_query, limit),
+                (match_query, limit + 1),
             ).fetchall()
         except sqlite3.OperationalError:
             return []
+        if len(rows) <= limit or float(rows[limit - 1]["score"]) != float(rows[limit]["score"]):
+            rows = rows[:limit]
+        else:
+            try:
+                rows = self.conn.execute(
+                    "SELECT chunks_fts.rowid AS id, bm25(chunks_fts) AS score "
+                    "FROM chunks_fts JOIN chunks ON chunks.id = chunks_fts.rowid "
+                    "JOIN files ON files.id = chunks.file_id "
+                    "WHERE chunks_fts MATCH ? "
+                    "ORDER BY score, files.path COLLATE NOCASE, chunks.ord LIMIT ?",
+                    (match_query, limit),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return []
         return [(int(row["id"]), float(row["score"])) for row in rows]
+
+    def chunk_path_order(self, chunk_ids: Iterable[int]) -> dict[int, tuple[str, int]]:
+        """Return stable path and ordinal keys for candidate FTS chunks."""
+        ids = list(dict.fromkeys(int(value) for value in chunk_ids))
+        result: dict[int, tuple[str, int]] = {}
+        for start in range(0, len(ids), 800):
+            batch = ids[start:start + 800]
+            marks = ",".join("?" for _ in batch)
+            rows = self.conn.execute(
+                f"SELECT chunks.id, files.path, chunks.ord FROM chunks "
+                f"JOIN files ON files.id=chunks.file_id WHERE chunks.id IN ({marks})",
+                batch,
+            )
+            result.update({int(row[0]): (str(row[1]).casefold(), int(row[2])) for row in rows})
+        return result
 
     def bm25_typo(self, text: str, limit: int) -> list[tuple[int, float]]:
         """The typo channel, with no index of its own.

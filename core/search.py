@@ -911,6 +911,21 @@ def _rank(
     use_bm25 = "bm25" in channels
     match = build_match_query(bm25_text) if use_bm25 else None
 
+    def _stable_lexical_ties(hits, *, higher_is_better: bool):
+        if len(hits) < 2:
+            return hits
+        if len({float(score) for _chunk_id, score in hits}) == len(hits):
+            return hits[:pool]
+        path_order = store.chunk_path_order(chunk_id for chunk_id, _score in hits)
+        direction = -1.0 if higher_is_better else 1.0
+        return sorted(
+            hits,
+            key=lambda item: (
+                direction * item[1],
+                *path_order.get(item[0], ("", 0)),
+            ),
+        )[:pool]
+
     def _lexical_channel():
         if not bm25_text:
             return []
@@ -921,7 +936,20 @@ def _rank(
         # too — there is one tier, not a main table plus a CJK copy.
         index = store.inram_bm25()
         if index is not None:
-            return index.search(bm25_text, pool)
+            ram_hits = index.search(
+                bm25_text,
+                pool,
+                include_ties=True,
+                max_ties=max(pool * 8, 512),
+            )
+            if ram_hits is None:
+                # Large equal-score groups are unusual; let SQLite choose the
+                # stable bounded top-N without copying the entire group into
+                # Python and building a path map for it.
+                return store.bm25(match, pool) if match else []
+            return _stable_lexical_ties(
+                ram_hits, higher_is_better=True
+            )
         if not match:
             return []
         hits = store.bm25(match, pool)
@@ -933,7 +961,7 @@ def _rank(
                 broader = store.bm25(wide, pool)
                 if len(broader) > len(hits):
                     hits = broader
-        return hits
+        return _stable_lexical_ties(hits, higher_is_better=False)
 
     def _vector_channel(lexical_hits: list[tuple[int, float]], tri_hits: list = ()):
         if "vector" not in channels or not (bm25_text or parsed.text):

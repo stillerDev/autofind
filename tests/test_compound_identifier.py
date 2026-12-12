@@ -49,6 +49,16 @@ class CompoundIdentifierTests(unittest.TestCase):
         self.assertIn("shift", tokens)
         self.assertIn("carry", tokens)
 
+    def test_bm25_boundary_ties_are_opt_in(self):
+        index = InRamBM25.build([
+            (10, "common"), (20, "common"), (30, "common"), (40, "common"),
+        ])
+        self.assertEqual(len(index.search("common", 2)), 2)
+        tied = index.search("common", 2, include_ties=True)
+        self.assertEqual(len(tied), 4)
+        self.assertEqual(len({score for _, score in tied}), 1)
+        self.assertIsNone(index.search("common", 2, include_ties=True, max_ties=2))
+
     def test_one_token_scores_once_not_per_prefix_expansion(self):
         """A document is not more relevant for owning more word variants.
 

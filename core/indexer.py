@@ -15,15 +15,18 @@ from, and the main process no longer waits on the model at all.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import os
+import sqlite3
 import struct
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import (
+    FIRST_COMPLETED,
     BrokenExecutor,
     ProcessPoolExecutor,
     ThreadPoolExecutor,
-    as_completed,
+    wait,
 )
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -168,124 +171,137 @@ def run_index(
     # The walk reports itself as a scan phase with no total: no percent can
     # be honest before the corpus size is known, so the UI shows found
     # files instead of a bar racing to 100%.
-    entries: list = []
-    # index-rules.json is not a decorative settings screen: each root carries
-    # its own glob exclusions, extra ignored directory names and size cap.
-    # Iterate roots separately so a 20 MB cap on one root cannot silently
-    # apply to another, and so global exclusions reach every entry point
-    # (CLI, API job and watcher all call run_index).
+    # Stream scanner results through bounded metadata batches. The extraction
+    # queue is still launched after scan/decision in this prototype; this first
+    # cut tests whether eliminating the full FileEntry list pays for itself.
     rules = rules_for_roots(config.home, roots)
     roots = [root for root in roots if str(Path(root).expanduser()) in rules]
-    for root in roots:
-        rule = rules[str(Path(root).expanduser())]
-        extra_ignore: IgnoreSet | None = None
-        if rule["exclusions"]:
-            extra_ignore = IgnoreSet()
-            base = extra_ignore._key(str(Path(root).expanduser()))
-            extra_ignore.rules[base] = parse_ignore(
-                "\n".join(rule["exclusions"]), extra_ignore.case_insensitive
+
+    def scanned_entries():
+        for root in roots:
+            rule = rules[str(Path(root).expanduser())]
+            extra_ignore: IgnoreSet | None = None
+            if rule["exclusions"]:
+                extra_ignore = IgnoreSet()
+                base = extra_ignore._key(str(Path(root).expanduser()))
+                extra_ignore.rules[base] = parse_ignore(
+                    "\n".join(rule["exclusions"]), extra_ignore.case_insensitive
+                )
+            max_bytes = config.max_file_bytes
+            if rule["max_file_mb"]:
+                max_bytes = min(max_bytes, rule["max_file_mb"] * 1024 * 1024)
+            excluded = config.excluded_dirs | frozenset(rule["excluded_dirs"])
+            yield from iter_entries(
+                [root], excluded_dirs=excluded, max_bytes=max_bytes,
+                min_bytes=config.min_file_bytes,
+                privacy=config.privacy and not config.allow_sensitive,
+                skipped=blocked, categories=config.privacy_categories,
+                extra_ignore=extra_ignore,
             )
-        max_bytes = config.max_file_bytes
-        if rule["max_file_mb"]:
-            max_bytes = min(max_bytes, rule["max_file_mb"] * 1024 * 1024)
-        excluded = config.excluded_dirs | frozenset(rule["excluded_dirs"])
-        for entry in iter_entries(
-            [root],
-            excluded_dirs=excluded,
-            max_bytes=max_bytes,
-            min_bytes=config.min_file_bytes,
-            privacy=config.privacy and not config.allow_sensitive,
-            skipped=blocked,
-            categories=config.privacy_categories,
-            extra_ignore=extra_ignore,
-        ):
-            entries.append(entry)
-            if progress and len(entries) % 250 == 0:
-                progress(len(entries), 0, "scan", entry.path)
-    if progress:
-        progress(len(entries), 0, "scan", "")
-    stats = IndexStats(scanned=len(entries), sensitive=len(blocked), sensitive_examples=blocked[:5])
-    stats.timings["scan"] = time.perf_counter() - scan_started
-    seen: set[str] = set()
 
-    # The cheap skip (size+mtime unchanged) needs the store, so it stays in the
-    # main process and prunes the pool's workload before any process pays for a
-    # spawn.
-    decide_started = time.perf_counter()
-    todo = []
-    seen_sha: dict[str, str] = {}  # digest -> path dispatched earlier in this run
-    for position, entry in enumerate(entries, start=1):
-        seen.add(entry.path)
-        was_new = False
-        try:
-            existing = store.get_file(entry.path)
-            was_new = existing is None
-            if (
-                existing
-                and int(existing["size"]) == entry.size
-                and abs(float(existing["mtime"]) - entry.mtime) < 1e-6
-            ):
-                stats.skipped += 1
-                if progress:
-                    progress(position, len(entries), "unchanged", entry.path)
-                continue
-            if entry.kind == "image":
-                # A byte-identical screenshot is skipped before the pool gets
-                # it: the digest costs one file read, while the OCR the worker
-                # would run first costs hundreds of milliseconds per copy. Its
-                # file row is kept so the duplicates report can surface it; the
-                # in-memory map catches copies inside this same run.
-                digest = sha256_file(entry.path)
-                duplicate = store.image_by_sha(digest)
-                if duplicate is not None and duplicate["path"] != entry.path:
-                    # Keep the copy's file row so the duplicates report can find
-                    # and delete it; it gets no image row, OCR or chunks.
-                    store.upsert_file(entry.path, entry.size, entry.mtime, digest, entry.kind)
-                    stats.duplicates += 1
-                    stats.skipped += 1
-                    if progress:
-                        progress(position, len(entries), "duplicate", entry.path)
-                    continue
-                first = seen_sha.get(digest)
-                if first is not None and first != entry.path:
-                    store.upsert_file(entry.path, entry.size, entry.mtime, digest, entry.kind)
-                    stats.duplicates += 1
-                    stats.skipped += 1
-                    if progress:
-                        progress(position, len(entries), "duplicate", entry.path)
-                    continue
-                seen_sha[digest] = entry.path
-        except Exception as exc:
-            stats.failed += 1
-            stats.errors.append((entry.path, f"{type(exc).__name__}: {exc}"))
-            continue
-        # Marked only here: the duplicate branches above `continue` before
-        # reaching this point, so their upserts keep the normal update path.
-        if was_new:
-            store.mark_new(entry.path)
-        todo.append((position, entry))
+    stats = IndexStats(scanned=0, sensitive=len(blocked), sensitive_examples=blocked[:5])
+    # A store that starts empty cannot contain a stale path to preserve as a
+    # rename. Snapshot this once so a fresh full build can skip one indexed SHA
+    # lookup per file. On an existing index, keep the rename check enabled.
+    try:
+        has_indexed_rows = bool(
+            store.conn.execute("SELECT EXISTS(SELECT 1 FROM file_rows LIMIT 1)").fetchone()[0]
+        )
+    except sqlite3.Error:
+        has_indexed_rows = True
+    seen: set[str] | None = set() if prune else None
+    seen_sha: dict[str, str] = {}
+    metadata_batch_size = 256
+    position = 0
+    heavy_todo = []
+    scan_elapsed = 0.0
+    decide_elapsed = 0.0
 
-    stats.timings["decide"] = time.perf_counter() - decide_started
-    # Light files first: a cold run becomes searchable in the first minutes,
-    # while the PDFs and screenshots are still grinding through extraction
-    # and OCR. Positions renumber so the progress bar keeps climbing.
-    todo.sort(key=lambda item: (item[1].kind in HEAVY_KINDS, item[1].size))
-    # 1-based positions feed progress directly in the sequential path; a
-    # 0-based renumber made the bar stop one file short of the total.
-    todo = [(number, entry) for number, (_, entry) in enumerate(todo, start=1)]
-    done_count = len(entries) - len(todo)
+    def decided_light_entries():
+        nonlocal position, scan_elapsed, decide_elapsed
+        entries = iter(scanned_entries())
+        while True:
+            scan_mark = time.perf_counter()
+            batch = list(itertools.islice(entries, metadata_batch_size))
+            scan_elapsed += time.perf_counter() - scan_mark
+            if not batch:
+                break
+            batch_start = position + 1
+            position += len(batch)
+            stats.scanned = position
+            if progress and position % 250 < len(batch):
+                progress(position, 0, "scan", batch[-1].path)
+            decide_mark = time.perf_counter()
+            try:
+                metadata = store.file_stats_batch([entry.path for entry in batch])
+            except sqlite3.Error:
+                metadata = None
+            ready = []
+            for offset, entry in enumerate(batch):
+                file_position = batch_start + offset
+                if seen is not None:
+                    seen.add(entry.path)
+                was_new = False
+                try:
+                    existing = metadata[offset] if metadata is not None else store.get_file(entry.path)
+                    was_new = existing is None or existing["size"] is None
+                    if (
+                        not was_new and int(existing["size"]) == entry.size
+                        and abs(float(existing["mtime"]) - entry.mtime) < 1e-6
+                    ):
+                        stats.skipped += 1
+                        continue
+                    if entry.kind == "image":
+                        digest = sha256_file(entry.path)
+                        duplicate = store.image_by_sha(digest)
+                        if duplicate is not None and duplicate["path"] != entry.path:
+                            store.upsert_file(entry.path, entry.size, entry.mtime, digest, entry.kind)
+                            stats.duplicates += 1
+                            stats.skipped += 1
+                            continue
+                        first = seen_sha.get(digest)
+                        if first is not None and first != entry.path:
+                            store.upsert_file(entry.path, entry.size, entry.mtime, digest, entry.kind)
+                            stats.duplicates += 1
+                            stats.skipped += 1
+                            continue
+                        seen_sha[digest] = entry.path
+                except Exception as exc:
+                    stats.failed += 1
+                    stats.errors.append((entry.path, f"{type(exc).__name__}: {exc}"))
+                    continue
+                if was_new:
+                    store.mark_new(entry.path)
+                task = (file_position, entry)
+                if entry.kind in HEAVY_KINDS:
+                    heavy_todo.append(task)
+                else:
+                    ready.append(task)
+            decide_elapsed += time.perf_counter() - decide_mark
+            ready.sort(key=lambda item: item[1].size)
+            yield from ready
+        stats.sensitive = len(blocked)
+        stats.sensitive_examples = blocked[:5]
+        stats.timings["scan"] = scan_elapsed
+        stats.timings["decide"] = decide_elapsed
+        if progress:
+            progress(stats.scanned, 0, "scan", "")
+
     extract_started = time.perf_counter()
-    _run_extraction(todo, config, store, embedder, visual, stats, progress, commit_every, workers, done_count,
-                    interactive=interactive)
+    _run_extraction_stream(
+        decided_light_entries(), config, store, embedder, visual, stats,
+        progress, commit_every, workers, interactive, tail_tasks=heavy_todo,
+        allow_stale_rename=has_indexed_rows,
+    )
     stats.timings["extract_wall"] = time.perf_counter() - extract_started
 
     finalize_started = time.perf_counter()
     if progress:
         # every file is processed; what remains is commit, backfills and the
         # sealed sidecar - the bar must hold below 100% through it all
-        progress(len(entries), len(entries), "finalize", "")
+        progress(stats.scanned, stats.scanned, "finalize", "")
     if prune:
-        stats.pruned = store.prune(seen, roots)
+        stats.pruned = store.prune(seen or set(), roots)
     store.commit()
     # Old indexes predate `images.phash`, and an unchanged file is never
     # re-indexed, so without this the burst detector silently sees no hashes on
@@ -422,17 +438,26 @@ def _default_workers(todo: Sequence[tuple[int, object]]) -> int:
     takes the extra cores this machine has.
     """
     heavy = sum(1 for _, entry in todo if entry.kind in HEAVY_KINDS)
-    # Measurement on a 10k plain-text corpus (native read path): 6 workers was
-    # fastest, 8 and 12 lost to process startup plus memory bandwidth. More
-    # cores still pay off when the queue is genuinely heavy (OCR/PDF), where a
-    # single future takes seconds and overlaps the store writes.
-    if heavy >= 16:
-        cap = 12
+    # Measurements: 6 workers wins on 10k plain text; 7 beats 6 by 1.5% on
+    # 100k pure text with about 56 MiB extra RSS; 8 is the memory/speed knee
+    # for about 100 OCR files; 12 beats 6 by 14% for 1k OCR files on a
+    # 6-core/12-thread host. RapidOCR uses about 300 MB per process, so the
+    # logical-core pool is reserved for a large heavy queue. Interactive runs
+    # apply their separate physical-core reservation below.
+    if heavy >= 256:
+        return min(12, os.cpu_count() or 12)
+    elif heavy >= 16:
+        cap = 8
     elif len(todo) >= 1000:
-        cap = 6
+        cap = 6 + int(heavy == 0)
     else:
         cap = 4
-    return min(cap, physical_cores())
+    # Pure light-file indexing waits on file reads and SQLite writes often
+    # enough that one I/O-overlap worker beat the physical-core cap on the
+    # measured 6-core host. Heavy OCR/document queues keep their existing
+    # measured caps; interactive indexing applies its separate reserve below.
+    light_io_overlap = heavy == 0 and len(todo) >= 1000
+    return min(cap, physical_cores() + int(light_io_overlap))
 
 
 MAX_POOL_RESTARTS = 2
@@ -465,28 +490,275 @@ def _verify_index_integrity(store: Store, stats: IndexStats) -> None:
         stats.errors.append(("integrity", stats.integrity))
 
 
-def _submit_jobs(pool, pending: Sequence[tuple[int, object]], config: IndexConfig) -> dict:
-    """Submit light files in batches and heavy files one by one."""
-    futures: dict = {}
+def _job_batches(pending):
+    """Split light files into batches and heavy files into separate jobs."""
     batch: list[tuple[int, object]] = []
-
-    def flush() -> None:
-        nonlocal batch
-        if batch:
-            jobs = batch
-            futures[pool.submit(_extract_batch_job, jobs, config)] = jobs
-            batch = []
-
     for position, entry in pending:
-        if entry.kind in HEAVY_KINDS or entry.kind == "image":
-            flush()
-            futures[pool.submit(_extract_image_job, entry, config)] = [(position, entry)]
+        if entry.kind == "image":
+            if batch:
+                yield _extract_batch_job, batch, batch
+                batch = []
+            yield _extract_image_job, entry, [(position, entry)]
+        elif entry.kind in HEAVY_KINDS:
+            if batch:
+                yield _extract_batch_job, batch, batch
+                batch = []
+            # PDFs and office files use the document extractor. Keep each in
+            # its own task for load balancing, but never send it to the image
+            # decoder (which correctly reports it as undecodable).
+            job = [(position, entry)]
+            yield _extract_batch_job, job, job
         else:
             batch.append((position, entry))
             if len(batch) >= 64:
-                flush()
-    flush()
-    return futures
+                yield _extract_batch_job, batch, batch
+                batch = []
+    if batch:
+        yield _extract_batch_job, batch, batch
+
+
+def _completed_jobs(pool, pending, config, capacity):
+    batches = iter(_job_batches(pending))
+    futures = {}
+    while True:
+        while len(futures) < capacity:
+            batch = next(batches, None)
+            if batch is None:
+                break
+            extract, argument, jobs = batch
+            futures[pool.submit(extract, argument, config)] = jobs
+        if not futures:
+            return
+        completed, _ = wait(futures, return_when=FIRST_COMPLETED)
+        for future in completed:
+            yield future, futures.pop(future)
+
+
+def _run_extraction_stream(
+    todo, config, store, embedder, visual, stats, progress, commit_every,
+    workers, interactive, tail_tasks=(), allow_stale_rename=True,
+):
+    """Experimental bounded consumer for a scanner-backed iterator.
+
+    This prototype keeps one extraction pool alive while the iterator scans
+    and decides later files. Uncommitted futures are resubmitted after a pool
+    crash, then fall back to the sequential path after the normal retry budget.
+    """
+    source = iter(todo)
+
+    def report_progress(_done, _total, status, path):
+        # Until the scanner-backed iterator is exhausted, there is no honest
+        # total. Keep reporting scan events only; switch to a real denominator
+        # as soon as the scan phase publishes it.
+        if progress is None or "scan" not in stats.timings:
+            return
+        finished = min(stats.scanned, stats.indexed + stats.skipped + stats.failed)
+        progress(finished, stats.scanned, status, path)
+    preview = list(itertools.islice(source, 1000))
+    if not preview:
+        if tail_tasks:
+            tail_tasks.sort(key=lambda item: item[1].size)
+            tail_tasks = [(number, entry) for number, (_, entry) in enumerate(tail_tasks, start=1)]
+            _run_extraction(
+                tail_tasks, config, store, embedder, visual, stats, progress,
+                commit_every, workers, stats.scanned - len(tail_tasks),
+                interactive=interactive,
+            )
+        return
+    if workers is None:
+        workers = config.extract_workers
+    auto = workers == 0
+    if workers <= 0:
+        heavy = sum(1 for _position, entry in itertools.chain(preview, tail_tasks)
+                    if entry.kind in HEAVY_KINDS)
+        if heavy >= 256:
+            workers = min(12, os.cpu_count() or 12)
+        elif heavy >= 16:
+            workers = min(8, physical_cores())
+        else:
+            light_io_overlap = heavy == 0 and len(preview) >= 1000
+            cap = 6 + int(light_io_overlap) if len(preview) >= 1000 else 4
+            workers = min(cap, physical_cores() + int(light_io_overlap))
+    if interactive:
+        workers = _interactive_workers(workers)
+    preference = _worker_embedder_preference(embedder)
+    use_pool = (
+        workers != 1 and preference is not None
+        and (not auto or _worth_a_pool(preview, getattr(embedder, "semantic", False)))
+    )
+    pool = _open_pool(
+        config, workers, stats, low_priority=interactive,
+        embedder_preference=preference,
+    ) if use_pool else None
+    def all_pending():
+        yield from preview
+        yield from source
+        tail_tasks.sort(key=lambda item: item[1].size)
+        yield from tail_tasks
+
+    pending = all_pending()
+    if pool is None:
+        done = 0
+        for position, entry in pending:
+            _store_one(position, entry, config, store, embedder, visual, stats,
+                       report_progress, len_todo=0, done_before=done, commit_every=commit_every)
+            done += 1
+        return
+
+    batches = iter(_job_batches(pending))
+    retry_batches = []
+    futures = {}
+    done = 0
+    restarts = 0
+    restart_reason = ""
+
+    def submit_retry(jobs):
+        if len(jobs) == 1 and jobs[0][1].kind == "image":
+            return _extract_image_job, jobs[0][1], jobs
+        return _extract_batch_job, jobs, jobs
+
+    def sequential_fallback(retries):
+        nonlocal done
+        for jobs in retries:
+            for position, entry in jobs:
+                _store_one(position, entry, config, store, embedder, visual, stats,
+                           report_progress, len_todo=0, done_before=done, commit_every=commit_every)
+                done += 1
+        for _extract, _argument, jobs in batches:
+            for position, entry in jobs:
+                _store_one(position, entry, config, store, embedder, visual, stats,
+                           report_progress, len_todo=0, done_before=done, commit_every=commit_every)
+                done += 1
+
+    while True:
+        while len(futures) < workers * 4:
+            if retry_batches:
+                extract, argument, jobs = submit_retry(retry_batches.pop(0))
+            else:
+                batch = next(batches, None)
+                if batch is None:
+                    break
+                extract, argument, jobs = batch
+            try:
+                futures[pool.submit(extract, argument, config)] = jobs
+            except BrokenExecutor as exc:
+                retry_batches.insert(0, jobs)
+                restart_reason = f"{type(exc).__name__}: {exc}"
+                break
+        if not futures:
+            if retry_batches:
+                store.commit()
+                pool.shutdown(cancel_futures=True)
+                restarts += 1
+                stats.worker_restarts = restarts
+                reason = restart_reason or "BrokenExecutor"
+                restart_reason = ""
+                stats.errors.append((
+                    "", f"worker pool died; restart {restarts}/{MAX_POOL_RESTARTS}: {reason}",
+                ))
+                _log_index_crash(
+                    config,
+                    f"worker pool died; restart={restarts}/{MAX_POOL_RESTARTS}; "
+                    f"pending={sum(map(len, retry_batches))}; workers={workers}; {reason}",
+                )
+                if restarts >= MAX_POOL_RESTARTS:
+                    stats.errors.append(("", "worker pool restart budget exhausted; finishing sequentially"))
+                    sequential_fallback(retry_batches)
+                    break
+                pool = _open_pool(
+                    config, workers, stats, low_priority=interactive,
+                    embedder_preference=preference,
+                )
+                if pool is None:
+                    sequential_fallback(retry_batches)
+                    break
+                continue
+            break
+
+        completed, _ = wait(futures, return_when=FIRST_COMPLETED)
+        broken = False
+        for future in completed:
+            jobs = futures.pop(future)
+            try:
+                prepared_batch = future.result()
+            except BrokenExecutor as exc:
+                retry_batches.insert(0, jobs)
+                retry_batches.extend(futures.values())
+                futures.clear()
+                restart_reason = f"{type(exc).__name__}: {exc}"
+                broken = True
+                break
+            except Exception as exc:
+                for position, entry in jobs:
+                    stats.failed += 1
+                    stats.errors.append((entry.path, f"worker {type(exc).__name__}: {exc}"))
+                    store.end_new(entry.path)
+                    done += 1
+                    report_progress(done, 0, "error", entry.path)
+                continue
+            if isinstance(prepared_batch, dict):
+                prepared_batch = [prepared_batch]
+            pairs = list(zip(jobs, prepared_batch, strict=False))
+            if len(prepared_batch) < len(jobs):
+                for position, entry in jobs[len(prepared_batch):]:
+                    try:
+                        retry = _extract_image_job(entry, config) if entry.kind == "image" else _extract_text_job(entry, config)
+                        if isinstance(retry, dict):
+                            retry = [retry]
+                        if not retry:
+                            raise RuntimeError("retry produced no result")
+                        pairs.append(((position, entry), retry[0]))
+                    except Exception as exc:
+                        stats.failed += 1
+                        stats.errors.append((entry.path, f"retry {type(exc).__name__}: {exc}"))
+                        store.end_new(entry.path)
+                        done += 1
+            for (position, entry), prepared in pairs:
+                done += 1
+                mark = time.perf_counter()
+                for key, value in (prepared.get("timing") or {}).items():
+                    stats.timings[key] = stats.timings.get(key, 0.0) + float(value)
+                try:
+                    status = _store_prepared(
+                        entry, prepared, store, stats, allow_stale_rename
+                    )
+                except Exception as exc:
+                    stats.failed += 1
+                    stats.errors.append((entry.path, f"{type(exc).__name__}: {exc}"))
+                    status = "error"
+                stats.timings["store"] = stats.timings.get("store", 0.0) + time.perf_counter() - mark
+                if progress:
+                    report_progress(done, stats.scanned, status, entry.path)
+                if done % commit_every == 0:
+                    store.commit()
+        if broken:
+            store.commit()
+            pool.shutdown(cancel_futures=True)
+            restarts += 1
+            stats.worker_restarts = restarts
+            reason = restart_reason or "BrokenExecutor"
+            restart_reason = ""
+            stats.errors.append((
+                "", f"worker pool died; restart {restarts}/{MAX_POOL_RESTARTS}: {reason}",
+            ))
+            _log_index_crash(
+                config,
+                f"worker pool died; restart={restarts}/{MAX_POOL_RESTARTS}; "
+                f"pending={sum(map(len, retry_batches))}; workers={workers}; {reason}",
+            )
+            if restarts >= MAX_POOL_RESTARTS:
+                stats.errors.append(("", "worker pool restart budget exhausted; finishing sequentially"))
+                sequential_fallback(retry_batches)
+                break
+            pool = _open_pool(
+                config, workers, stats, low_priority=interactive,
+                embedder_preference=preference,
+            )
+            if pool is None:
+                sequential_fallback(retry_batches)
+                break
+            continue
+    pool.shutdown()
 
 
 def _run_extraction(
@@ -519,8 +791,16 @@ def _run_extraction(
         workers = _default_workers(todo)
     if interactive:
         workers = _interactive_workers(workers)
-    if workers != 1 and (not auto or _worth_a_pool(todo, getattr(embedder, "semantic", False))):
-        pool = _open_pool(config, workers, stats, low_priority=interactive)
+    embedder_preference = _worker_embedder_preference(embedder)
+    if (
+        workers != 1
+        and embedder_preference is not None
+        and (not auto or _worth_a_pool(todo, getattr(embedder, "semantic", False)))
+    ):
+        pool = _open_pool(
+            config, workers, stats, low_priority=interactive,
+            embedder_preference=embedder_preference,
+        )
     if pool is None:
         for position, entry in todo:
             _store_one(position, entry, config, store, embedder, visual, stats, progress,
@@ -533,11 +813,8 @@ def _run_extraction(
     pending = list(todo)
     restarts = 0
     while True:
-        futures: dict = {}
         try:
-            futures = _submit_jobs(pool, pending, config)
-            for future in as_completed(futures):
-                jobs = futures[future]
+            for future, jobs in _completed_jobs(pool, pending, config, workers * 4):
                 try:
                     prepared_batch = future.result()
                 except BrokenExecutor:
@@ -592,7 +869,9 @@ def _run_extraction(
                         # stage ate the time" without a profiler attached.
                         for key, value in (prepared.get("timing") or {}).items():
                             stats.timings[key] = stats.timings.get(key, 0.0) + float(value)
-                        status = _store_prepared(entry, prepared, store, stats)
+                        status = _store_prepared(
+                            entry, prepared, store, stats, allow_stale_rename
+                        )
                         stats.timings["store"] = stats.timings.get("store", 0.0) + (
                             time.perf_counter() - mark
                         )
@@ -613,12 +892,9 @@ def _run_extraction(
             # retry, so the restart resumes from a known-good transaction.
             store.commit()
             pool.shutdown(cancel_futures=True)
-            candidates = list(pending)
-            for jobs in futures.values():
-                candidates.extend(jobs)
             remaining: list[tuple[int, object]] = []
             seen: set[int] = set()
-            for item in candidates:
+            for item in pending:
                 key = id(item[1])
                 if key not in processed and key not in seen:
                     remaining.append(item)
@@ -638,7 +914,10 @@ def _run_extraction(
                                len_todo=len(todo), done_before=done_before,
                                commit_every=commit_every)
                 return
-            pool = _open_pool(config, workers, stats, low_priority=interactive)
+            pool = _open_pool(
+                config, workers, stats, low_priority=interactive,
+                embedder_preference=embedder_preference,
+            )
             if pool is None:
                 stats.errors.append(("", "worker pool could not restart; finishing sequentially"))
                 for position, entry in remaining:
@@ -703,7 +982,9 @@ def _store_one(position, entry, config, store, embedder, visual, stats, progress
         store.commit()
 
 
-def _store_prepared(entry, prepared: dict, store: Store, stats: IndexStats) -> str:
+def _store_prepared(
+    entry, prepared: dict, store: Store, stats: IndexStats, allow_stale_rename: bool = True
+) -> str:
     """Write one worker's payload, return the progress status. The main
     process trusts nothing here except its own store: the same-content skip is
     re-checked against the digest."""
@@ -737,8 +1018,8 @@ def _store_prepared(entry, prepared: dict, store: Store, stats: IndexStats) -> s
     digest = prepared["digest"]
     # Identical bytes at a new path with the old path gone are a rename, not a
     # copy. Reuse the row so notes/tags/pins stay attached to the file id.
-    store.relocate_stale(digest, entry.path)
-    if not fresh:
+    moved = store.relocate_stale(digest, entry.path) if allow_stale_rename else None
+    if moved is not None or not fresh:
         existing = store.get_file(entry.path)
         if existing and existing["sha256"] == digest:
             store.upsert_file(entry.path, entry.size, entry.mtime, digest, entry.kind)
@@ -793,12 +1074,25 @@ def _store_prepared(entry, prepared: dict, store: Store, stats: IndexStats) -> s
 
 _WORKER_CONFIG: IndexConfig | None = None
 _WORKER_EMBEDDER = None
+_WORKER_EMBEDDER_PREFERENCE = "auto"
+_WORKER_EMBEDDER_MODEL_DIR = ""
 _WORKER_VISUAL = None
 
 
-def _worker_init(config: IndexConfig, low_priority: bool = False) -> None:
-    global _WORKER_CONFIG
+def _worker_init(
+    config: IndexConfig, low_priority: bool = False, embedder_preference: str = "auto"
+) -> None:
+    global _WORKER_CONFIG, _WORKER_EMBEDDER
+    global _WORKER_EMBEDDER_MODEL_DIR, _WORKER_EMBEDDER_PREFERENCE
     _WORKER_CONFIG = config
+    model_dir = str(config.model_dir)
+    if (
+        _WORKER_EMBEDDER_PREFERENCE != embedder_preference
+        or _WORKER_EMBEDDER_MODEL_DIR != model_dir
+    ):
+        _WORKER_EMBEDDER = None
+    _WORKER_EMBEDDER_PREFERENCE = embedder_preference
+    _WORKER_EMBEDDER_MODEL_DIR = model_dir
     reset_fallbacks()
     # Runs in the child, so this lowers the extractor and nothing else. The
     # parent keeps NORMAL: it is the process answering the window's requests.
@@ -809,8 +1103,27 @@ def _worker_init(config: IndexConfig, low_priority: bool = False) -> None:
 def _worker_embedder():
     global _WORKER_EMBEDDER
     if _WORKER_EMBEDDER is None:
-        _WORKER_EMBEDDER = get_embedder("auto", _WORKER_CONFIG.model_dir)
+        _WORKER_EMBEDDER = get_embedder(
+            _WORKER_EMBEDDER_PREFERENCE, _WORKER_CONFIG.model_dir
+        )
     return _WORKER_EMBEDDER
+
+
+def _worker_embedder_preference(embedder) -> str | None:
+    """Select the same built-in backend in worker processes as the caller.
+
+    Passing the embedder instance itself is not portable: static backends own
+    memory maps and ONNX backends own sessions. Unknown implementations stay
+    in-process rather than silently switching their model in a child.
+    """
+    name = str(getattr(embedder, "name", ""))
+    if name == "hashing-384":
+        return "hashing"
+    if name == "static-e5":
+        return "static"
+    if name.startswith("e5-small"):
+        return "e5"
+    return None
 
 
 def _worker_visual():
@@ -821,7 +1134,7 @@ def _worker_visual():
 
 
 def _open_pool(config: IndexConfig, workers: int | None, stats: IndexStats | None = None,
-               low_priority: bool = False):
+               low_priority: bool = False, embedder_preference: str = "auto"):
     """A process pool, or None when it cannot exist here.
 
     Spawn is the only choice on Windows and the safest one everywhere: the
@@ -842,12 +1155,14 @@ def _open_pool(config: IndexConfig, workers: int | None, stats: IndexStats | Non
         if want_threads and not force_processes and _native_text() is not None:
             return ThreadPoolExecutor(
                 max_workers=count,
-                initializer=_worker_init, initargs=(config, low_priority),
+                initializer=_worker_init,
+                initargs=(config, low_priority, embedder_preference),
             )
         context = multiprocessing.get_context("spawn")
         return ProcessPoolExecutor(
             max_workers=count, mp_context=context,
-            initializer=_worker_init, initargs=(config, low_priority),
+            initializer=_worker_init,
+            initargs=(config, low_priority, embedder_preference),
         )
     except Exception as exc:
         if stats is not None:
@@ -930,11 +1245,17 @@ def _extract_text_job(entry, config: IndexConfig) -> dict:
         timing["read"] = time.perf_counter() - mark
         mark = time.perf_counter()
     else:
-        digest = sha256_file(entry.path)
-        timing["sha"] = time.perf_counter() - mark
-        mark = time.perf_counter()
-        text = extract_text(entry.path, entry.kind, config.max_file_bytes, ocr=config.ocr_enabled)
-    timing["extract"] = time.perf_counter() - mark
+        if entry.kind in PLAIN_KINDS and str(entry.path).lower().endswith((".csv", ".tsv")):
+            from .extract.delimited import extract_delimited_with_digest
+
+            digest, text = extract_delimited_with_digest(entry.path, config.max_file_bytes)
+            timing["sha_extract"] = time.perf_counter() - mark
+        else:
+            digest = sha256_file(entry.path)
+            timing["sha"] = time.perf_counter() - mark
+            mark = time.perf_counter()
+            text = extract_text(entry.path, entry.kind, config.max_file_bytes, ocr=config.ocr_enabled)
+            timing["extract"] = time.perf_counter() - mark
     # content_skip_over_mb keeps the file's name and digest searchable but
     # omits its full text — the whole point of the `autofind config` setting.
     if config.content_skip_over_mb and entry.size > config.content_skip_over_mb * 1024 * 1024:

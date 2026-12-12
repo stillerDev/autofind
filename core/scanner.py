@@ -151,7 +151,7 @@ def _is_probably_text(path: str | Path) -> bool:
 
 
 def kind_for(path: str | Path) -> str:
-    ext = Path(path).suffix.lower()
+    ext = os.path.splitext(os.fspath(path))[1].lower()
     # Known kinds come first: `.ts` is both TypeScript and an MPEG transport
     # stream, and the source-code meaning is the one the index has always used.
     known = KIND_BY_EXT.get(ext)
