@@ -259,11 +259,6 @@ long answer and asks for a narrower question. `answer` collapses search and
 read into one call; `project_map ... brief:true` names 3-5 definitions instead
 of listing files. `find_symbol` plus `read_symbol` remains the pair for code.
 
-Measured on a real 52k-file index (`tools/mcp_value_bench.py`): a content
-search costs 40 ms and ~330 tokens against ripgrep's 28 s and ~1050, a symbol
-body is 10-20× cheaper than the file that holds it, and `project_map` replaces
-a listing an agent would page through.
-
 Clients that support MCP prompts show three slash commands:
 
 | Command | What it does |
@@ -597,46 +592,9 @@ autofind alias cv "резюме"
 autofind sym parse_query -n 5
 ```
 
-## Measured: AutoFind vs Kensaku
-
-AutoFind on schema v12 against Kensaku-new 1.0.17 (built from source, commit
-`9585797`), same machine, same generated corpora. Every number in this section is
-quoted from `BENCH.md`, the single canonical benchmark log; the methodology and
-the corpus generators are described there.
-
-Cold = CLI process start to result, 7 queries × 3 runs, best of each. Warm = HTTP
-round trip, 7 queries × 11–15 runs, median of each, after every lazy build settles.
-
-| Corpus | Cold AutoFind | Cold Kensaku | Warm AutoFind | Warm Kensaku |
-|---|---|---|---|---|
-| 1 000 | 227 ms | **78 ms** | **15.3 ms** | 24.7 ms |
-| 10 000 | 269 ms | **116 ms** | 16.4 ms | **11.9 ms** |
-| 100 000 | **382 ms** | 835 ms | **18.0 ms** | 29.9 ms |
-| 1 000 000 | **1 601 ms** | 5 144 ms | **34.4 ms** | 107.9 ms |
-
-| Corpus | Index time AutoFind | Index time Kensaku | Index on disk AutoFind | Kensaku | Server memory AutoFind | Kensaku |
-|---|---|---|---|---|---|---|
-| 100 000 | 42.7 s | **24.3 s** | **68.1 MB** | ~113 MB | **57 MiB** | 101 MiB |
-| 1 000 000 | 846 s | **399 s** | 660.8 MB | **291 MB** | 565 MiB | **341 MiB** |
-
-Where each engine wins:
-
-| | AutoFind | Kensaku |
-|---|---|---|
-| Process start | — | ✅ (~80 ms against ~200 ms of Python boot) |
-| Indexing speed | 1 000 files only | ✅ 10k–1M (2–3×) |
-| Cold search | ✅ from 100k (2.2×, 3.2× at 1M) | ✅ 1k–10k |
-| Warm search | ✅ 1k, 100k (1.7×), 1M (3.1×) | ✅ 10k |
-| Index size | ✅ 100k (−40%) | ✅ 1M (−56%) |
-| Server memory | ✅ 100k (×1.8) | ✅ 1k, 10k, 1M |
-| Content coverage | ✅ 104k chunks | 8k full-text docs |
-| Text-to-image search (ru/zh), encryption at rest | ✅ | — |
-
 ## Scaling past 100k files
 
-Three places used to grow with the corpus in a way that would have broken at
-100k files. What replaced them, and what was measured in `BENCH.md`'s 1M
-hardening run:
+Three components use designs intended to scale to large indexes:
 
 ### Names live in memory, not in SQLite
 
@@ -644,10 +602,8 @@ hardening run:
 with a 63-bit character bloom, and the bloom prefilter is one vectorised AND over
 the whole corpus. Literal-substring queries are answered by a single C-level
 regex scan over a NUL-joined byte buffer, scored in numpy — so the cost tracks
-the number of hits, not the size of the index. A fuzzy name query over 1M names
-went from 956 ms to 118 ms when the bloom mask moved into SQL. Above 200 000
-files without a name-index sidecar the SQL path is used instead of building one
-at query time.
+the number of hits, not the size of the index. For corpora above 200,000 files, SQL is used when no name-index sidecar exists,
+rather than building one at query time.
 
 ### One vector per file, not a matrix
 
@@ -688,111 +644,6 @@ Bursts need a perceptual hash, which arrived in schema v4. An index built by an
 older version gets it backfilled at the end of `autofind index` — decode only,
 no OCR.
 
-## Quality
-
-`autofind eval` scores a labelled query set. Recorded on the 14-query smoke set
-(`tests/queries/labels_demo.json`) over an 8.4k-file corpus:
-
-| Channel | Recall@10 | MRR | p95 |
-|---|---|---|---|
-| BM25 only | 0.714 | 0.620 | 22 ms |
-| Vector only (hashing fallback) | 0.071 | 0.073 | 39 ms |
-| Fused (shipped default) | 0.714 | 0.620 | 59 ms |
-
-Read this as a diagnosis, not a score. With the fallback embedder the vector
-channel adds nothing; that is why its weight comes from the embedder itself
-(0.3 for the lexical fallback, 1.0 for a semantic model), and why a query with no
-lexical match returns nothing instead of hash collisions. The remaining misses are
-paraphrases — «ошибка сборки» for a screenshot that says `Error: cannot find
-module` — which is precisely what e5 is for.
-
-The 20-query acceptance set from the plan is in `tests/queries/queries.json`,
-in the `{id, layer, q, expected}` shape `autofind eval` reads. The expected
-answers are still placeholders, so Recall@10 ≥ 0.7 stays unproven until someone
-runs it on a real corpus with answers written by a second person.
-
-## OCR notes
-
-The Windows recogniser ships with the OS and knows Russian if the language pack
-is installed — no Tesseract binary, no 20 MB of traineddata, no install step.
-
-Preprocessing is engine-specific, and this was measured rather than assumed:
-feeding a dark screenshot through grayscale + autocontrast **lowers** the
-Windows engine's output (136 vs 162 characters on the same image), because it
-handles dark themes natively. So it gets the image as-is plus an upscale for
-small text; only Tesseract gets the grayscale-and-invert treatment.
-
-**Two passes, four tiers.**
-
-1. **First pass** — up to four installed Windows OCR language packs (the display
-   language first, then alphabetically), then `tesseract-cli`, then
-   `pytesseract`. RapidOCR joins this pass only when none of those exists. The
-   pass stops at the first result that is long enough for the amount of text in
-   the image.
-2. **Fallback pass** — only when the first result looks unreadable and
-   `ocr_cjk` is on: Indra (if its pack is on disk), RapidOCR PP-OCRv6 `multi`,
-   then the PP-OCRv5 per-script models in table order — at most four engines per
-   image. A worker gives up on the fallback after eight consecutive attempts that
-   changed nothing, so a folder of photographs stops paying for it, while a
-   folder of Japanese screenshots never hits the limit.
-
-Tier 1 tries the installed Windows packs rather than only the display language:
-on this machine `en-US` reads Russian as `npl'1BeT` and the `ru` pack reads it
-correctly, for the same 10 ms. The fallback runs only when the result is
-implausibly small for the image, so a Russian screenshot costs 10 ms and a
-Japanese one about 2 s instead of being indexed as stray Latin letters.
-
-**66 languages.** `core/ocr/languages.py` lists 70; 66 have a RapidOCR model,
-and Hebrew, Bengali, Georgian and Armenian need a Windows language pack. The
-models are nine: `multi` (45 languages: Latin scripts, Japanese, Chinese),
-`cyrillic` (10), `arabic`, `devanagari` (3 each), `korean`, `el`, `th`, `ta`,
-`te`. `autofind ocr download all` fetches the eight that are not bundled with
-rapidocr (about 70 MB); `autofind ocr download indra` fetches the Indra pack —
-seven ONNX models and a manifest, about 26 MB, every file checked against a
-pinned SHA-256. Nothing is downloaded in the middle of an index run.
-
-Measured end to end on rendered test images:
-
-| Image | Engine that won | Time | Text |
-|---|---|---|---|
-| English | `windows-ocr` | 0.01 s | exact |
-| Russian | `windows-ocr` (`ru`) | 0.01 s | exact |
-| Chinese | `rapidocr:multi` | 2.0 s | `你好世界 中文测试` |
-| Japanese | `rapidocr:multi` | 3.4 s | `こんにちは世界 日本語のテスト` |
-| Korean | `rapidocr:korean` | 5.3 s | `세계 … 테스트` |
-| Arabic | `rapidocr:arabic` | 7.2 s | Arabic script, partially correct |
-
-`autofind ocr languages` prints the languages readable *right now* with their
-greetings; `autofind doctor` prints the count, the models on disk and the
-installed packs.
-
-## Cold start and the boot screen
-
-`tools/coldstart.py` spawns the app and polls until the index is warm. Three
-runs, median, measured with the pywebview window (the script does not follow the
-native shell, which detaches from `run.py`):
-
-| Milestone | Median | What it means |
-|---|---|---|
-| port answers | 0.65 s | Python is up, the server thread is running |
-| index ready | 0.77 s | vectors faulted in — `/api/ready` flips |
-| window visible | 0.96 s | a borderless window titled AutoFind is on screen |
-| first search | 148 ms | one query against the now-warm index |
-
-The gap between "port answers" and "index ready" is 120–160 ms of prewarm; the
-rest is interpreter start plus `import webview`. A true cold start also needs
-the OS page cache dropped, which needs administrator rights; this measures a
-start with the index on disk and a lukewarm file cache.
-
-Because the window paints ~190 ms after the index is already warm, the classic
-interface's splash is not covering a slow load — it exists so the first thing on
-screen is not an empty grid. It shows one greeting, changing every 700 ms,
-drawn from the languages the OCR can read: **the languages on screen are the ones
-the index can find text in.** It is bounded at both ends — minimum 900 ms so it
-never flashes, at most 70 polls of `/api/ready` (8.4 s) so it can never hang —
-and Escape dismisses it. A deep link (`?q=` or `?preview=`) skips it: a link to a
-file is not a request for a greeting.
-
 ## Embedders
 
 | Role | Default | Upgrade |
@@ -828,27 +679,6 @@ switching means reindexing — deliberate, not an oversight.
 The e5 download pins a revision, a byte length and a SHA-256 for each file. The
 CLIP download (`tools/fetch_clip.py`) fetches from a `main` branch without a
 pinned revision or a hash check.
-
-## Bundle budget
-
-`autofind doctor` adds up what would actually ship and compares it with the
-150 MB target:
-
-| Part | Size | Kind |
-|---|---|---|
-| python-embed | 15.0 MB | runtime |
-| numpy | 18.0 MB | runtime |
-| pillow | 4.0 MB | runtime |
-| winrt bindings | 3.0 MB | runtime |
-| onnxruntime | 50.0 MB | optional: only with e5/CLIP |
-| app code + web | 1.0 MB | runtime |
-| **Total** | **91.0 MB** | fits |
-
-Models are not counted: they are downloaded on demand. In round numbers the e5
-pack is 135 MB (118 MB model + 17 MB tokenizer), the CLIP weights are declared
-at 280 MB in `models/manifest.json`, and the Indra OCR pack is 26 MB.
-`models/manifest.json` also declares `tesseract-rus-eng` (22 MB) and
-`argos-ru-en` (100 MB), but nothing in the app downloads or uses them.
 
 ## Privacy and encryption
 
