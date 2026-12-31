@@ -1272,8 +1272,10 @@ class Store:
             self.conn.execute("PRAGMA foreign_keys=ON")
             self.conn.executescript(SCHEMA)
             self._migrate()
-            # Relocation probes the digest for each indexed file.
-            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_files_sha256 ON file_rows(sha256)")
+            # Relocation probes only real digests. Omit empty name-only keys in
+            # fresh indexes; IF NOT EXISTS leaves existing full indexes intact.
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_files_sha256 ON file_rows(sha256) "
+                              "WHERE length(sha256) > 0")
             self._check_embedder(embedder, dim)
             self._vec_backend = self._setup_vectors(dim, writable=True)
             file_vector_store.install_revision_tracking(self.conn)
@@ -1608,7 +1610,7 @@ class Store:
             old_path = str(row["path"] or "")
             return bool(old_path and old_path != new_path and not Path(old_path).exists())
 
-        cursor = self.conn.execute("SELECT id, path FROM files WHERE sha256 = ?", (sha256,))
+        cursor = self.conn.execute("SELECT id, path FROM files WHERE sha256 = ? AND length(sha256) > 0", (sha256,))
         try:
             if os.environ.get("AUTOFIND_STREAM_RELOCATION_ROWS", "0") == "1":
                 selected = None

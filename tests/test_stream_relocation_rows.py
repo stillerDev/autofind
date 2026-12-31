@@ -78,7 +78,7 @@ def test_streamed_cursor_drains_and_closes_before_writes(tmp_path, monkeypatch):
                 return getattr(real, name)
 
             def execute(self, sql, *args):
-                if sql == "SELECT id, path FROM files WHERE sha256 = ?":
+                if sql == "SELECT id, path FROM files WHERE sha256 = ? AND length(sha256) > 0":
                     return Cursor(real.execute(sql, *args))
                 if sql.startswith("UPDATE file_rows"):
                     assert observed == {"rows": 3, "closed": True}
@@ -115,7 +115,7 @@ def test_late_metadata_read_failure_does_not_move_selected_row(tmp_path, monkeyp
                 return getattr(real, name)
 
             def execute(self, sql, *args):
-                if sql == "SELECT id, path FROM files WHERE sha256 = ?":
+                if sql == "SELECT id, path FROM files WHERE sha256 = ? AND length(sha256) > 0":
                     return BadCursor(real.execute(sql, *args))
                 assert not sql.startswith("UPDATE file_rows")
                 return real.execute(sql, *args)

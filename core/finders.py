@@ -63,7 +63,9 @@ def duplicates(conn: sqlite3.Connection, limit: int = 50) -> list[Found]:
         # Empty TEXT/BLOB is the name-only sentinel, not a content hash.
         "  SELECT sha256, COUNT(*) AS copies FROM files WHERE length(sha256) > 0"
         "  GROUP BY sha256 HAVING COUNT(*) > 1"
-        ") d ON d.sha256 = f.sha256 ORDER BY d.copies DESC, f.size DESC",
+        # The redundant outer predicate also permits the fresh partial index
+        # for the join; every grouped hash is already nonempty.
+        ") d ON d.sha256 = f.sha256 WHERE length(f.sha256) > 0 ORDER BY d.copies DESC, f.size DESC",
         (), limit,
     )
 
