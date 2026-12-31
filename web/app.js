@@ -2084,33 +2084,35 @@ function wire() {
     const ids = [...state.picked];
     if (!ids.length) return;
     const submitted = new Set(ids);
-    try {
-      await api("/api/pin", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ids, pinned: true }),
-      });
-      for (const id of ids) {
-        const hit = state.hits.find((item) => item.file_id === id);
-        if (hit) hit.pinned = true;
-      }
-      document.querySelectorAll("[data-pin]").forEach((star) => {
-        if (submitted.has(Number(star.dataset.pin))) {
-          star.classList.add("on");
-          star.setAttribute("aria-pressed", "true");
+    await queuePinWrite(ids, async () => {
+      try {
+        await api("/api/pin", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids, pinned: true }),
+        });
+        for (const id of ids) {
+          const hit = state.hits.find((item) => item.file_id === id);
+          if (hit) hit.pinned = true;
         }
-      });
-      toast(t("bulk.pinned", { n: ids.length }));
-      // The user can change selection while the request is in flight.
-      // Clear only the items that were actually submitted.
-      for (const id of ids) state.picked.delete(id);
-      invalidatePersonal();
-      if ($("personal")) loadPersonal(true).then(paintPersonal);
-      updateBulkBar();
-      if (state.query) renderResults({ hits: state.hits }, false);
-    } catch (error) {
-      toast(t("toast.failed", { error: error.message }));
-    }
+        document.querySelectorAll("[data-pin]").forEach((star) => {
+          if (submitted.has(Number(star.dataset.pin))) {
+            star.classList.add("on");
+            star.setAttribute("aria-pressed", "true");
+          }
+        });
+        toast(t("bulk.pinned", { n: ids.length }));
+        // The user can change selection while the request is in flight.
+        // Clear only the items that were actually submitted.
+        for (const id of ids) state.picked.delete(id);
+        invalidatePersonal();
+        if ($("personal")) loadPersonal(true).then(paintPersonal);
+        updateBulkBar();
+        if (state.query) renderResults({ hits: state.hits }, false);
+      } catch (error) {
+        toast(t("toast.failed", { error: error.message }));
+      }
+    });
   });
   $("bulk-tag").addEventListener("click", () => openAnnotate("tag", [...state.picked]));
   $("bulk-collection").addEventListener("click", () => openAnnotate("collection", [...state.picked]));

@@ -13,7 +13,7 @@ function fixture(api){
   const a=source.indexOf("async function loadPersonal(");
   const added=source.indexOf("let personalRevision");
   vm.runInContext(source.slice(added>=0?added:a,source.indexOf("let metaRevisions",a)),ctx);
-  const b=source.indexOf("async function togglePin(");
+  const b=source.indexOf("function queuePinWrite(");
   vm.runInContext(source.slice(b,source.indexOf("async function saveSearch(",b)),ctx);
   return ctx;
 }

@@ -505,13 +505,27 @@ async function deleteIds(ids) {
 
 /* ------------------------------------------------------------- pin + saved */
 
-async function togglePin(id, wanted) {
-  const key = Number(id);
+function queuePinWrite(ids, run) {
+  const keys = [...new Set(ids.map(Number))];
   const writes = state.pinWrites ??= new Map();
-  const previous = writes.get(key);
-  // A second click is a second toggle, not a simultaneous server operation.
-  // Serialize per file so older confirmations cannot overwrite later state.
-  const run = async () => {
+  const previous = [...new Set(keys.map((key) => writes.get(key)).filter(Boolean))];
+  // Bulk and single operations reserve the same per-file queues. Disjoint
+  // operations can still proceed independently.
+  const pending = !previous.length ? run()
+    : previous.length === 1 ? previous[0].then(run, run)
+    : Promise.allSettled(previous).then(run);
+  for (const key of keys) writes.set(key, pending);
+  const release = () => {
+    for (const key of keys) {
+      if (writes.get(key) === pending) writes.delete(key);
+    }
+  };
+  pending.then(release, release);
+  return pending;
+}
+
+async function togglePin(id, wanted) {
+  await queuePinWrite([id], async () => {
     try {
       const data = await api("/api/pin", {
         method: "POST",
@@ -540,14 +554,7 @@ async function togglePin(id, wanted) {
     } catch (error) {
       toast(t("toast.failed", { error: error.message }));
     }
-  };
-  const pending = previous ? previous.then(run, run) : run();
-  writes.set(key, pending);
-  try {
-    await pending;
-  } finally {
-    if (writes.get(key) === pending) writes.delete(key);
-  }
+  });
 }
 
 async function saveSearch(query) {

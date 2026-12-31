@@ -41,6 +41,7 @@ function extract(name) {
     Number,
   };
   vm.createContext(ctx);
+  vm.runInContext(source.slice(source.indexOf("function queuePinWrite("), source.indexOf("async function togglePin(")), ctx);
   const togglePin = vm.runInContext(`${extract("togglePin")}\ntogglePin`, ctx);
   await togglePin(7, false);
 
