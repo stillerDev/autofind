@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -126,6 +127,36 @@ class FileEntry:
     indexed_digest: bytes | str | None = None
 
 
+_BYTE_CONTROL_CHARS = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _sniff_head(head: bytes) -> bool:
+    """Classify the same first 1024 decoded characters without redundant work."""
+    if not head:
+        return False
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return True
+    if b"\x00" in head:
+        return False
+    from .extract.plain import _CONTROL_CHARS, BINARY_MARKERS, extract_plain_bytes
+
+    if head.startswith(BINARY_MARKERS):
+        return False
+    sample_bytes = head[:1024]
+    if sample_bytes.isascii():
+        # Every decoder in the existing ladder is ASCII-compatible: UTF-16
+        # BOMs were handled above, and a UTF-8 BOM cannot take this path.
+        # If the first 1024 bytes
+        # are ASCII, they are exactly the first 1024 decoded characters,
+        # even when a later part of the 4 KiB probe contains Unicode.
+        return len(_BYTE_CONTROL_CHARS.findall(sample_bytes)) / len(sample_bytes) < 0.04
+    text = extract_plain_bytes(head)
+    if not text:
+        return False
+    sample = text[:1024]
+    return len(_CONTROL_CHARS.findall(sample)) / len(sample) < 0.04
+
+
 def _is_probably_text(path: str | Path) -> bool:
     """Last-resort classification for unknown extensions and extensionless files.
 
@@ -139,20 +170,7 @@ def _is_probably_text(path: str | Path) -> bool:
             head = handle.read(4096)
     except OSError:
         return False
-    if not head:
-        return False
-    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return True
-    if b"\x00" in head:
-        return False
-    from .extract.plain import extract_plain_bytes
-
-    text = extract_plain_bytes(head)
-    if not text:
-        return False
-    sample = text[:1024]
-    control = sum(1 for ch in sample if ord(ch) < 32 and ch not in "\n\r\t")
-    return control / len(sample) < 0.04
+    return _sniff_head(head)
 
 
 def kind_for(path: str | Path) -> str:
