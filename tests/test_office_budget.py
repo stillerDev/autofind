@@ -85,6 +85,44 @@ class PptxBudgetTests(unittest.TestCase):
         self.assertIn("alive", text, "the readable slide survives")
 
 
+class BatchedOfficeTextTests(unittest.TestCase):
+    def test_pptx_batches_preserve_run_boundaries_order_and_partial_slides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "deck.pptx"
+            runs = ["  first  ", "", "  ", "second &amp; third", "\nnext", "&#x4e2d;", "tail "]
+            body = "".join(f"<a:p><a:r><a:t>{run}</a:t></a:r></a:p>" for run in runs)
+            with zipfile.ZipFile(path, "w") as archive:
+                _writestr_deflated(archive, "ppt/slides/slide2.xml", f'<sld xmlns:a="{A}">{body}')
+                _writestr_deflated(archive, "ppt/slides/slide1.xml", f'<sld xmlns:a="{A}">{body}</sld>')
+                _writestr_deflated(archive, "ppt/notesSlides/notesSlide1.xml", "not selected")
+            for event_cap in (7, 18, 30, 2_000_000):
+                with mock.patch.object(office, "MAX_XML_EVENTS", event_cap):
+                    with mock.patch.object(office, "_TEXT_BATCH_MIN_BYTES", 2**63):
+                        expected = office.extract_pptx(path)
+                    with mock.patch.object(office, "_TEXT_BATCH_MIN_BYTES", 0), \
+                         mock.patch.object(office, "_TEXT_BATCH_RUNS", 2):
+                        self.assertEqual(office.extract_pptx(path), expected)
+            self.assertEqual(expected, "  first   second & third \nnext 中 tail \n  first   second & third \nnext 中 tail ")
+
+    def test_opendocument_batches_preserve_nested_and_partial_paragraphs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.odt"
+            lines = [" first ", "", "  ", "two &amp; three", "\nnext", "&#x4e2d;", "tail ",
+                     "before<text:span>nested</text:span>after"]
+            body = "".join(f"<text:p>{line}</text:p>" for line in lines)
+            with zipfile.ZipFile(path, "w") as archive:
+                _writestr_deflated(archive, "content.xml", f'<doc xmlns:text="{T}">{body}<text:p>incomplete')
+            for event_cap in (3, 5, 9, 2_000_000):
+                with mock.patch.object(office, "MAX_XML_EVENTS", event_cap):
+                    with mock.patch.object(office, "_TEXT_BATCH_MIN_BYTES", 2**63):
+                        expected = office.extract_opendocument(path)
+                    with mock.patch.object(office, "_TEXT_BATCH_MIN_BYTES", 0), \
+                         mock.patch.object(office, "_TEXT_BATCH_RUNS", 2):
+                        self.assertEqual(office.extract_opendocument(path), expected)
+            self.assertTrue(expected.startswith("first\ntwo & three\nnext\n中\ntail"))
+            self.assertNotIn("incomplete", expected)
+
+
 class XlsxBudgetTests(unittest.TestCase):
     def test_event_budget_truncates_millions_of_rows(self):
         # 20k rows are ~60k XML events; a budget of 1000 must stop the sheet.

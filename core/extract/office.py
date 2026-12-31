@@ -62,6 +62,8 @@ MAX_XML_EVENTS = 2_000_000
 MAX_SHARED_STRINGS = 20_000
 MAX_SHARED_STRING_BYTES = 8 * 1024 * 1024
 _DETACH_XLSX_MIN_BYTES = 4 * 1024 * 1024
+_TEXT_BATCH_MIN_BYTES = 4 * 1024 * 1024
+_TEXT_BATCH_RUNS = 512
 
 
 class BudgetExhausted(Exception):
@@ -227,14 +229,26 @@ def extract_pptx(path: str | Path) -> str:
         ]
         for _, name in sorted(slides, key=lambda item: item[0])[:MAX_SLIDES]:
             texts: list[str] = []
+            batches: list[str] = []
             try:
+                # Generated slides can have hundreds of thousands of small
+                # text runs. Join bounded groups instead of retaining a Python
+                # string per run until the end of the slide.
+                batch_runs = archive.getinfo(name).file_size >= _TEXT_BATCH_MIN_BYTES
                 for _, node in xml_events(archive, name, budget):
                     if node.tag == A_T and node.text and node.text.strip():
                         texts.append(node.text)
+                        if batch_runs and len(texts) >= _TEXT_BATCH_RUNS:
+                            batches.append(" ".join(texts))
+                            texts.clear()
                     node.clear()  # leaf nodes: clearing keeps the tree flat
             except _DEATHS:
                 pass  # one dead or truncated slide keeps the text read so far
-            if texts:
+            if batches:
+                if texts:
+                    batches.append(" ".join(texts))
+                parts.append(" ".join(batches))
+            elif texts:
                 parts.append(" ".join(texts))
     return "\n".join(parts)
 
@@ -367,19 +381,28 @@ def extract_epub(path: str | Path) -> str:
 def extract_opendocument(path: str | Path) -> str:
     """ODT/ODS/ODP: `content.xml` paragraphs and headings."""
     lines: list[str] = []
+    batches: list[str] = []
     budget = Budget()
     with zipfile.ZipFile(path) as archive:
         if "content.xml" not in archive.namelist():
             return ""
         try:
+            batch_lines = archive.getinfo("content.xml").file_size >= _TEXT_BATCH_MIN_BYTES
             for _, node in xml_events(archive, "content.xml", budget):
                 if node.tag in (TEXT_P, TEXT_H):
                     text = "".join(node.itertext()).strip()
                     if text:
                         lines.append(text)
+                        if batch_lines and len(lines) >= _TEXT_BATCH_RUNS:
+                            batches.append("\n".join(lines))
+                            lines.clear()
                 node.clear()  # paragraphs and headings are what we keep
         except _DEATHS:
             pass  # truncated content: the paragraphs read so far stand
+    if batches:
+        if lines:
+            batches.append("\n".join(lines))
+        return "\n".join(batches)
     return "\n".join(lines)
 
 
