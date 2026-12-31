@@ -7,6 +7,7 @@ import sqlite3
 import threading
 from contextlib import suppress
 from pathlib import Path
+from typing import Literal, overload
 
 
 class _WorkerTwinReader:
@@ -82,7 +83,18 @@ def _open_reader(db_path: Path) -> sqlite3.Connection:
     return sqlite3.connect(uri, uri=True, timeout=2, isolation_level=None)
 
 
-def find_twin_image(db_path: Path, digest: str | bytes, phash: int, *, exact_only: bool = False) -> str | None:
+@overload
+def find_twin_image(db_path: Path, digest: str | bytes, phash: int, *,
+                    exact_only: bool = False, include_exact: Literal[False] = False) -> str | None: ...
+
+
+@overload
+def find_twin_image(db_path: Path, digest: str | bytes, phash: int, *,
+                    exact_only: bool = False, include_exact: Literal[True]) -> tuple[str, bool] | None: ...
+
+
+def find_twin_image(db_path: Path, digest: str | bytes, phash: int, *,
+                    exact_only: bool = False, include_exact: bool = False) -> str | tuple[str, bool] | None:
     """Find an image matching the digest first, then the perceptual hash.
 
     The worker never shares or writes through the parent Store. Process-pool
@@ -106,6 +118,15 @@ def find_twin_image(db_path: Path, digest: str | bytes, phash: int, *, exact_onl
     try:
         if exact_only:
             cursor = conn.execute("SELECT path FROM images WHERE sha256 = ? ORDER BY id LIMIT 1", (digest,))
+        elif include_exact:
+            # Both bounded index seeks choose the same earliest row as the
+            # path-only query. Read digest evidence in this same snapshot.
+            cursor = conn.execute(
+                "SELECT path,sha256=? FROM images WHERE id=COALESCE("
+                "(SELECT id FROM images WHERE sha256=? ORDER BY id LIMIT 1),"
+                "(SELECT id FROM images WHERE phash=? ORDER BY id LIMIT 1))",
+                (digest, digest, int(phash)),
+            )
         else:
             cursor = conn.execute(
                 # One snapshot: exact digest takes precedence, then the
@@ -117,12 +138,23 @@ def find_twin_image(db_path: Path, digest: str | bytes, phash: int, *, exact_onl
                 (digest, int(phash)),
             )
         row = cursor.fetchone()
+        if include_exact and not exact_only and row is not None and row[0] is None:
+            # Older/manual tables may allow NULL paths. Preserve the path-only
+            # COALESCE fallback, but never claim exact evidence for that row.
+            cursor.close()
+            cursor = conn.execute(
+                "SELECT path,0 FROM images WHERE phash=? ORDER BY id LIMIT 1", (int(phash),),
+            )
+            row = cursor.fetchone()
         # A restore/replacement racing this lookup must never return a match
         # from a detached file. Treat it as a miss and retire the connection.
         if not owned and reader is not None and not reader.current():
             failed = True
             return None
-        return str(row[0]) if row and row[0] is not None else None
+        if row is None or row[0] is None:
+            return None
+        path = str(row[0])
+        return (path, exact_only or bool(row[1])) if include_exact else path
     except Exception:
         failed = True
         return None

@@ -263,26 +263,40 @@ def _extract_image_job(entry, config: IndexConfig) -> dict:
     # The worker config is the argument passed into this job; _WORKER_CONFIG is
     # only initialised inside worker processes, so reading it here gave the
     # main process (sequential/retry path) a None db_path and always "no twin".
-    twin = _worker_twin_image(config.db_path, digest, phash)
+    twin_match = _worker_twin_image(config.db_path, digest, phash, include_exact=True)
     timing["twin"] = time.perf_counter() - mark
-    if twin is not None:
+    if twin_match is not None:
+        twin, exact_match = twin_match
         if twin == entry.path:
-            # A phash identifies a candidate, not identical content. Only a
-            # stored byte digest match can skip a modified in-place image.
-            exact = _worker_twin_image(config.db_path, digest, phash, exact_only=True)
+            # Exact self matches already carry digest evidence from the first
+            # snapshot. Keep the existing recheck for a perceptual-only match;
+            # the parent still verifies current digest/payload before reuse.
+            exact = twin if exact_match else _worker_twin_image(config.db_path, digest, phash, exact_only=True)
             if exact == entry.path:
                 return {"status": "same-content", "digest": digest, "phash": phash, "timing": timing}
-        elif _same_pixels(entry.path, twin):
-            # Prove the candidate actually still represents indexed bytes.
-            # Otherwise its old thumbnail/OCR may be stale despite its current
-            # pixels matching this file.
-            try:
-                twin_digest = sha256_file(twin)
-                exact = _worker_twin_image(config.db_path, twin_digest, phash, exact_only=True)
-            except OSError:
-                exact = None
-            if exact == twin:
-                return {"status": "seen-image", "digest": digest, "phash": phash, "timing": timing}
+        else:
+            if exact_match:
+                # Identical current bytes imply identical decoded pixels.
+                # Rehash the candidate independently and verify its indexed
+                # identity; only then avoid reopening and decoding both images.
+                try:
+                    twin_digest = sha256_file(twin)
+                    if twin_digest == digest and _worker_twin_image(
+                            config.db_path, twin_digest, phash, exact_only=True) == twin:
+                        return {"status": "seen-image", "digest": digest, "phash": phash, "timing": timing}
+                except OSError:
+                    pass
+            if _same_pixels(entry.path, twin):
+                # Prove the candidate actually still represents indexed bytes.
+                # Otherwise its old thumbnail/OCR may be stale despite its current
+                # pixels matching this file.
+                try:
+                    twin_digest = sha256_file(twin)
+                    exact = _worker_twin_image(config.db_path, twin_digest, phash, exact_only=True)
+                except OSError:
+                    exact = None
+                if exact == twin:
+                    return {"status": "seen-image", "digest": digest, "phash": phash, "timing": timing}
 
     ocr_text = ""
     engine_name = None

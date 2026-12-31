@@ -309,6 +309,63 @@ class WorkerTextExtractionTests(unittest.TestCase):
         self.assertEqual(result["status"], "same-content")
         reader.assert_called_once_with(entry.path, IndexConfig().max_file_bytes, digest, False)
 
+    def test_exact_self_twin_uses_first_snapshot_digest_evidence(self):
+        from PIL import Image
+
+        entry = SimpleNamespace(path="self.png", kind="image", size=16, mtime=1.0)
+        with (
+            mock.patch("core.index_extract.load_image", return_value=Image.new("RGB", (2, 2))),
+            mock.patch("core.index_extract.sha256_file", return_value=b"digest"),
+            mock.patch("core.index_extract.dhash", return_value=7),
+            mock.patch("core.index_extract._worker_twin_image", return_value=(entry.path, True)) as twin,
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                result = _extract_image_job(entry, IndexConfig(home=Path(tmp) / "home"))
+        self.assertEqual(result["status"], "same-content")
+        twin.assert_called_once()
+
+    def test_exact_byte_twin_rehash_skips_redundant_pixel_decode(self):
+        from PIL import Image
+
+        entry = SimpleNamespace(path="copy.png", kind="image", size=16, mtime=1.0)
+        for twin_digest, expected_status in ((b"digest", "seen-image"), (b"stale", None)):
+            with (
+                self.subTest(twin_digest=twin_digest),
+                mock.patch("core.index_extract.load_image", return_value=Image.new("RGB", (2, 2))),
+                mock.patch("core.index_extract.sha256_file", side_effect=[b"digest", twin_digest]) as hash_file,
+                mock.patch("core.index_extract.dhash", return_value=7),
+                mock.patch("core.index_extract._worker_twin_image", side_effect=[("twin.png", True), "twin.png"]) as twin,
+                mock.patch("core.index_extract._same_pixels", return_value=False) as same_pixels,
+                mock.patch("core.index_extract._worker_visual", return_value=None),
+            ):
+                with tempfile.TemporaryDirectory() as tmp:
+                    result = _extract_image_job(entry, IndexConfig(home=Path(tmp) / "home", ocr_enabled=False))
+                self.assertEqual(result.get("status"), expected_status)
+                self.assertEqual(hash_file.call_count, 2)
+                if expected_status:
+                    same_pixels.assert_not_called()
+                    self.assertEqual(twin.call_count, 2)
+                else:
+                    same_pixels.assert_called_once_with(entry.path, "twin.png")
+                    self.assertEqual(twin.call_count, 1)
+
+    def test_changed_exact_twin_can_still_take_verified_pixel_fallback(self):
+        from PIL import Image
+
+        entry = SimpleNamespace(path="copy.png", kind="image", size=16, mtime=1.0)
+        with (
+            mock.patch("core.index_extract.load_image", return_value=Image.new("RGB", (2, 2))),
+            mock.patch("core.index_extract.sha256_file", side_effect=[b"digest", b"new", b"new"]) as hash_file,
+            mock.patch("core.index_extract.dhash", return_value=7),
+            mock.patch("core.index_extract._worker_twin_image", side_effect=[("twin.png", True), "twin.png"]),
+            mock.patch("core.index_extract._same_pixels", return_value=True) as pixels,
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                result = _extract_image_job(entry, IndexConfig(home=Path(tmp) / "home", ocr_enabled=False))
+        self.assertEqual(result["status"], "seen-image")
+        self.assertEqual(hash_file.call_count, 3)
+        pixels.assert_called_once_with(entry.path, "twin.png")
+
     def test_image_ocr_result_keeps_text_engine_boxes_and_embedding_payload(self):
         from PIL import Image
 
