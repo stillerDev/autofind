@@ -51,6 +51,7 @@ from .lazynp import np
 from .store_bm25_cache import clear_cache as _clear_bm25_cache
 from .store_metadata import get_meta as _get_meta
 from .store_metadata import get_meta_if_available as _meta
+from .store_metadata import iter_file_path_rows
 from .store_metadata import set_meta as _set_meta
 from .store_migrations import upgrade_readonly_database
 from .store_personal import reraises_unless_missing as _reraises_unless_missing
@@ -1910,10 +1911,21 @@ class Store:
         (with its pins, tags and notes) is wiped on every `--prune` run.
         """
         removed = 0
-        for row in self.conn.execute("SELECT id, path FROM files").fetchall():
+        # Normalize the roots once instead of once for each indexed path.
+        # Keep the existing normcase/abspath and separator boundary semantics.
+        bases = (
+            {os.path.normcase(os.path.abspath(str(root))) for root in roots}
+            if roots is not None else None
+        )
+        if bases == set():
+            return 0
+        prefixes = tuple(base.rstrip(os.sep) + os.sep for base in bases or ())
+        for row in iter_file_path_rows(self.conn):
             path = str(row["path"])
-            if roots is not None and not self._within_roots(path, roots):
-                continue
+            if bases is not None:
+                target = os.path.normcase(os.path.abspath(path))
+                if target not in bases and not target.startswith(prefixes):
+                    continue
             if path not in known_paths:
                 self.drop_file(int(row["id"]))
                 removed += 1

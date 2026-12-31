@@ -34,9 +34,9 @@ from .idle import IDLE_THRESHOLD_S, IdleGate
 from .index_scan import eligible_changed_paths, scan_entries
 from .indexer import run_index
 from .store import Store
+from .store_metadata import iter_file_path_rows
 
 Snapshot = dict[str, tuple[int, float]]
-DROP_MISSING_PAGE_SIZE = 1024
 
 
 @dataclass(slots=True)
@@ -327,37 +327,17 @@ class Watcher:
             return 0
         prefixes = tuple(root + sep for root in roots for sep in ("\\", "/"))
         failed_roots = [root for root, _ in self._scan_errors]
-        # Bound Python row memory even when only a tiny subset of a large
-        # index is watched. Fetch a complete page before deleting anything:
-        # mutating a table during cursor iteration has undefined visibility
-        # in SQLite. An upper ID bound also prevents chasing new inserts.
-        upper = store.conn.execute("SELECT MAX(id) FROM files").fetchone()[0]
-        if upper is None:
-            return 0
-        last_id: int | None = None
-        while True:
-            if last_id is None:
-                rows = store.conn.execute(
-                    "SELECT id, path FROM files WHERE id <= ? ORDER BY id LIMIT ?",
-                    (upper, DROP_MISSING_PAGE_SIZE),
-                ).fetchall()
-            else:
-                rows = store.conn.execute(
-                    "SELECT id, path FROM files WHERE id > ? AND id <= ? ORDER BY id LIMIT ?",
-                    (last_id, upper, DROP_MISSING_PAGE_SIZE),
-                ).fetchall()
-            if not rows:
-                break
-            last_id = int(rows[-1]["id"])
-            for row in rows:
-                path = row["path"]
-                lowered = path.lower()
-                if lowered not in roots and not lowered.startswith(prefixes):
-                    continue
-                if path in known or Store._within_roots(path, failed_roots) or Path(path).exists():
-                    continue
-                store.drop_file(int(row["id"]))
-                removed += 1
+        # Avoid materializing the entire index even when only a small root
+        # is watched; the shared Store helper uses bounded deletion-safe pages.
+        for row in iter_file_path_rows(store.conn):
+            path = row["path"]
+            lowered = path.lower()
+            if lowered not in roots and not lowered.startswith(prefixes):
+                continue
+            if path in known or Store._within_roots(path, failed_roots) or Path(path).exists():
+                continue
+            store.drop_file(int(row["id"]))
+            removed += 1
         if removed:
             store.commit()
             if self.on_batch:
