@@ -2487,7 +2487,25 @@ class Store:
         """
         meta: dict[int, dict] = {}
         hashes: dict[int, int] = {}
+        # Identical extracted documents reference the very same content row.
+        # Reuse its fingerprint only within this snapshot, not across scans
+        # or for encrypted rows. The optional streaming path with a caller
+        # callback can re-enter its own connection, so retain its old reads.
+        by_text: dict[bytes, int] = {}
+        reuse_text = (
+            not self.sealed
+            and (progress is None or os.environ.get("AUTOFIND_STREAM_DUPLICATE_DOCS", "0") != "1")
+        )
         with self._duplicate_document_rows(scan_limit) as (total, rows):
+            repeated: set[bytes] | None = None
+            if reuse_text and isinstance(rows, list) and total <= 4096:
+                # The default eager scan already owns these rows. Avoid
+                # admitting unique digests to the memo on typical corpora.
+                repeated = {
+                    digest for digest, count in Counter(row["hash"] for row in rows).items()
+                    if count > 1 and isinstance(digest, bytes) and len(digest) == 32
+                }
+                reuse_text = bool(repeated)
             step = max(1, total // 25)
             if progress is not None:
                 progress(0, total)
@@ -2500,7 +2518,21 @@ class Store:
                     "mtime": float(row["mtime"] or 0.0),
                 }
                 # Only the head of each document participates in SimHash.
-                value = _simhash(_row_slice(row, 0, 8000))
+                digest = row["hash"] if reuse_text else None
+                if (
+                    isinstance(digest, bytes) and len(digest) == 32
+                    and (repeated is None or digest in repeated)
+                    and not vault_mod.Vault.is_sealed(row["data"])
+                ):
+                    cached = by_text.get(digest)
+                    if cached is None:
+                        value = _simhash(_row_slice(row, 0, 8000))
+                        if len(by_text) < 4096:
+                            by_text[digest] = value
+                    else:
+                        value = cached
+                else:
+                    value = _simhash(_row_slice(row, 0, 8000))
                 if value:
                     hashes[file_id] = value
                 if progress is not None and (done % step == 0 or done == total):
