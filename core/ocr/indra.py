@@ -210,6 +210,30 @@ def indra_status() -> dict:
 def gray_from_image(image) -> np.ndarray:
     """Grayscale with OpenCV's BT.601 weights, transparency composited over
     white (a transparent screenshot would otherwise read as a black page)."""
+    if (os.environ.get("AUTOFIND_TILED_INDRA_GRAY", "0") == "1"
+            and image.mode in ("RGB", "RGBA")
+            and "transparency" not in image.info
+            and image.width * image.height >= 1024 * 1024):
+        # The compositing and weighted sum operate on each pixel in isolation.
+        # Keep the uint32 arrays bounded rather than expanding the whole page.
+        page = np.empty((image.height, image.width), dtype=np.uint8)
+        for top in range(0, image.height, 512):
+            bottom = min(top + 512, image.height)
+            for left in range(0, image.width, 512):
+                right = min(left + 512, image.width)
+                with image.crop((left, top, right, bottom)) as tile:
+                    if tile.mode == "RGB":
+                        # Fully opaque RGB composites identically to itself:
+                        # (channel * 255 + 127) // 255 == channel.
+                        rgb = np.asarray(tile, dtype=np.uint32)
+                        page[top:bottom, left:right] = _weighted_gray(rgb[..., 0], rgb[..., 1], rgb[..., 2])
+                    else:
+                        page[top:bottom, left:right] = _gray_pixels(tile)
+        return page
+    return _gray_pixels(image)
+
+
+def _gray_pixels(image) -> np.ndarray:
     rgba = np.asarray(image.convert("RGBA"), dtype=np.uint32)
     alpha = rgba[..., 3]
     def over(channel):
@@ -218,6 +242,10 @@ def gray_from_image(image) -> np.ndarray:
     red = over(rgba[..., 0])
     green = over(rgba[..., 1])
     blue = over(rgba[..., 2])
+    return _weighted_gray(red, green, blue)
+
+
+def _weighted_gray(red: np.ndarray, green: np.ndarray, blue: np.ndarray) -> np.ndarray:
     return ((red * 4899 + green * 9617 + blue * 1868 + 8192) >> 14).astype(np.uint8)
 
 
