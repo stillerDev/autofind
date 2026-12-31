@@ -170,12 +170,14 @@ def _store_prepared(
     # A missing key means the producer did not evaluate a date. An explicit
     # None is a successful negative probe; persist it with the content hash
     # in the content reference, so finalization need not read it again.
-    date_kwargs = {"doc_date": prepared["doc_date"]} if "doc_date" in prepared else {}
+    prepared_kwargs = {"doc_date": prepared["doc_date"]} if "doc_date" in prepared else {}
+    if "vector_bits" in prepared:
+        prepared_kwargs["prepared_vector_bits"] = prepared["vector_bits"]
     stats.chunks += store.replace_chunks(
         file_id, chunks, spans, vector, packed, fresh=actually_fresh,
         reference_prepared=actually_fresh and reference is not None,
         retain_identical_text=not force and entry.kind == "text",
-        **date_kwargs,
+        **prepared_kwargs,
     )
     if not actually_fresh and "doc_date" not in prepared:
         store.set_doc_date(file_id, None)

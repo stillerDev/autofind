@@ -62,6 +62,16 @@ def _extract_batch_job(jobs, config: IndexConfig) -> list[FileResult]:
                     del payload["text"]
                     payload["ipc_packed_text"] = True
                     del text
+            if os.environ.get("AUTOFIND_PACKED_VECTOR_IPC") == "1" and entry.kind != "image":
+                vector = payload.get("vector")
+                if isinstance(vector, bytes) and vector and len(vector) % 4 == 0:
+                    # Persistence stores exactly these sign bits, not the float
+                    # magnitudes. Convert in the worker and avoid the raw 32x
+                    # larger vector in the process-pool result.
+                    array = np.frombuffer(vector, dtype=np.float32)
+                    payload = dict(payload)
+                    del payload["vector"]
+                    payload["vector_bits"] = (int(array.size), filevec.to_bits(array))
             results.append(FileResult.from_payload(entry.kind, payload))
         except Exception as exc:
             # One unreadable file must not discard the other prepared results

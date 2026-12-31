@@ -1926,6 +1926,7 @@ class Store:
         *, doc_date: str | object | None = _DOC_DATE_UNKNOWN,
         reference_prepared: bool = False,
         retain_identical_text: bool = False,
+        prepared_vector_bits: tuple[int, bytes] | None = None,
     ) -> int:
         """Write one document: its text once, its chunk spans, its vector.
 
@@ -1942,6 +1943,8 @@ class Store:
         same savepoint, where the packed digest and date receipt were set.
         `retain_identical_text` is only for ordinary prepared updates; force
         reindex and sealed indexes preserve their existing rewrite behavior.
+        `prepared_vector_bits` is an alternative to float vectors for a worker
+        that already packed exactly the same file-level sign bits.
         """
         if isinstance(spans, np.ndarray):
             # Older callers pass the vector matrix as the third positional
@@ -1950,6 +1953,11 @@ class Store:
             if vectors is None:
                 vectors = spans
             spans = None
+        if prepared_vector_bits is not None:
+            dim, bits = prepared_vector_bits
+            if (vectors is not None or type(dim) is not int or dim <= 0
+                    or type(bits) is not bytes or len(bits) != filevec.packed_size(dim)):
+                raise ValueError("invalid prepared vector bits")
         if not isinstance(text, str):
             parts = [str(part).strip() for part in text]
             # Normalise the join first so the spans below index the same string
@@ -2038,14 +2046,17 @@ class Store:
                 self._pending_fts_rows.extend(fts_rows)
             if len(self._pending_fts_rows) >= FTS_WRITE_BATCH_ROWS:
                 self._flush_pending_fts()
-        if vectors is not None:
+        packed_vector = prepared_vector_bits
+        if packed_vector is None and vectors is not None:
             vector = filevec.mean_pool(np.asarray(vectors, dtype=np.float32))
             if vector.size:
-                self.conn.execute(
-                    "INSERT INTO file_vectors(file_id, dim, bits) VALUES(?,?,?) "
-                    "ON CONFLICT(file_id) DO UPDATE SET dim=excluded.dim, bits=excluded.bits",
-                    (int(file_id), int(vector.shape[0]), filevec.to_bits(vector)),
-                )
+                packed_vector = (int(vector.shape[0]), filevec.to_bits(vector))
+        if packed_vector is not None:
+            self.conn.execute(
+                "INSERT INTO file_vectors(file_id, dim, bits) VALUES(?,?,?) "
+                "ON CONFLICT(file_id) DO UPDATE SET dim=excluded.dim, bits=excluded.bits",
+                (int(file_id), *packed_vector),
+            )
         self._invalidate_vectors()
         return len(chunk_ids)
 
