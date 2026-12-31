@@ -119,3 +119,74 @@ def test_sealed_name_predicate_fallback(tmp_path):
     finally:
         r.close()
         w.close()
+
+def test_packed_path_exclusion_matches_lowered_string_oracle():
+    paths = [
+        "C:/invoice/final.txt", "C:/folder/invoice.txt",
+        "C:\\\\folder\\\\Invoice-final.txt", "C:/folder/\\u039f\\u03a3.txt",
+        "C:/folder/\\u0130stanbul.txt", "C:/bad\\x00dir/other.txt",
+        "C:/folder/invoice\\x00test.log", "C:/a/b/a.txt",
+        "C:/folder/abcabc.txt", "C:/folder/\\u0442\\u0435\\u0441\\u0442.dat",
+        "C:/surrogate/\\ud800test.txt", "C:/ends\\x00",
+    ] * 32
+    names = [p.rsplit("/", 1)[-1].rsplit("\\\\", 1)[-1] for p in paths]
+    ni = nameindex.NameIndex(
+        np.arange(len(paths)), np.zeros(len(paths), dtype=np.int64),
+        names, [n.lower() for n in names], paths, ["text"] * len(paths),
+        np.ones(len(paths), dtype=np.int64), np.ones(len(paths)),
+    )
+    fragments = [
+        ["invoice"], ["INVOICE"], ["\\u03bf\\u03c2"], ["i\\u0307st"],
+        ["\\u0422\\u0415\\u0421\\u0422"], ["a"], [""], ["/"], ["\\\\"],
+        ["\\0"], ["invoice\\0"], ["abc", "test"], ["test", "invoice", "test"],
+        ["\\ud800"], ["missing"], ["x" * 5000], ["miss"] * 9,
+    ]
+    for selected in (np.arange(len(paths)), np.arange(12), np.arange(0, len(paths), 3)):
+        for terms in fragments:
+            allowed = np.zeros(len(paths), dtype=bool)
+            allowed[selected] = True
+            expected = allowed.copy()
+            for position in selected:
+                if any(term.lower() in ni.path(position).lower() for term in terms):
+                    expected[position] = False
+            search._exclude_path_substrings(ni, allowed, selected, terms)
+            assert np.array_equal(allowed, expected), (selected, terms)
+    assert ni._paths_view is None
+    # An already-resident path list is reused only for narrow matching.
+    _ = ni.paths
+    allowed = np.ones(len(paths), dtype=bool)
+    selected = np.arange(12)
+    expected = allowed.copy()
+    for pos in selected:
+        if "invoice" in ni.path(pos).lower():
+            expected[pos] = False
+    search._exclude_path_substrings(ni, allowed, selected, ["invoice"])
+    assert np.array_equal(allowed, expected)
+
+
+def test_packed_path_filter_changes_after_relocation(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOFIND_BOUNDED_NAME_MEMORY", "1")
+    e = HashingEmbedder()
+    db = tmp_path / "index.db"
+    with Store(db, e.name, e.dim, ram_bm25=False) as w:
+        ids = []
+        for i in range(400):
+            directory = "archive" if i % 2 else "work"
+            ids.append(w.upsert_file(str(tmp_path / directory / f"name{i}.txt"),
+                                     100 + i % 31, i, f"hash{i}", "text"))
+        w.commit()
+        with Store(db, e.name, e.dim, readonly=True, ram_bm25=False) as r:
+            for query in ("-path:archive", "-path:ARCHIVE -path:name1", "-path:archive size:>120b"):
+                for sort in ("name", "newest", "oldest", "largest"):
+                    with patch.object(search, "_simple_index_filters", return_value=False):
+                        expected = search.search_page(r, e, query, sort=sort, limit=17, offset=70)
+                    actual = search.search_page(r, e, query, sort=sort, limit=17, offset=70)
+                    assert actual == expected
+            first = search.search_page(r, e, "-path:archive", limit=400, group=False)
+            assert first.total == 200 and ids[1] not in {h.file_id for h in first.hits}
+            moved = w.relocate_stale("hash1", str(tmp_path / "work" / "renamed.txt"))
+            assert moved == ids[1]
+            w.commit()
+            second = search.search_page(r, e, "-path:archive", limit=400, group=False)
+            assert second.total == 201 and ids[1] in {h.file_id for h in second.hits}
+    nameindex.NAME_CACHE.clear()

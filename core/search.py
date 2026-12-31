@@ -493,6 +493,61 @@ def _basename_mask(index, fragment: str) -> np.ndarray:
     return matched
 
 
+def _exclude_path_substrings(index, matched: np.ndarray, positions: np.ndarray,
+                            fragments: Sequence[str]) -> None:
+    """Apply exact lowercased path exclusions without retaining decoded paths."""
+    from itertools import islice
+
+    lowered = tuple(fragment.lower() for fragment in fragments)
+    if any(not fragment for fragment in lowered):
+        matched[positions] = False
+        return
+    narrow = len(positions) < max(64, len(index) // 8)
+    # A previous operation may already have materialized the decoded column.
+    # Reuse it for small scopes rather than copying packed slices, but never
+    # create that potentially large view just for this predicate.
+    cached_paths = getattr(index, "_paths_view", None)
+    if narrow and cached_paths is not None:
+        for position in positions.tolist():
+            path = cached_paths[position].lower()
+            if any(fragment in path for fragment in lowered):
+                matched[position] = False
+        return
+    if any("\0" in fragment for fragment in lowered):
+        # A NUL-containing needle may match an embedded (not record-ending)
+        # NUL. The canonical string predicate distinguishes those cases.
+        for position in positions.tolist():
+            path = index.path(position).lower()
+            if any(fragment in path for fragment in lowered):
+                matched[position] = False
+        return
+    blob = memoryview(index.path_lower_array)
+    offsets = index.path_lower_offsets
+    needles = tuple(dict.fromkeys(fragment.encode("utf-8", "surrogatepass") for fragment in lowered))
+    if (narrow or len(needles) > 8
+            or sum(map(len, needles)) > 4096):
+        # Narrow scopes should not scan the whole corpus. Read only their
+        # lowercased records, without decoding or caching the entire column.
+        bounds = memoryview(offsets)
+        for position in positions.tolist():
+            path = bytes(blob[bounds[position]:bounds[position + 1]])
+            if any(needle in path for needle in needles):
+                matched[position] = False
+        return
+    for needle in needles:
+        needle = re.escape(needle)
+        # Separate literal patterns preserve the regex engine's fast prefix
+        # scan (an alternation can inspect every byte). Consume the rest of
+        # each record after the first match; no needle spans NUL separators.
+        pattern = re.compile(needle + rb"[^\x00]*\x00")
+        found = pattern.finditer(blob)
+        while True:
+            starts = np.fromiter((m.start() for m in islice(found, 4096)), dtype=np.int64)
+            if not len(starts):
+                break
+            matched[np.searchsorted(offsets, starts, side="right") - 1] = False
+
+
 def _simple_index_filters(parsed: ParsedQuery) -> bool:
     """Whether all row predicates are backed by the compact file arrays."""
     if not any((
@@ -663,12 +718,7 @@ def _listing(
         if parsed.not_paths and len(matched_positions):
             # Plain negative words also exclude path substrings; evaluate
             # those exact predicates before reading stored document text.
-            fragments = [fragment.lower() for fragment in parsed.not_paths]
-            paths = index.paths
-            for position in matched_positions.tolist():
-                lowered = paths[position].lower()
-                if any(fragment in lowered for fragment in fragments):
-                    matched[position] = False
+            _exclude_path_substrings(index, matched, matched_positions, parsed.not_paths)
             matched_positions = np.nonzero(matched)[0]
         if (parsed.not_contents or parsed.not_content_phrases) and len(matched_positions):
             # Stream exact full texts before building Hits. The packed cache
