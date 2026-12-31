@@ -122,7 +122,15 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
         if entry.kind in PLAIN_KINDS and str(entry.path).lower().endswith((".csv", ".tsv")):
             from .extract.delimited import extract_delimited_with_digest
 
-            digest, text = extract_delimited_with_digest(entry.path, config.max_file_bytes)
+            if skip_content:
+                # The CSV digest still covers the full file, not just its
+                # sampled prefix. Name-only indexing needs no parser buffer.
+                digest, text = sha256_file(entry.path), ""
+            else:
+                expected = known_digest if isinstance(known_digest, bytes) else None
+                digest, text = extract_delimited_with_digest(
+                    entry.path, config.max_file_bytes, expected_digest=expected,
+                )
             timing["sha_extract"] = time.perf_counter() - mark
         else:
             digest = sha256_file(entry.path)

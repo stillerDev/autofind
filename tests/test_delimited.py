@@ -50,6 +50,33 @@ class RowShapeTests(unittest.TestCase):
         self.assertEqual(digest, hashlib.sha256(content).digest())
         self.assertEqual(combined, expected)
 
+    def test_digest_hint_skips_parse_only_after_full_file_hash(self):
+        from core.extract import delimited
+
+        content = b"n,value\n" + b"1,alpha\n" * 200
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "large.csv"
+            path.write_bytes(content)
+            digest = hashlib.sha256(content).digest()
+            with mock.patch.object(
+                delimited, "_extract_delimited_data", wraps=delimited._extract_delimited_data,
+            ) as parse:
+                self.assertEqual(
+                    extract_delimited_with_digest(path, max_bytes=128, expected_digest=digest),
+                    (digest, ""),
+                )
+                parse.assert_not_called()
+                # A changed byte beyond the sampled prefix is still hashed.
+                updated = content[:-2] + b"z\n"
+                path.write_bytes(updated)
+                new_digest, result = extract_delimited_with_digest(
+                    path, max_bytes=128, expected_digest=digest,
+                )
+                self.assertEqual(new_digest, hashlib.sha256(updated).digest())
+                self.assertNotEqual(new_digest, digest)
+                parse.assert_called_once()
+                self.assertEqual(result, extract_delimited(path, max_bytes=128))
+
     def test_rows_become_column_value_pairs(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "table.csv"

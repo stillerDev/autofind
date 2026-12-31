@@ -76,6 +76,49 @@ class WorkerTextExtractionTests(unittest.TestCase):
                 self.assertEqual(result["digest"], digest)
                 self.assertEqual(decode.call_count, 2)
 
+    def test_delimited_worker_hash_only_preserves_force_and_content_policy(self):
+        from core.extract import delimited
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "notes.tsv"
+            data = b"name\tvalue\n" + b"sample\t42\n" * 110_000
+            path.write_bytes(data)
+            digest = hashlib.sha256(data).digest()
+            entry = SimpleNamespace(
+                path=str(path), size=len(data), kind="text", indexed_digest=digest,
+            )
+            config = IndexConfig(home=Path(tmp) / "home")
+            embedder = HashingEmbedder()
+            with mock.patch.object(
+                delimited, "_extract_delimited_data", wraps=delimited._extract_delimited_data,
+            ) as parse:
+                same = _extract_text_job(entry, config, embedder=embedder)
+                self.assertEqual(same["status"], "same-content")
+                self.assertEqual(same["digest"], digest)
+                parse.assert_not_called()
+
+                forced = _extract_text_job(entry, config, embedder=embedder, allow_reuse=False)
+                self.assertIn('name = "sample"', forced["text"])
+                self.assertEqual(forced["digest"], digest)
+                parse.assert_called_once()
+
+                entry.indexed_digest = bytes(32)
+                changed = _extract_text_job(entry, config, embedder=embedder)
+                self.assertEqual(changed["text"], forced["text"])
+                self.assertEqual(changed["digest"], digest)
+                self.assertEqual(parse.call_count, 2)
+
+                config.content_skip_over_mb = 1
+                omitted = _extract_text_job(entry, config, embedder=embedder)
+                self.assertEqual(omitted["status"], "no-text")
+                self.assertEqual(omitted["digest"], digest)
+                self.assertEqual(parse.call_count, 2)
+                entry.indexed_digest = digest
+                same_omitted = _extract_text_job(entry, config, embedder=embedder)
+                self.assertEqual(same_omitted["status"], "same-content")
+                self.assertEqual(same_omitted["digest"], digest)
+                self.assertEqual(parse.call_count, 2)
+
     def test_old_native_binary_receives_only_original_arguments(self):
         text = "sample document " * 8
         digest = hashlib.sha256(text.encode()).digest()

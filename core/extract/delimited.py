@@ -163,9 +163,10 @@ def extract_delimited(
 
 
 def extract_delimited_with_digest(
-    path: str | Path, max_bytes: int = MAX_FILE_BYTES, head_rows: int = HEAD_ROWS
+    path: str | Path, max_bytes: int = MAX_FILE_BYTES, head_rows: int = HEAD_ROWS,
+    *, expected_digest: bytes | None = None,
 ) -> tuple[bytes, str]:
-    """Hash the complete file and extract its bounded prefix in one open pass."""
+    """Hash the complete file; decode the bounded prefix only if it changed."""
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
         file_size = os.fstat(handle.fileno()).st_size
@@ -182,7 +183,10 @@ def extract_delimited_with_digest(
                 break
             digest.update(block)
         truncated = os.fstat(handle.fileno()).st_size > len(data)
-    return digest.digest(), _extract_delimited_data(path, data, truncated, max_bytes, head_rows)
+    actual_digest = digest.digest()
+    if expected_digest is not None and actual_digest == expected_digest:
+        return actual_digest, ""
+    return actual_digest, _extract_delimited_data(path, data, truncated, max_bytes, head_rows)
 
 
 def _extract_delimited_data(
