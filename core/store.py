@@ -2793,17 +2793,35 @@ class Store:
             index.attach_memmap(prefix)
             # The small arrays above are placeholders; the real ones ride in
             # the fingerprinted .npz sidecar the build writes beside them.
-            meta = np.load(str(prefix) + ".meta.npz", allow_pickle=False)
-            if len(fp) > 4 and ("fingerprint" not in meta.files or tuple(int(v) for v in meta["fingerprint"]) != fp):
-                return None
-            index.ids = bm25mod._narrow(meta["ids"])
-            index.doc_len = meta["doc_len"]
-            index.avgdl = float(meta["avgdl"][0])
-            index.vocab_blob = meta["vocab_blob"].tobytes()
-            index.vocab_offsets = bm25mod._narrow(meta["vocab_offsets"])
-            index.indptr = bm25mod._narrow(meta["indptr"])
+            mapped = None
+            if os.environ.get("AUTOFIND_MMAP_BM25_META", "0") == "1":
+                from .bm25_meta import map_bm25_metadata
+
+                mapped = map_bm25_metadata(str(prefix) + ".meta.npz")
+            if mapped is not None:
+                if (tuple(int(v) for v in mapped["fingerprint"]) != fp
+                        or int(mapped["indptr"][-1]) != len(index.flat_pos)
+                        or len(index.flat_pos) != len(index.flat_tfs)):
+                    return None
+                index.ids = mapped["ids"]
+                index.doc_len = mapped["doc_len"]
+                index.avgdl = float(mapped["avgdl"][0])
+                index.vocab_blob = memoryview(mapped["vocab_blob"])
+                index.vocab_offsets = mapped["vocab_offsets"]
+                index.indptr = mapped["indptr"]
+                index.built_in = float(mapped["build_seconds"][0])
+            else:
+                with np.load(str(prefix) + ".meta.npz", allow_pickle=False) as meta:
+                    if len(fp) > 4 and ("fingerprint" not in meta.files or tuple(int(v) for v in meta["fingerprint"]) != fp):
+                        return None
+                    index.ids = bm25mod._narrow(meta["ids"])
+                    index.doc_len = meta["doc_len"]
+                    index.avgdl = float(meta["avgdl"][0])
+                    index.vocab_blob = meta["vocab_blob"].tobytes()
+                    index.vocab_offsets = bm25mod._narrow(meta["vocab_offsets"])
+                    index.indptr = bm25mod._narrow(meta["indptr"])
+                    index.built_in = float(meta["build_seconds"][0])
             index.fingerprint = fp  # type: ignore[assignment]
-            index.built_in = float(meta["build_seconds"][0])
             if int(index.ids.shape[0]) != int(fp[1]):
                 return None  # a fingerprint collision must not serve lies
             return index

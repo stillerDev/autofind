@@ -107,7 +107,7 @@ class InRamBM25:
     __slots__ = ("avgdl", "built_in", "doc_len", "fingerprint", "flat_pos", "flat_tfs", "ids", "indptr", "vocab_blob", "vocab_offsets")
 
     def __init__(self, ids: np.ndarray, doc_len: np.ndarray, avgdl: float,
-                 vocab_blob: bytes, vocab_offsets: np.ndarray, indptr: np.ndarray,
+                 vocab_blob: bytes | memoryview, vocab_offsets: np.ndarray, indptr: np.ndarray,
                  flat_pos: np.ndarray, flat_tfs: np.ndarray,
                  built_in: float) -> None:
         self.ids = ids          # chunk id per row
@@ -300,7 +300,7 @@ class InRamBM25:
 
     def _term(self, index: int) -> str:
         lo, hi = self.vocab_offsets[index], self.vocab_offsets[index + 1]
-        return self.vocab_blob[lo:hi].decode("utf-8")
+        return bytes(self.vocab_blob[lo:hi]).decode("utf-8")
 
     def _exact_positions(self, token: str) -> np.ndarray | None:
         """Chunk positions of the exact term, or None when it is not indexed."""
