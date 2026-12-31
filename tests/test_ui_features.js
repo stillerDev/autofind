@@ -53,9 +53,9 @@ function check(name, condition, detail) {
 check("relative RU date compiles", H.naturalDateCompile("отчёт за прошлую неделю").query.includes("modified:<7d"),
   H.naturalDateCompile("отчёт за прошлую неделю").query);
 check("relative EN date compiles", H.naturalDateCompile("bugs yesterday").query.includes("modified:1d..2d"));
-check("absolute date compiles", /modified:>\d+d/.test(H.naturalDateCompile("notes after 1 march").query),
+check("absolute after date compiles to newer files", /modified:<\d+d/.test(H.naturalDateCompile("notes after 1 march").query),
   H.naturalDateCompile("notes after 1 march").query);
-check("ISO date direction compiles", /modified:<\d+d/.test(H.naturalDateCompile("до 2024-01-01").query),
+check("ISO before date compiles to older files", /modified:>\d+d/.test(H.naturalDateCompile("до 2024-01-01").query),
   H.naturalDateCompile("до 2024-01-01").query);
 check("explicit modified is not double-compiled",
   H.naturalDateCompile("modified:<7d вчера").query === "modified:<7d вчера");

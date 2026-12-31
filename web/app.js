@@ -344,8 +344,8 @@ function naturalDateCompile(raw) {
     const days = Math.max(0, Math.round((Date.now() - target) / 86400000));
     const direction = (match[1] || "").toLowerCase();
     const token = direction === "before" || direction === "\u0434\u043e"
-      ? `modified:<${days + 1}d`
-      : direction ? `modified:>${days}d`
+      ? `modified:>${days}d`
+      : direction ? `modified:<${days}d`
         : `modified:${days}d..${days + 1}d`;
     apply(match.index, match.index + match[0].length, match[0], token);
   }
@@ -357,8 +357,8 @@ function naturalDateCompile(raw) {
     const days = Math.max(0, Math.round((Date.now() - target) / 86400000));
     const direction = (match[1] || "").toLowerCase();
     const token = direction === "before" || direction === "\u0434\u043e"
-      ? `modified:<${days + 1}d`
-      : direction ? `modified:>${days}d`
+      ? `modified:>${days}d`
+      : direction ? `modified:<${days}d`
         : `modified:${days}d..${days + 1}d`;
     apply(match.index, match.index + match[0].length, match[0], token);
   }
