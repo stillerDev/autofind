@@ -7,6 +7,7 @@ files the factory falls back to the hashed-feature embedder.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -58,6 +59,12 @@ class OnnxE5:
         # at session build time — then the CPU run is the fallback, not a crash.
         providers = session_providers()
         options.intra_op_num_threads = 0 if providers == ["CPUExecutionProvider"] else 1
+        # ORT's CPU arena can retain multi-gigabyte workspace after long
+        # passages. The opt-in changes only allocation policy, never model,
+        # batch size or numerical operations; leave GPU sessions unchanged.
+        low_memory_cpu = os.environ.get("AUTOFIND_DISABLE_E5_CPU_ARENA", "0") == "1"
+        if low_memory_cpu and providers == ["CPUExecutionProvider"]:
+            options.enable_cpu_mem_arena = False
         try:
             self.session = ort.InferenceSession(str(model_path), options, providers=providers)
         except Exception:
@@ -65,6 +72,8 @@ class OnnxE5:
                 raise
             options.intra_op_num_threads = 0
             providers = ["CPUExecutionProvider"]
+            if low_memory_cpu:
+                options.enable_cpu_mem_arena = False
             self.session = ort.InferenceSession(str(model_path), options, providers=providers)
         self.provider = providers[0]
         self.tokenizer = Tokenizer.from_file(str(tokenizer_path))
