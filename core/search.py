@@ -267,16 +267,39 @@ def phrase_words_in_order(haystack: str, phrase: str) -> bool:
     hit is emitted, so all channels obey the same word order.
     """
     words = TOKEN_RE.findall(phrase.lower())
-    if not words:
-        return True
-    remaining = iter(words)
-    expected = next(remaining)
-    for match in TOKEN_RE.finditer(haystack.lower()):
-        if match.group().startswith(expected):
-            expected = next(remaining, None)
-            if expected is None:
-                return True
-    return False
+    return not words or _ordered_word_prefixes(haystack.lower(), words)
+
+
+def _ordered_word_prefixes(lowered: str, words: Sequence[str]) -> bool:
+    """Greedy token-prefix match, skipping nonmatches in str.find's C loop."""
+    start = 0
+    for word in words:
+        rejected = 0
+        while True:
+            position = lowered.find(word, start)
+            if position < 0:
+                return False
+            # TOKEN_RE is a Unicode alphanumeric run (underscore excluded).
+            # A substring starting inside such a run cannot be a token prefix.
+            token = TOKEN_RE.match(lowered, position)
+            if token is None:
+                return False  # words were produced by TOKEN_RE, defensively
+            start = token.end()
+            if position == 0 or not lowered[position - 1].isalnum():
+                break
+            rejected += 1
+            if rejected >= 32:
+                # A word can occur frequently inside other words. After a
+                # small bounded number of failed probes, the old token scan
+                # is cheaper than finding and re-scanning every such suffix.
+                for match in TOKEN_RE.finditer(lowered, start):
+                    if match.group().startswith(word):
+                        start = match.end()
+                        break
+                else:
+                    return False
+                break
+    return True
 
 
 def build_match_query(text: str, max_terms: int = 16) -> str | None:
@@ -1061,7 +1084,7 @@ def _text_filter(parsed: ParsedQuery):
     repetitive document could otherwise hide excluded files further down.
     """
     negative = [needle.lower() for needle in parsed.not_contents if needle]
-    negative_phrases = [phrase for phrase in parsed.not_content_phrases if phrase]
+    negative_phrases = [TOKEN_RE.findall(phrase.lower()) for phrase in parsed.not_content_phrases if phrase]
     regexes = []
     for pattern in parsed.not_regexes:
         if pattern and not _regex_is_unsafe(pattern):
@@ -1069,8 +1092,10 @@ def _text_filter(parsed: ParsedQuery):
                 regexes.append(re.compile(pattern))
             except re.error:
                 pass
-    contents = [term for term in parsed.terms if term.field == "content" and term.text]
-    phrases = [term.text for term in parsed.terms if term.field == "any" and term.phrase and term.text]
+    contents = [(term.text.lower(), TOKEN_RE.findall(term.text.lower()) if term.phrase else None)
+                for term in parsed.terms if term.field == "content" and term.text]
+    phrases = [TOKEN_RE.findall(term.text.lower()) for term in parsed.terms
+               if term.field == "any" and term.phrase and term.text]
     if not (negative or negative_phrases or regexes or contents or phrases):
         return None
 
@@ -1078,18 +1103,25 @@ def _text_filter(parsed: ParsedQuery):
         lowered = text.lower()
         if any(needle in lowered for needle in negative):
             return False
-        if any(phrase_words_in_order(text, phrase) for phrase in negative_phrases):
+        if any(_ordered_word_prefixes(lowered, words) for words in negative_phrases):
             return False
         if any(pattern.search(text) for pattern in regexes):
             return False
-        for term in contents:
-            if term.phrase:
-                if not phrase_words_in_order(text, term.text):
+        for literal, words in contents:
+            if words is not None:
+                if not _ordered_word_prefixes(lowered, words):
                     return False
-            elif term.text.lower() not in lowered:
+            elif literal not in lowered:
                 return False
-        return all(phrase_words_in_order(text, phrase) or phrase_words_in_order(path, phrase)
-                   for phrase in phrases)
+        lowered_path = None
+        for words in phrases:
+            if _ordered_word_prefixes(lowered, words):
+                continue
+            if lowered_path is None:
+                lowered_path = path.lower()
+            if not _ordered_word_prefixes(lowered_path, words):
+                return False
+        return True
 
     return matches
 
