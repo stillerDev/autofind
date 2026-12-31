@@ -1172,10 +1172,10 @@ fn configured_chord(text: &str, action: &str) -> Option<String> {
     let rest = &rest[colon + 1..];
     let bracket = rest.find('[')?;
     let rest = &rest[bracket + 1..];
-    // An empty list disables the action; without this guard the next string
-    // in the file would be mistaken for its chord.
+    // An explicit empty list disables the action. None instead means an
+    // absent setting, so only that case should select the default binding.
     if rest.trim_start().starts_with(']') {
-        return None;
+        return Some(String::new());
     }
     let quote = rest.find('"')?;
     let rest = &rest[quote + 1..];
@@ -1219,14 +1219,14 @@ fn write_hotkey_status(rows: &[HotkeyStatusRow]) {
 }
 
 /// Register every native binding from `hotkeys.json`, falling back to a free
-/// chord when the configured one is already taken. Returns the four HotKeys
-/// the event handler must match, in NATIVE_HOTKEY_ACTIONS order.
+/// chord when the configured one is already taken. Returns only registered
+/// bindings in NATIVE_HOTKEY_ACTIONS order, so disabled/failed ones cannot fire.
 fn register_native_hotkeys(
     manager: Option<&GlobalHotKeyManager>,
     text: &str,
     no_hotkey: bool,
     toggle_override: Option<String>,
-) -> [HotKey; 4] {
+) -> [Option<HotKey>; 4] {
     let mut chosen = Vec::with_capacity(4);
     let mut rows = Vec::with_capacity(4);
     for (action, default_chord, fallback_chord) in NATIVE_HOTKEY_ACTIONS {
@@ -1236,31 +1236,38 @@ fn register_native_hotkeys(
                 configured = override_chord.clone();
             }
         }
-        let mut hotkey = parse_hotkey(&configured)
-            .or_else(|| parse_hotkey(default_chord))
-            .unwrap_or_else(|| HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Space));
-        let mut status = "ok";
-        let mut effective = configured.clone();
+        let mut active = None;
+        let mut status = "disabled";
+        let mut effective = String::new();
         let mut reason = String::new();
-        if no_hotkey || manager.is_none() {
-            status = "disabled";
-        } else if let Some(manager) = manager {
-            match manager.register(hotkey) {
-                Ok(()) => {}
-                Err(HotkeyError::AlreadyRegistered(_)) => {
-                    status = "busy";
-                    reason = "already registered".to_string();
-                    if let Some(fallback) = parse_hotkey(fallback_chord) {
-                        if manager.register(fallback).is_ok() {
-                            status = "fallback";
-                            effective = fallback_chord.to_string();
-                            hotkey = fallback;
+        if !no_hotkey && !configured.is_empty() {
+            if let Some(manager) = manager {
+                if let Some(hotkey) = parse_hotkey(&configured) {
+                    match manager.register(hotkey) {
+                        Ok(()) => {
+                            status = "ok";
+                            effective = configured.clone();
+                            active = Some(hotkey);
+                        }
+                        Err(HotkeyError::AlreadyRegistered(_)) => {
+                            status = "busy";
+                            reason = "already registered".to_string();
+                            if let Some(fallback) = parse_hotkey(fallback_chord) {
+                                if manager.register(fallback).is_ok() {
+                                    status = "fallback";
+                                    effective = fallback_chord.to_string();
+                                    active = Some(fallback);
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            status = "invalid";
+                            reason = error.to_string();
                         }
                     }
-                }
-                Err(error) => {
+                } else {
                     status = "invalid";
-                    reason = error.to_string();
+                    reason = "unsupported shortcut".to_string();
                 }
             }
         }
@@ -1271,7 +1278,7 @@ fn register_native_hotkeys(
             effective,
             reason,
         });
-        chosen.push(hotkey);
+        chosen.push(active);
     }
     write_hotkey_status(&rows);
     [
@@ -1293,6 +1300,7 @@ fn parse_hotkey(value: &str) -> Option<HotKey> {
             "shift" => mods |= Modifiers::SHIFT,
             "meta" | "win" | "cmd" => mods |= Modifiers::META,
             other => {
+                if key.is_some() { return None; }
                 let code = match other {
                     "space" => Some(Code::Space),
                     "enter" | "return" => Some(Code::Enter),
@@ -1410,21 +1418,21 @@ fn main() -> wry::Result<()> {
         env::var("AUTOFIND_HOTKEY").ok(),
     );
     let hotkey_proxy = proxy.clone();
-    let toggle_id = hotkey_toggle.id();
-    let palette_id = hotkey_palette.id();
-    let shot_id = hotkey_shot.id();
-    let top_id = hotkey_top.id();
+    let toggle_id = hotkey_toggle.map(|key| key.id());
+    let palette_id = hotkey_palette.map(|key| key.id());
+    let shot_id = hotkey_shot.map(|key| key.id());
+    let top_id = hotkey_top.map(|key| key.id());
     GlobalHotKeyEvent::set_event_handler(Some(move |event: global_hotkey::GlobalHotKeyEvent| {
         if event.state != HotKeyState::Pressed {
             return;
         }
-        let message = if event.id == toggle_id {
+        let message = if Some(event.id) == toggle_id {
             UserEvent::HotkeyToggle
-        } else if event.id == palette_id {
+        } else if Some(event.id) == palette_id {
             UserEvent::HotkeyPalette
-        } else if event.id == shot_id {
+        } else if Some(event.id) == shot_id {
             UserEvent::Screenshot
-        } else if event.id == top_id {
+        } else if Some(event.id) == top_id {
             UserEvent::AlwaysOnTop
         } else {
             return;
@@ -2013,6 +2021,7 @@ fn main() -> wry::Result<()> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn configured_chord_reads_the_first_native_binding() {
@@ -2024,8 +2033,16 @@ mod tests {
 }"#;
         assert_eq!(configured_chord(text, "toggle").as_deref(), Some("ctrl+alt+space"));
         assert_eq!(configured_chord(text, "palette").as_deref(), Some("ctrl+alt+p"));
-        assert_eq!(configured_chord(text, "screenshot").as_deref(), None);
+        assert_eq!(configured_chord(text, "screenshot").as_deref(), Some(""));
         assert_eq!(configured_chord(text, "missing").as_deref(), None);
+    }
+
+    #[test]
+    fn native_parser_rejects_multiple_keys_and_missing_keys() {
+        assert!(parse_hotkey("ctrl+a+b").is_none());
+        assert!(parse_hotkey("ctrl+alt").is_none());
+        assert!(parse_hotkey("ctrl+f12").is_none());
+        assert!(parse_hotkey("ctrl+alt+p").is_some());
     }
 
     #[test]
@@ -2056,7 +2073,6 @@ mod tests {
         // The installed shell lives in ~/.autofind/bin, where none of the old
         // relative `web/icon.ico` paths resolve. This is the exact failure
         // that disabled the tray and every native hotkey handler.
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
         let dir = std::env::temp_dir().join(format!("autofind-tray-icon-test-{}", std::process::id()));
@@ -2146,6 +2162,8 @@ mod tests {
 
     #[test]
     fn window_state_flags_round_trip() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home_before = env::var_os("AUTOFIND_HOME");
         let directory = std::env::temp_dir().join(format!("autofind-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&directory);
         std::env::set_var("AUTOFIND_HOME", &directory);
@@ -2170,7 +2188,10 @@ mod tests {
         assert_eq!(legacy.rect, (1, 2, 800, 600));
         assert!(!legacy.start_minimized && !legacy.quiet);
 
-        std::env::remove_var("AUTOFIND_HOME");
+        match home_before {
+            Some(value) => env::set_var("AUTOFIND_HOME", value),
+            None => env::remove_var("AUTOFIND_HOME"),
+        }
         let _ = fs::remove_dir_all(&directory);
     }
 }

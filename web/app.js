@@ -519,6 +519,13 @@ function renderHotkeys() {
     const fallback = Object.entries(native)
       .filter(([, info]) => info && info.status === "fallback")
       .map(([action, info]) => `${t(`hotkeys.action.${action}`)}: ${chordLabel(info.effective || "")}`);
+    const invalid = Object.entries(native)
+      .filter(([, info]) => info && (info.status === "invalid" || (info.status === "disabled" && info.chord)))
+      .map(([action, info]) => chordLabel(info.chord || "") + " (" + t("hotkeys.action." + action) + ")");
+    if (invalid.length) {
+      messages.push(t("hotkeys.invalid", { list: invalid.join(", ") }));
+      conflict = true;
+    }
     if (busy.length) {
       messages.push(t("hotkeys.busy", { list: busy.join(", ") }));
       conflict = true;
