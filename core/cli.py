@@ -1830,6 +1830,9 @@ def _cmd_finder(args, config: IndexConfig, db_path: Path) -> int:
     """big / stale / dupes / dead / top — corpus questions, one SQL each."""
     from . import finders
 
+    if args.command == "dead" and args.limit < 0:
+        print("dead --limit must be non-negative", file=sys.stderr)
+        return 2
     if not db_path.exists():
         print(f"no index at {db_path}", file=sys.stderr)
         return 2
@@ -1844,10 +1847,10 @@ def _cmd_finder(args, config: IndexConfig, db_path: Path) -> int:
         elif args.command == "dupes":
             rows = finders.duplicates(store.conn, limit=args.limit)
         elif args.command == "dead":
-            rows = finders.dead_paths(store.conn, limit=max(1, args.limit))
+            rows = finders.dead_paths(store.conn, limit=args.limit)
             if args.prune and rows:
                 removed = finders.prune_dead(store, rows)
-                print(f"pruned {removed} dead paths")
+                print(f"pruned {removed} dead paths", file=sys.stderr if args.json else sys.stdout)
         else:  # top
             rows = finders.most_opened(store.conn, limit=args.limit)
     finally:
