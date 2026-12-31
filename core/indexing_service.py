@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -106,13 +107,51 @@ def configure_watcher(payload: dict, config: IndexConfig, db_path: Path, state, 
         return watcher.state.as_dict(), None
 
 
+def _reindex_parent(path: str, memo: dict[str, str]) -> str:
+    """Reuse exact Path.parent results for ordinary absolute file names."""
+    if os.name == "nt":
+        # UNC/device roots can consume the apparent final component as their
+        # anchor. Keep the general Path parser for those or relative paths.
+        if not (len(path) >= 3 and path[0].isascii() and path[0].isalpha()
+                and path[1] == ":" and path[2] in "\\/"):
+            return str(Path(path).parent)
+        separator = max(path.rfind("\\"), path.rfind("/"))
+    elif path.startswith("/"):
+        separator = path.rfind("/")
+    else:
+        return str(Path(path).parent)
+    leaf = path[separator + 1:]
+    if not leaf or leaf in (".", ".."):
+        return str(Path(path).parent)
+    prefix = path[:separator + 1]
+    parent = memo.get(prefix)
+    if parent is None:
+        parent = str(Path(path).parent)
+        if len(memo) < 4096:
+            memo[prefix] = parent
+    return parent
+
+
 def reindex_index(open_store, config: IndexConfig, db_path: Path, job) -> dict:
     store = open_store()
+    streamed = os.environ.get("AUTOFIND_STREAM_REINDEX_ROOTS", "0") == "1"
     try:
-        rows = store.conn.execute("SELECT DISTINCT path FROM files").fetchall()
+        cursor = store.conn.execute("SELECT DISTINCT path FROM files")
+        try:
+            if streamed:
+                # The folder set is the output; do not retain every file row.
+                # Preserve the same SELECT/insertion order and Path semantics.
+                memo: dict[str, str] = {}
+                parents = {_reindex_parent(row["path"], memo) for row in cursor}
+            else:
+                rows = cursor.fetchall()
+        finally:
+            cursor.close()
     finally:
         store.close()
-    roots = dedupe_roots({str(Path(row["path"]).parent) for row in rows})
+    if not streamed:
+        parents = {str(Path(row["path"]).parent) for row in rows}
+    roots = dedupe_roots(parents)
     roots = sorted(roots, key=str.casefold)
     if not roots:
         return {"error": "index is empty", "status": 409}
