@@ -364,6 +364,7 @@ $("compare-toggle").addEventListener("click", async () => {
 function select(index, focusCard = false) {
   if (!state.items.length) return;
   const next = Math.max(0, Math.min(index, state.items.length - 1));
+  const previous = state.selected;
   const cards = $("grid").querySelectorAll(".card");
   if (cards[state.selected]) {
     cards[state.selected].setAttribute("aria-selected", "false");
@@ -377,6 +378,9 @@ function select(index, focusCard = false) {
     card.scrollIntoView({ block: "nearest" });
     if (focusCard && document.activeElement !== card) card.focus({ preventScroll: true });
   }
+  // An open details pane belongs to the selected card, not the previous
+  // keyboard position. showDetails advances its request generation.
+  if (previous >= 0 && previous !== next && $("details")?.hidden === false) showDetails();
 }
 
 function current() {
@@ -505,7 +509,8 @@ async function showDetails() {
   body.innerHTML = `<h2>${esc(item.name)}</h2><p class="path">${esc(item.path)}</p>
     <p>${esc(t("minimal.details.loading"))}</p>`;
   try {
-    const data = await api(`/api/preview?id=${item.file_id}&chars=${PREVIEW_CHARS}`);
+    const terms = query ? `&q=${encodeURIComponent(query)}` : "";
+    const data = await api(`/api/preview?id=${item.file_id}&chars=${PREVIEW_CHARS}${terms}`);
     if (seq !== state.detailsSeq || panel.hidden) return;
     const shot = (data.image?.thumb || item.kind === "image")
       ? ocrShotMarkup(item.file_id, query,

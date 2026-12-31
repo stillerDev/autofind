@@ -221,3 +221,37 @@ test("hidden normal-grid selection is not exposed as the current comparison item
   ctx.state.compareActive=false;
   assert.equal(vm.runInContext("current().file_id",ctx),42);
 });
+
+test("visible details follow keyboard selection and reject the previous file response",async()=>{
+  const requests=[];
+  const panel={hidden:true},body={innerHTML:""};
+  const cards=[0,1].map(()=>({setAttribute(){},classList:{add(){},remove(){}},scrollIntoView(){},focus(){}}));
+  const grid={querySelectorAll:()=>cards};
+  const ctx=vm.createContext({
+    state:{detailsSeq:0,selected:0,items:[{file_id:1,name:"first"},{file_id:2,name:"second"}],query:"needle"},
+    document:{activeElement:null},
+    $:id=>({"grid":grid,"details":panel,"details-body":body})[id],
+    closeHover(){},esc:String,t:key=>key,size:String,dateLocale:()=>"en-US",PREVIEW_CHARS:1400,
+    api(url){const req=deferred();requests.push({url,...req});return req.promise;},paintOcrBoxes(){}
+  });
+  vm.runInContext(section("function select(","function normalise("),ctx);
+  vm.runInContext(section("function closeDetails()","function openMenu("),ctx);
+  const old=vm.runInContext("showDetails()",ctx);
+  vm.runInContext("select(1,true)",ctx);
+  assert.equal(requests.length,2);
+  assert.match(requests[1].url,/id=2/);
+  requests[1].resolve({name:"second",path:"second",text:"fresh content"});
+  await new Promise(resolve=>setImmediate(resolve));
+  requests[0].resolve({name:"first",path:"first",text:"stale content"});
+  await old;
+  assert.match(body.innerHTML,/fresh content/);
+  assert.doesNotMatch(body.innerHTML,/stale content/);
+});
+test("minimal details request the excerpt for the current search terms",async()=>{
+  const env=detailsEnvironment();
+  env.ctx.state.query="invoice & report";
+  let url;
+  env.ctx.api=async request=>{url=request;return {text:"matching excerpt"};};
+  await vm.runInContext("showDetails()",env.ctx);
+  assert.equal(new URL(url,"http://fixture").searchParams.get("q"),"invoice & report");
+});
