@@ -76,3 +76,38 @@ test("alias save has one active submission and a failed write preserves inputs f
   assert.equal(f.nodes["alias-word"].value,"first");
   assert.equal(f.nodes["alias-means"].value,"meaning");
 });
+
+test("rapid pin toggles for one file cannot paint an older state after the later toggle",async()=>{
+  const requests=[];
+  const ctx=fixture(()=>{const req=deferred();requests.push(req);return req.promise;});
+  ctx.state.hits=[{file_id:1,pinned:false}];
+  const first=vm.runInContext("togglePin(1)",ctx),second=vm.runInContext("togglePin(1)",ctx);
+  const started=requests.length;
+  if(started===2){requests[1].resolve({pinned:false});await second;}
+  requests[0].resolve({pinned:true});
+  await first;
+  if(started===1)requests[1].resolve({pinned:false});
+  await second;
+  assert.equal(ctx.state.hits[0].pinned,false);
+  assert.equal(started,1);
+});
+test("pin toggles for distinct files can proceed independently",async()=>{
+  const requests=[];
+  const ctx=fixture(()=>{const req=deferred();requests.push(req);return req.promise;});
+  ctx.state.hits=[{file_id:1,pinned:false},{file_id:2,pinned:false}];
+  const first=vm.runInContext("togglePin(1)",ctx),second=vm.runInContext("togglePin(2)",ctx);
+  assert.equal(requests.length,2);
+  requests[1].resolve({pinned:true});requests[0].resolve({pinned:true});
+  await Promise.all([first,second]);
+  assert.equal(ctx.state.hits[0].pinned,true);
+  assert.equal(ctx.state.hits[1].pinned,true);
+});
+
+test("failed pin request does not block the next queued operation",async()=>{
+  let n=0;
+  const ctx=fixture(()=>n++===0?Promise.reject(Error("offline")):Promise.resolve({pinned:true}));
+  ctx.state.hits=[{file_id:1,pinned:false}];
+  await Promise.all([vm.runInContext("togglePin(1)",ctx),vm.runInContext("togglePin(1)",ctx)]);
+  assert.equal(n,2);
+  assert.equal(ctx.state.hits[0].pinned,true);
+});

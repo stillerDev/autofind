@@ -488,33 +488,47 @@ async function deleteIds(ids) {
 /* ------------------------------------------------------------- pin + saved */
 
 async function togglePin(id, wanted) {
-  try {
-    const data = await api("/api/pin", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(wanted === undefined ? { id } : { id, pinned: wanted }),
-    });
-    const hit = state.hits.find((item) => item.file_id === id);
-    if (hit) hit.pinned = data.pinned;
-    document.querySelectorAll(`[data-pin="${id}"]`).forEach((star) => {
-      star.classList.toggle("on", data.pinned);
-      star.setAttribute("aria-pressed", String(data.pinned));
-      // The hop-and-flash: a click on the star must never read as nothing.
-      star.classList.remove("pop");
-      void star.offsetWidth;
-      star.classList.add("pop");
-    });
-    // The idle screen caches the pinned rows. Dropping the cache alone leaves
-    // the old row on screen until a full reload, so repaint it from the server.
-    if ($("personal")) {
-      await loadPersonal(true);
-      paintPersonal();
-    } else {
-      invalidatePersonal();
+  const key = Number(id);
+  const writes = state.pinWrites ??= new Map();
+  const previous = writes.get(key);
+  // A second click is a second toggle, not a simultaneous server operation.
+  // Serialize per file so older confirmations cannot overwrite later state.
+  const run = async () => {
+    try {
+      const data = await api("/api/pin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(wanted === undefined ? { id } : { id, pinned: wanted }),
+      });
+      const hit = state.hits.find((item) => item.file_id === id);
+      if (hit) hit.pinned = data.pinned;
+      document.querySelectorAll(`[data-pin="${id}"]`).forEach((star) => {
+        star.classList.toggle("on", data.pinned);
+        star.setAttribute("aria-pressed", String(data.pinned));
+        // The hop-and-flash: a click on the star must never read as nothing.
+        star.classList.remove("pop");
+        void star.offsetWidth;
+        star.classList.add("pop");
+      });
+      // The idle screen caches the pinned rows. Dropping the cache alone leaves
+      // the old row on screen until a full reload, so repaint it from the server.
+      if ($("personal")) {
+        await loadPersonal(true);
+        paintPersonal();
+      } else {
+        invalidatePersonal();
+      }
+      toast(data.pinned ? t("pin.added") : t("pin.removed"));
+    } catch (error) {
+      toast(t("toast.failed", { error: error.message }));
     }
-    toast(data.pinned ? t("pin.added") : t("pin.removed"));
-  } catch (error) {
-    toast(t("toast.failed", { error: error.message }));
+  };
+  const pending = previous ? previous.then(run, run) : run();
+  writes.set(key, pending);
+  try {
+    await pending;
+  } finally {
+    if (writes.get(key) === pending) writes.delete(key);
   }
 }
 
