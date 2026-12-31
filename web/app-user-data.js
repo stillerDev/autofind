@@ -19,17 +19,19 @@ function renderIdle() {
 }
 
 let recentImages = null;
+let recentSeq = 0;
 
 async function loadRecent() {
   const host = $("recent");
   if (!host) return;
-  if (recentImages) { paintRecent(host); return; }
+  const seq = ++recentSeq;
   try {
     const data = await api(`/api/images?limit=${RECENT_IMAGES_LIMIT}`);
+    if (seq !== recentSeq || $("recent") !== host) return;
     recentImages = (data.images || []).slice(0, RECENT_IMAGES_LIMIT);
-    if ($("recent")) paintRecent($("recent"));
+    paintRecent(host);
   } catch (error) {
-    recentImages = null;
+    // Keep an already rendered gallery during a transient refresh failure.
   }
 }
 
@@ -41,7 +43,11 @@ function shot(item) {
 }
 
 function paintRecent(host) {
-  if (!recentImages || !recentImages.length) return;
+  if (!recentImages || !recentImages.length) {
+    host.innerHTML = "";
+    host.hidden = true;
+    return;
+  }
   host.innerHTML = `<h3>${esc(t("idle.recent"))}</h3>
     <div class="grid">${recentImages.map(shot).join("")}</div>`;
   host.hidden = false;

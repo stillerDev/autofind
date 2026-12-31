@@ -379,6 +379,7 @@ const state = {
   hits: [],
   total: 0,
   nextOffset: null,
+  pageKey: null,
   approx: false,
   chips: [],
   facets: {},
@@ -403,6 +404,7 @@ const state = {
   dupCache: {},
   watchTimer: 0,
   watchAdded: -1,
+  watchSnapshot: null,
   seal: null,
   // Convenience features (see FEATURE_ROADMAP.md). All local to the window.
   withinText: "",
@@ -652,6 +654,7 @@ function pollJob() {
     else {
       $("index-btn").disabled = false;
       loadStats();
+      loadRecent();
     }
   }).catch(() => {});
 }
@@ -728,7 +731,10 @@ function startWatchPoll() {
     try {
       const watch = await api("/api/watch");
       renderWatch(watch);
-      if (!watch.running) { state.watchAdded = -1; return; }
+      if (!watch.running) { state.watchAdded = -1; state.watchSnapshot = null; return; }
+      const snapshot = JSON.stringify([watch.added, watch.removed, watch.last_batch]);
+      if (state.watchSnapshot !== null && snapshot !== state.watchSnapshot) loadRecent();
+      state.watchSnapshot = snapshot;
       if (state.watchAdded >= 0 && watch.added > state.watchAdded) {
         toast(t("toast.newFiles", { n: watch.added - state.watchAdded }));
       }

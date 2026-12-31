@@ -25,6 +25,7 @@ function rememberQuery(query) {
 
 function scheduleSearch() {
   clearTimeout(state.timer);
+  state.searchSeq += 1;
   state.timer = setTimeout(runSearch, SEARCH_DEBOUNCE_MS);
 }
 
@@ -121,19 +122,23 @@ async function runCompareSearch(seq) {
 }
 
 async function runSearch(options = {}) {
-  const append = Boolean(options.append);
+  clearTimeout(state.timer);
+  state.timer = 0;
   const rawQuery = $("q").value.trim();
   state.query = rawQuery;
   // Plain-language dates become the duration tokens the index understands;
   // the query itself is rewritten so the filter is visible and removable.
   const compiled = naturalDateCompile(state.query);
   state.query = compiled.query;
+  const pageKey = searchParams(0).toString();
+  const append = Boolean(options.append && state.pageKey === pageKey && state.nextOffset != null);
   if (compiled.changes.length && !append) {
     $("q").value = state.query;
     noteNaturalDate(compiled.changes);
   }
   $("save-btn").classList.toggle("show", Boolean(state.query));
   if (state.compareActive) {
+    state.pageKey = null;
     const seq = ++state.searchSeq;
     if (!state.query) {
       renderCompareShell();
@@ -150,6 +155,7 @@ async function runSearch(options = {}) {
     state.hits = [];
     state.total = 0;
     state.nextOffset = null;
+    state.pageKey = null;
     clearPicks();
     state.withinText = "";
     renderIdle();
@@ -168,8 +174,19 @@ async function runSearch(options = {}) {
   try {
     const data = await api(`/api/search?${searchParams(offset)}`);
     if (seq !== state.searchSeq) return;
-    state.hits = append ? state.hits.concat(data.hits) : data.hits;
-    state.total = data.total ?? data.hits.length;
+    if (append) {
+      const seen = new Set(state.hits.map((hit) => hit.file_id));
+      data.hits = data.hits.filter((hit) => {
+        if (seen.has(hit.file_id)) return false;
+        seen.add(hit.file_id);
+        return true;
+      });
+      state.hits = state.hits.concat(data.hits);
+    } else {
+      state.hits = data.hits;
+    }
+    state.pageKey = pageKey;
+    state.total = data.total ?? state.hits.length;
     state.nextOffset = data.next_offset ?? null;
     state.approx = Boolean(data.approx);
     state.chips = data.chips || [];

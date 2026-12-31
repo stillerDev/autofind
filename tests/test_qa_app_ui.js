@@ -18,7 +18,8 @@ test("late failed pagination cannot reinsert old controls or toast over newer re
   let appended = 0, toasts = 0;
   const more = { remove() {} };
   const ctx = vm.createContext({
-    state: { searchSeq: 0, nextOffset: 12, compareActive: false },
+    state: { searchSeq: 0, nextOffset: 12, compareActive: false, pageKey: "q=first&limit=12&offset=0" },
+    clearTimeout() {},
     document: { querySelectorAll: () => [] },
     $: (id) => ({
       q: { value: "first" },
