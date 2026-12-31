@@ -2022,11 +2022,43 @@ class Store:
             self.conn.execute("DELETE FROM images WHERE id = ?", (image_id,))
             self._invalidate_vectors()
 
+    def _refresh_empty_name_only(
+        self, path: str, size: int, mtime: float, sha256, kind: str,
+    ) -> int | None:
+        """Refresh only a proven empty row under the current writer lock."""
+        self._begin_write()
+        dirpath, name = _split_path(path)
+        # Keep the ordinary UPSERT's metadata exactly. If any stale content,
+        # receipt, symbol or image exists, this conditional UPDATE touches
+        # nothing and the caller follows the complete existing cleanup path.
+        row = self.conn.execute(
+            "UPDATE file_rows SET char_mask=?,size=?,mtime=?,sha256=?,kind=?,indexed_at=? "
+            "WHERE dir_id=(SELECT dir_id FROM dirs WHERE path=?) AND name=? AND text_hash IS NULL "
+            "AND doc_date IS NULL AND doc_date_checked_year=0 AND doc_date_checked_hash IS NULL "
+            "AND NOT EXISTS(SELECT 1 FROM chunks WHERE file_id=file_rows.id) "
+            "AND NOT EXISTS(SELECT 1 FROM file_vectors WHERE file_id=file_rows.id) "
+            "AND NOT EXISTS(SELECT 1 FROM symbols WHERE file_id=file_rows.id) "
+            "AND NOT EXISTS(SELECT 1 FROM images WHERE file_id=file_rows.id) RETURNING id",
+            (char_mask(name), size, mtime, sha256, kind, time.time(), dirpath, name),
+        ).fetchone()
+        if row is None:
+            return None
+        # Preserve the old empty replacement's cache revision and local
+        # vector invalidation, even though no posting/vector changed.
+        _set_meta(self.conn, "bm25_content_revision", str(time.time_ns()))
+        self._invalidate_vectors()
+        return int(row[0])
+
     def record_name_only(
         self, path: str, size: int, mtime: float, sha256, kind: str, *, expect_new: bool = False,
     ) -> int:
         # Content may have disappeared (empty text or an image replaced with a
         # duplicate). Keep the file ID but clear all former derived data.
+        if (not expect_new and not self.is_new(path) and kind == "other" and sha256 in ("", b"")
+                and not self.sealed and sqlite3.sqlite_version_info >= (3, 35, 0)):
+            file_id = self._refresh_empty_name_only(path, size, mtime, sha256, kind)
+            if file_id is not None:
+                return file_id
         if expect_new:
             # The scan hint may be stale. Use the same guarded insert as a
             # prepared document: only an actual insert can omit old-row cleanup.
