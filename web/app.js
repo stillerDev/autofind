@@ -2428,6 +2428,7 @@ function toggleTagMenu(cardNode, id) {
 /* --------------------------------------- 21: regex builder + live preview */
 
 let regexTimer = 0;
+let regexRevision = 0;
 
 function regexFlags() {
   return [...document.querySelectorAll("#regex-flags input:checked")].map((box) => box.value).join("");
@@ -2437,18 +2438,21 @@ function liveRegexSearch(pattern) {
   const host = $("regex-live");
   if (!host) return;
   clearTimeout(regexTimer);
+  const revision = ++regexRevision;
   if (!pattern) { host.textContent = ""; return; }
+  host.textContent = ui("logs.running");
   regexTimer = setTimeout(async () => {
-    host.textContent = ui("logs.running");
+    if (revision !== regexRevision) return;
     try {
-      const q = `re:"${String(pattern).replace(/"/g, "")}"`;
+      const q = "re:" + quoteFilterValue(pattern);
       const data = await api(`/api/search?q=${encodeURIComponent(q)}&limit=5`);
+      if (revision !== regexRevision) return;
       const count = Number(data.total || 0);
       host.innerHTML = `<b>${esc(ui("regex.matchCount", { n: count }))}</b>` +
         (data.hits || []).slice(0, 5).map((hit) =>
           `<div class="regex-hit" data-open="${hit.file_id}">${esc(hit.name)}</div>`).join("");
     } catch (error) {
-      host.textContent = ui("regex.noMatches");
+      if (revision === regexRevision) host.textContent = ui("regex.noMatches");
     }
   }, 320);
 }
@@ -2487,6 +2491,7 @@ function openRegexBuilder(open) {
   box.hidden = !open;
   $("regex-open").setAttribute("aria-expanded", String(open));
   if (open) paintRegexSample();
+  else liveRegexSearch("");
 }
 
 /* --------------------------------- 13: watcher status / index freshness */
