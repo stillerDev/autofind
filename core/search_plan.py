@@ -145,6 +145,10 @@ def _directory_scope(store: Store, prefixes: Sequence[str]) -> list[int] | None:
     wanted = [prefix for prefix in wanted if prefix]
     if not wanted:
         return None
+    # More than MAX_DIRS always declines the bounded directory plan. Let
+    # SQLite check that cheap row budget before decoding/lowercasing paths.
+    if store.conn.execute("SELECT 1 FROM dirs LIMIT 1 OFFSET ?", (MAX_DIRS,)).fetchone():
+        return None
     ids = []
     for scanned, (dir_id, path) in enumerate(
         store.conn.execute(
@@ -191,6 +195,34 @@ def _bounded_content(store: Store, files: frozenset[int]) -> bool:
             if raw > MAX_CONTENT_CHARS or compressed > MAX_CONTENT_COMPRESSED:
                 return False
     return True
+
+def _coarse_over_limit(store: Store, conditions: Sequence[str], args: Sequence[Any],
+                       limit: int) -> bool:
+    """Prove an over-budget coarse scope cheaply, without reading path rows."""
+    # Do not count the entire index for a rare type/date/size predicate.
+    # An unfiltered bounded metadata sample can only prove an excess; if it
+    # cannot, leave the original eligible-row scan untouched. Directory
+    # batches already use their indexed IDs and need no extra sample.
+    if any(condition.startswith("dir_id ") for condition in conditions):
+        return False
+    where = " AND ".join(conditions)
+    sample_size = min(2048, 2 * (limit + 1))
+    try:
+        sample = store.conn.execute(
+            "SELECT COUNT(*) FROM (SELECT size,mtime,kind FROM file_rows "
+            "ORDER BY id LIMIT ?) WHERE " + where,
+            (sample_size, *args),
+        ).fetchone()[0]
+    except sqlite3.OperationalError:
+        return False  # legacy schema: continue through the established path
+    if sample <= limit:
+        return False
+    # Confirm on the canonical view: external orphan records in the backing
+    # table must not cause a valid bounded plan to be declined.
+    return store.conn.execute(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM files WHERE " + where + " LIMIT ?)",
+        (*args, limit + 1),
+    ).fetchone()[0] > limit
 
 
 def build(
@@ -255,6 +287,8 @@ def build(
                 if batch is not None:
                     conditions.append("dir_id IN (" + ",".join("?" * len(batch)) + ")")
                     args.extend(batch)
+                if _coarse_over_limit(store, conditions, args, MAX_FILES - scanned):
+                    return None
                 query = projection + " AND ".join(conditions) + " ORDER BY id LIMIT ?"
                 for row in store.conn.execute(query, (*args, MAX_FILES - scanned + 1)):
                     scanned += 1

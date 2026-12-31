@@ -224,3 +224,65 @@ def test_grouped_page_universe_stable_at_window_boundary(stores, monkeypatch):
             assert part.total == full.total
             actual.extend(h.file_id for h in part.hits)
         assert actual == [h.file_id for h in full.hits]
+
+def test_overwide_plan_avoids_path_materialization(stores, monkeypatch):
+    r, _w, _e, area, _expected, _no = stores
+    statements = []
+    r.conn.set_trace_callback(statements.append)
+    try:
+        monkeypatch.setattr(search_plan, "MAX_FILES", 10)
+        assert search_plan.build(r, understand("needlequalifier type:text")) is None
+        assert not any("SELECT id,path,name,char_mask" in sql for sql in statements)
+        statements.clear()
+        monkeypatch.setattr(search_plan, "MAX_DIRS", 1)
+        assert search_plan.build(r, understand(f'needlequalifier in:"{area}"')) is None
+        assert not any("SELECT dir_id,path" in sql for sql in statements)
+    finally:
+        r.conn.set_trace_callback(None)
+    assert not r.conn.in_transaction
+
+
+def test_coarse_sample_confirms_canonical_view_with_orphan_rows(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOFIND_QUERY_PLAN", "1")
+    monkeypatch.setattr(search_plan, "MAX_FILES", 10)
+    e = HashingEmbedder()
+    db = tmp_path / "index.db"
+    with Store(db, e.name, e.dim, ram_bm25=False) as w:
+        ids = [
+            w.upsert_file(str(tmp_path / f"valid{i}.txt"), 10, i, f"v{i}", "text")
+            for i in range(5)
+        ]
+        w.commit()
+        w.conn.execute("PRAGMA foreign_keys=OFF")
+        for i in range(18):
+            w.conn.execute(
+                "INSERT INTO file_rows(dir_id,name,size,mtime,sha256,kind,indexed_at) "
+                "VALUES(999999,?,10,1,x'01','text',0)", (f"orphan{i}.txt",)
+            )
+        w.commit()
+        with Store(db, e.name, e.dim, readonly=True, ram_bm25=False) as r:
+            p = understand("needle type:text")
+            with patch.object(search_plan, "_coarse_over_limit", return_value=False):
+                expected = search_plan.build(r, p)
+            actual = search_plan.build(r, p)
+            assert actual == expected
+            assert actual is not None and actual.file_ids == frozenset(ids)
+            assert not r.conn.in_transaction
+
+
+def test_bounded_sample_cannot_hide_overbudget_rows_outside_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOFIND_QUERY_PLAN", "1")
+    monkeypatch.setattr(search_plan, "MAX_FILES", 10)
+    e = HashingEmbedder()
+    db = tmp_path / "index.db"
+    with Store(db, e.name, e.dim, ram_bm25=False) as w:
+        for i in range(50):
+            kind = "code" if i < 30 else "text"
+            w.upsert_file(str(tmp_path / f"doc{i}.txt"), 100, i, f"h{i}", kind)
+        w.commit()
+        with Store(db, e.name, e.dim, readonly=True, ram_bm25=False) as r:
+            # The first 22 backing records contain no text files, but the
+            # canonical scan still finds >10 eligible rows and declines.
+            assert not search_plan._coarse_over_limit(r, ["kind IN (?)"], ["text"], 10)
+            assert search_plan.build(r, understand("needle type:text")) is None
+            assert not r.conn.in_transaction
