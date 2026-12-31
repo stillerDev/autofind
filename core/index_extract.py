@@ -201,6 +201,16 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
     # blocks cross the pipe, too, so the transfer shrinks.
     packed = _pack_text(norm)
     timing["pack"] = time.perf_counter() - mark
+    # A single deterministic hashing passage is already the pooled vector.
+    # Its encoder produces finite float32 values and canonical positive zero;
+    # keep the general NumPy mean for custom embedders and multiple passages.
+    if (type(encoder) is HashingEmbedder and vectors is not None
+            and vectors.ndim == 2 and vectors.shape[0] == 1):
+        vector_bytes = vectors[0].tobytes()
+    else:
+        vector_bytes = (
+            filevec.mean_pool(vectors).astype(np.float32).tobytes() if vectors is not None else None
+        )
     prepared: dict[str, Any] = {
         "digest": digest,
         # The document text travels once and the spans point into it, instead
@@ -208,9 +218,7 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
         # has to store a second time.
         "text": norm,
         "spans": spans,
-        "vector": (
-            filevec.mean_pool(vectors).astype(np.float32).tobytes() if vectors is not None else None
-        ),
+        "vector": vector_bytes,
         "packed": packed,
         "doc_date": find_doc_date(norm),
         "timing": timing,

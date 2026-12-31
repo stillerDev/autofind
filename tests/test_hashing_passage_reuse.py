@@ -50,3 +50,34 @@ def test_custom_encoder_is_not_assumed_deterministic():
     result = custom.encode_passages(["same", "same"], deduplicate=True)
     assert custom.calls == 2
     assert result[0, 0] == 1 and result[1, 0] == 2
+
+
+@pytest.mark.parametrize("native", ["0", "1"])
+def test_single_passage_prepared_vector_matches_original_stack_and_mean(monkeypatch, native):
+    import hashlib
+    import random
+    from types import SimpleNamespace
+
+    from core.config import IndexConfig
+    from core.filevec import mean_pool
+    from core.index_extract import _extract_text_job
+
+    monkeypatch.setenv("AUTOFIND_NATIVE_HASHING", native)
+    encoder = HashingEmbedder()
+    rng = random.Random(44)
+    texts = ["a", "!", "\U0001f600", "alpha alpha", "\u0410\u0411\u0412", "\u4e2d\u6587"]
+    alphabet = "abcABC123_ \u0401\u0410\u0411\u4e2d\u6587\U0001f600.!?"
+    texts += ["".join(rng.choices(alphabet, k=200)) for _ in range(150)]
+    for text in texts:
+        text = text.strip()
+        original = np.vstack([encoder._vector(text)])
+        expected = mean_pool(original).astype(np.float32).tobytes()
+        actual = encoder.encode_passages([text])
+        assert actual.shape == original.shape
+        assert actual.tobytes() == original.tobytes()
+        assert actual[0].tobytes() == expected
+        digest = hashlib.sha256(text.encode()).digest()
+        entry = SimpleNamespace(path="notes.txt", size=len(text.encode()), kind="text")
+        with patch("core.index_extract._native_reader", return_value=lambda *_, result=(text, digest): result):
+            prepared = _extract_text_job(entry, IndexConfig(), embedder=encoder)
+        assert prepared["vector"] == expected

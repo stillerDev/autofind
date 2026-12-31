@@ -53,6 +53,10 @@ class HashingEmbedder:
                 vectors.append(vector)
         else:
             vectors = [self._vector(text) for text in texts]
+        if type(self) is HashingEmbedder and len(vectors) == 1 and vectors[0].ndim == 1:
+            # The built-in encoder owns each result; one passage already has
+            # the correct contiguous float32 row and needs no stacking copy.
+            return vectors[0].reshape(1, -1)
         return np.vstack(vectors) if vectors else np.zeros((0, DIM), np.float32)
 
     def encode_query(self, text: str) -> np.ndarray:
