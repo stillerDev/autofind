@@ -529,10 +529,10 @@ function runHotkey(action) {
   }
 }
 
-function renderHotkeys() {
+function renderHotkeys(updateInputs = true) {
   const host = $("hotkeys-list");
   if (!host) return;
-  host.innerHTML = HOTKEY_ACTIONS.map((action) => `
+  if (updateInputs) host.innerHTML = HOTKEY_ACTIONS.map((action) => `
     <div class="hotkey-row">
       <span class="hk-name">${esc(t(`hotkeys.action.${action}`))}</span>
       <input data-hotkey="${action}" value="${esc((state.hotkeys[action] || []).join(", "))}"
@@ -567,7 +567,50 @@ function renderHotkeys() {
   }
 }
 
+let hotkeySaveChain = Promise.resolve();
+let resettingHotkeys = false;
+
+function queueHotkeySave(parsed, reset = false) {
+  const submitted = {};
+  for (const input of document.querySelectorAll("[data-hotkey]")) {
+    submitted[input.dataset.hotkey] = input.value;
+  }
+  // Serialize full-map writes so a slow previous response or write cannot
+  // undo the latest edit (or a reset).
+  const operation = hotkeySaveChain.then(async () => {
+    try {
+      const data = await api("/api/hotkeys", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hotkeys: parsed }),
+      });
+      state.hotkeys = data.hotkeys || parsed;
+      state.hotkeyDefaults = data.defaults || state.hotkeyDefaults;
+      state.hotkeyConflicts = data.conflicts || [];
+      state.hotkeyNativeStatus = data.native_status || {};
+      if (reset) {
+        renderHotkeys();
+      } else {
+        // Keep the existing fields and their focus. Apply canonical replies
+        // only to fields that have not changed since this request was queued.
+        for (const input of document.querySelectorAll("[data-hotkey]")) {
+          const action = input.dataset.hotkey;
+          if (input.value === submitted[action] && input !== document.activeElement) {
+            input.value = (state.hotkeys[action] || []).join(", ");
+          }
+        }
+        renderHotkeys(false);
+      }
+    } catch (error) {
+      toast(t("toast.failed", { error: error.message }));
+    }
+  });
+  hotkeySaveChain = operation;
+  return operation;
+}
+
 async function saveHotkeys() {
+  if (resettingHotkeys) return;
   const parsed = {};
   for (const input of document.querySelectorAll("[data-hotkey]")) {
     // Lists are displayed with comma + space. A bare comma is a key
@@ -575,20 +618,7 @@ async function saveHotkeys() {
     const chords = input.value.split(/,\s+/).map((c) => c.trim().toLowerCase()).filter(Boolean);
     parsed[input.dataset.hotkey] = chords;
   }
-  try {
-    const data = await api("/api/hotkeys", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ hotkeys: parsed }),
-    });
-    state.hotkeys = data.hotkeys || state.hotkeys;
-    state.hotkeyDefaults = data.defaults || state.hotkeyDefaults;
-    state.hotkeyConflicts = data.conflicts || [];
-    state.hotkeyNativeStatus = data.native_status || {};
-    renderHotkeys();
-  } catch (error) {
-    toast(t("toast.failed", { error: error.message }));
-  }
+  await queueHotkeySave(parsed);
 }
 
 /* ---------------------------------------------------------------- drawer */
@@ -1788,17 +1818,17 @@ function wire() {
     if (dirty) saveHotkeys();
   });
   $("hotkeys-reset").addEventListener("click", async () => {
+    if (resettingHotkeys) return;
+    resettingHotkeys = true;
+    const button = $("hotkeys-reset");
+    button.disabled = true;
+    for (const input of document.querySelectorAll("[data-hotkey]")) input.disabled = true;
     try {
-      const data = await api("/api/hotkeys", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ hotkeys: FALLBACK_HOTKEYS }),
-      });
-      state.hotkeys = data.hotkeys || FALLBACK_HOTKEYS;
-      state.hotkeyConflicts = data.conflicts || [];
-      renderHotkeys();
-    } catch (error) {
-      toast(t("toast.failed", { error: error.message }));
+      await queueHotkeySave(FALLBACK_HOTKEYS, true);
+    } finally {
+      resettingHotkeys = false;
+      button.disabled = false;
+      for (const input of document.querySelectorAll("[data-hotkey]")) input.disabled = false;
     }
   });
 
