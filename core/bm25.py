@@ -472,8 +472,13 @@ def write_sealed_segments(path, index: InRamBM25, vault, seg_postings: int = SEG
     serves the fresh RAM index, so no query reads from a closed mapping.
     """
     total = len(index.flat_pos)
-    pos_bytes = np.ascontiguousarray(index.flat_pos).tobytes()
-    tfs_bytes = np.ascontiguousarray(index.flat_tfs).tobytes()
+    bounded = (total > seg_postings > 0
+               and isinstance(index.flat_pos, np.ndarray) and isinstance(index.flat_tfs, np.ndarray)
+               and index.flat_pos.ndim == index.flat_tfs.ndim == 1
+               and index.flat_pos.dtype.itemsize == 4 and index.flat_tfs.dtype.itemsize == 2
+               and len(index.flat_tfs) == total)
+    pos_bytes = b"" if bounded else np.ascontiguousarray(index.flat_pos).tobytes()
+    tfs_bytes = b"" if bounded else np.ascontiguousarray(index.flat_tfs).tobytes()
     # Postings are highly repetitive; zstd cuts the sealed sidecar roughly in
     # half before encryption. The header records the choice so old sidecars
     # keep loading unchanged.
@@ -482,7 +487,13 @@ def write_sealed_segments(path, index: InRamBM25, vault, seg_postings: int = SEG
     seg_postings_list: list[int] = []
     for lo in range(0, total, seg_postings):
         hi = min(lo + seg_postings, total)
-        blob = pos_bytes[lo * 4 : hi * 4] + tfs_bytes[lo * 2 : hi * 2]
+        if bounded:
+            # Both arrays are immutable CSR sources. Materialize only the
+            # same byte range the current sealed segment consumes.
+            blob = (np.ascontiguousarray(index.flat_pos[lo:hi]).tobytes()
+                    + np.ascontiguousarray(index.flat_tfs[lo:hi]).tobytes())
+        else:
+            blob = pos_bytes[lo * 4 : hi * 4] + tfs_bytes[lo * 2 : hi * 2]
         if compressor is not None:
             blob = compressor.compress(blob)
         sealed_segments.append(vault.seal(blob))
