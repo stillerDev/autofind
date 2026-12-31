@@ -8,6 +8,31 @@ import sqlite3
 from . import vectors as vecstore
 from .lazynp import np
 
+_BATCH_ROWS = 512
+
+
+def _decode_image_block(rows):
+    """Exact batched i8 decode; legacy/malformed rows keep the scalar rules."""
+    width = int(rows[0]["dim"])
+    if (len(rows) >= 16 and 0 < width <= 4096 and width + 4 != width * 4
+            and all(int(row["dim"]) == width and len(row["vec"]) == width + 4
+                    for row in rows)):
+        raw = b"".join(row["vec"] for row in rows)
+        record = np.dtype([("peak", "<f4"), ("payload", "i1", (width,))])
+        packed = np.frombuffer(raw, dtype=record)
+        peaks = packed["peak"]
+        # Scalar decode divides the Python float (double precision) by 127,
+        # then NumPy casts the scalar to float32 before multiplying.
+        if np.isfinite(peaks).all():
+            scales = (peaks.astype(np.float64) / 127.0).astype(np.float32)
+            nonpositive = peaks <= 0.0
+            scales[nonpositive] = 0.0
+            matrix = packed["payload"].astype(np.float32)
+            matrix *= scales[:, None]
+            matrix[nonpositive] = 0.0
+            return matrix
+    return np.vstack([vecstore.dequantize_vector(row["vec"], int(row["dim"])) for row in rows])
+
 
 def image_index(
     conn: sqlite3.Connection,
@@ -25,9 +50,17 @@ def image_index(
     if not rows:
         return np.zeros(0, dtype=np.int64), np.zeros((0, dim or 1), dtype=np.float32)
     ids = np.array([row["id"] for row in rows], dtype=np.int64)
-    matrix = np.vstack(
-        [vecstore.dequantize_vector(row["vec"], int(row["dim"])) for row in rows]
-    ).astype(np.float32)
+    if len(rows) < _BATCH_ROWS:
+        matrix = _decode_image_block(rows)
+    else:
+        first = _decode_image_block(rows[:_BATCH_ROWS])
+        matrix = np.empty((len(rows), first.shape[1]), dtype=np.float32)
+        matrix[:len(first)] = first
+        for start in range(_BATCH_ROWS, len(rows), _BATCH_ROWS):
+            block = _decode_image_block(rows[start:start + _BATCH_ROWS])
+            if block.shape[1] != matrix.shape[1]:
+                raise ValueError("inconsistent image vector widths")
+            matrix[start:start + len(block)] = block
     return ids, matrix
 
 
