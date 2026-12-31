@@ -119,6 +119,68 @@ class WorkerTextExtractionTests(unittest.TestCase):
                 self.assertEqual(same_omitted["digest"], digest)
                 self.assertEqual(parse.call_count, 2)
 
+    def test_nonplain_size_policy_avoids_parser_but_keeps_full_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = b"container sample " * 70_000
+            config = IndexConfig(home=Path(tmp) / "home")
+            config.max_file_bytes = 128
+            config.ocr_enabled = True
+            encoder = HashingEmbedder()
+            for kind, suffix in (("pdf", ".pdf"), ("docx", ".docx"), ("archive", ".zip")):
+                with self.subTest(kind=kind):
+                    path = Path(tmp) / f"notes{suffix}"
+                    path.write_bytes(data)
+                    digest = hashlib.sha256(data).digest()
+                    entry = SimpleNamespace(
+                        path=str(path), size=len(data), kind=kind, indexed_digest=None,
+                    )
+                    with mock.patch("core.index_extract.extract_text", return_value="sample contents") as parse:
+                        config.content_skip_over_mb = 1
+                        omitted = _extract_text_job(entry, config, embedder=encoder)
+                        self.assertEqual(omitted["status"], "no-text")
+                        self.assertEqual(omitted["digest"], digest)
+                        parse.assert_not_called()
+
+                        entry.indexed_digest = digest
+                        touched = _extract_text_job(entry, config, embedder=encoder)
+                        self.assertEqual(touched["status"], "same-content")
+                        parse.assert_not_called()
+
+                        updated = data + b"tail"
+                        path.write_bytes(updated)
+                        entry.size = len(updated)
+                        changed = _extract_text_job(entry, config, embedder=encoder)
+                        self.assertEqual(changed["status"], "no-text")
+                        self.assertEqual(changed["digest"], hashlib.sha256(updated).digest())
+                        parse.assert_not_called()
+                        forced_omitted = _extract_text_job(entry, config, embedder=encoder, allow_reuse=False)
+                        self.assertEqual(forced_omitted["status"], "no-text")
+                        parse.assert_not_called()
+
+                        # Ordinary/forced indexing remains a parser operation,
+                        # passing the existing per-kind OCR setting unchanged.
+                        config.content_skip_over_mb = 0
+                        forced = _extract_text_job(entry, config, embedder=encoder, allow_reuse=False)
+                        self.assertEqual(forced["text"], "sample contents")
+                        self.assertEqual(forced["digest"], hashlib.sha256(updated).digest())
+                        parse.assert_called_once_with(
+                            str(path), kind, config.max_file_bytes, ocr=True,
+                        )
+
+                        # The threshold remains strict: exactly 1 MiB is
+                        # eligible for full extraction under a 1 MiB limit.
+                        parse.reset_mock()
+                        config.content_skip_over_mb = 1
+                        at_limit = data[:1024**2]
+                        path.write_bytes(at_limit)
+                        entry.size = len(at_limit)
+                        eligible = _extract_text_job(entry, config, embedder=encoder)
+                        self.assertEqual(eligible["text"], "sample contents")
+                        self.assertEqual(eligible["digest"], hashlib.sha256(at_limit).digest())
+                        parse.assert_called_once_with(
+                            str(path), kind, config.max_file_bytes, ocr=True,
+                        )
+
     def test_old_native_binary_receives_only_original_arguments(self):
         text = "sample document " * 8
         digest = hashlib.sha256(text.encode()).digest()

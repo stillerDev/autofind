@@ -137,9 +137,15 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
             timing["sha"] = time.perf_counter() - mark
             if known_digest and digest == known_digest:
                 return {"digest": digest, "status": "same-content", "timing": timing}
-            mark = time.perf_counter()
-            text = extract_text(entry.path, entry.kind, config.max_file_bytes, ocr=config.ocr_enabled)
-            timing["extract"] = time.perf_counter() - mark
+            if skip_content:
+                # The policy already discards extracted content below. Keep
+                # the complete digest, but never start an Office/PDF/archive
+                # parser or PDF OCR for a name-only entry.
+                text = ""
+            else:
+                mark = time.perf_counter()
+                text = extract_text(entry.path, entry.kind, config.max_file_bytes, ocr=config.ocr_enabled)
+                timing["extract"] = time.perf_counter() - mark
     if known_digest and digest == known_digest:
         return {"digest": digest, "status": "same-content", "timing": timing}
     # content_skip_over_mb keeps the file's name and digest searchable but
