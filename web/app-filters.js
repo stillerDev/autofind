@@ -262,11 +262,33 @@ function populateFilterMenus() {
   builder.querySelectorAll("[data-picker]").forEach((field) => {
     const select = field.querySelector("select");
     const menu = field.querySelector(".filter-menu");
-    if (!select || !menu || menu.children.length) return;
-    menu.innerHTML = [...select.options].map((option) =>
-      `<button type="button" role="option" data-value="${esc(option.value)}">${esc(option.textContent)}</button>`
-    ).join("");
+    if (!select || !menu) return;
+    const options = [...select.options];
+    const markup = options.map((option) =>
+      '<button type="button" role="option" data-value="' + esc(option.value) + '">'
+        + esc(option.textContent) + '</button>').join("");
+    if (menu.innerHTML !== markup) menu.innerHTML = markup;
+    const label = field.querySelector(".filter-picker-value");
+    const selected = options.find((option) => option.value === select.value);
+    if (label && selected) label.textContent = selected.textContent;
   });
+}
+
+function syncFilterMetadata() {
+  const datalist = $("filter-tag-list");
+  if (datalist) {
+    datalist.innerHTML = state.metaTags.map((tag) => '<option value="' + esc(tag) + '"></option>').join("");
+  }
+  const select = $("f-collection");
+  if (select) {
+    const previous = select.value;
+    const names = state.metaCollections.map((collection) => String(collection.name || collection.id));
+    select.innerHTML = '<option value="">' + esc(t("filters.any")) + '</option>'
+      + names.map((name) => '<option value="' + esc(name) + '">' + esc(name) + '</option>').join("");
+    select.value = names.includes(previous) ? previous : "";
+  }
+  populateFilterMenus();
+  paintFilterPreview();
 }
 
 function applyFilters() {
@@ -290,7 +312,7 @@ function openFilters(open) {
   if (!box) return;
   box.hidden = !open;
   $("filters-btn").setAttribute("aria-expanded", String(open));
-  if (open) paintFilterPreview();
+  if (open) { populateFilterMenus(); paintFilterPreview(); }
 }
 
 /* --------------------------------------------------------------- calendar */

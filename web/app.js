@@ -2743,20 +2743,6 @@ renderIdle();
 wireWindowControls();
 loadStats();
 loadTypes().then(() => { renderTypes(); paintCustomChips(); });
-loadMeta().then(() => {
-  const datalist = $("filter-tag-list");
-  if (datalist) {
-    datalist.innerHTML = state.metaTags.map((tag) => `<option value="${esc(tag)}"></option>`).join("");
-  }
-  const collectionSelect = $("f-collection");
-  if (collectionSelect) {
-    collectionSelect.innerHTML = `<option value="">${esc(t("filters.any"))}</option>` +
-      state.metaCollections.map((collection) =>
-        `<option value="${esc(collection.name || collection.id)}">${esc(collection.name || collection.id)}</option>`).join("");
-  }
-  renderCollectionTargets();
-  populateFilterMenus();
-});
 loadHotkeys();
 startWatchPoll();
 loadExclusions();

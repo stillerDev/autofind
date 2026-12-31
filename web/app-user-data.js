@@ -64,17 +64,23 @@ async function loadPersonal(force) {
   return state.personal;
 }
 
+let metaRevisions = { tags: 0, collections: 0 };
+
 async function loadMeta(force) {
-  try {
-    const [tags, collections] = await Promise.all([
-      force ? api("/api/tags") : Promise.resolve(state.metaTags.length ? null : api("/api/tags")),
-      force ? api("/api/collections") : Promise.resolve(state.metaCollections.length ? null : api("/api/collections")),
-    ]);
-    if (tags) state.metaTags = tags.tags || [];
-    if (collections) state.metaCollections = collections.collections || [];
-  } catch (error) {
-    /* filters keep whatever they had */
+  async function refresh(key, field) {
+    if (!force && state[field].length) return;
+    const revision = ++metaRevisions[key];
+    try {
+      const data = await api("/api/" + key);
+      if (revision === metaRevisions[key]) state[field] = data[key] || [];
+    } catch (error) {
+      // A failed collection refresh must not discard a successful tag refresh,
+      // and neither failure should wipe the last usable metadata.
+    }
   }
+  await Promise.all([refresh("tags", "metaTags"), refresh("collections", "metaCollections")]);
+  syncFilterMetadata();
+  renderCollectionTargets();
 }
 
 function paintPersonal() {

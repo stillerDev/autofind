@@ -1,0 +1,50 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const web=path.join(__dirname,"..","web");
+const filters=fs.readFileSync(path.join(web,"app-filters.js"),"utf8");
+const user=fs.readFileSync(path.join(web,"app-user-data.js"),"utf8");
+function deferred(){let resolve,reject;const promise=new Promise((ok,fail)=>{resolve=ok;reject=fail;});return {promise,resolve,reject};}
+test("a populated filter picker rebuilds after new collection options arrive",()=>{
+  const menu={children:[{}],innerHTML:"old options"};
+  const select={options:[{value:"",textContent:"Any"},{value:"new",textContent:"New collection"}],value:"new"};
+  const label={textContent:"old"};
+  const ctx=vm.createContext({
+    $:()=>({querySelectorAll:()=>[{querySelector:s=>({"select":select,".filter-menu":menu,".filter-picker-value":label})[s]}]}),
+    esc:String
+  });
+  vm.runInContext(filters.slice(filters.indexOf("function populateFilterMenus("),filters.indexOf("function applyFilters(")),ctx);
+  vm.runInContext("populateFilterMenus()",ctx);
+  assert.match(menu.innerHTML,/New collection/);
+  assert.equal(label.textContent,"New collection");
+});
+function metaFixture(api){
+  const ctx=vm.createContext({state:{metaTags:[],metaCollections:[]},api,syncFilterMetadata(){},renderCollectionTargets(){}});
+  const start=user.indexOf("async function loadMeta(");
+  const added=user.indexOf("let metaRevisions");
+  vm.runInContext(user.slice(added>=0?added:start,user.indexOf("function paintPersonal(",start)),ctx);
+  return ctx;
+}
+test("late old metadata responses cannot overwrite newer tags or collections",async()=>{
+  const a=deferred(),b=deferred(),c=deferred(),d=deferred();
+  const replies=[a,b,c,d];let i=0;
+  const ctx=metaFixture(()=>replies[i++].promise);
+  const old=vm.runInContext("loadMeta(true)",ctx);
+  const fresh=vm.runInContext("loadMeta(true)",ctx);
+  c.resolve({tags:["new"]});d.resolve({collections:[{name:"new"}]});await fresh;
+  a.resolve({tags:["old"]});b.resolve({collections:[{name:"old"}]});await old;
+  assert.equal(ctx.state.metaTags[0],"new");
+  assert.equal(ctx.state.metaCollections[0].name,"new");
+});
+test("failed collection reload does not discard successful tag refresh",async()=>{
+  const ctx=metaFixture(async url=>{
+    if(url.endsWith("/collections")) throw Error("offline");
+    return {tags:["new"]};
+  });
+  ctx.state.metaCollections=[{name:"existing"}];
+  await vm.runInContext("loadMeta(true)",ctx);
+  assert.equal(ctx.state.metaTags[0],"new");
+  assert.equal(ctx.state.metaCollections[0].name,"existing");
+});
