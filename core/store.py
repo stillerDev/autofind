@@ -680,11 +680,15 @@ def _data_of(row) -> bytes:
 
 
 def _row_slice(row: sqlite3.Row, start: int, end: int, *, admit_blocks: bool = True,
-               scan_cache: OrderedDict[bytes, str] | None = None) -> str:
+               scan_cache: OrderedDict[bytes, str] | None = None,
+               prefix_limit: int | None = None, decoded_length: list[int] | None = None) -> str:
     """`text[start:end]` from a `file_texts` row, inflating only its blocks.
 
     Rows written before block compression (`block_size = 0`) fall back to
     inflating the whole stream; `_repack_texts` upgrades them on first open.
+    The paired prefix_limit/decoded_length arguments are used only for the
+    full block-layout hover scan: validate every selected block, but retain
+    only a bounded prefix and report the decoded slice length.
     """
     data = _data_of(row)
     block_size = int(row["block_size"] or 0)
@@ -707,6 +711,7 @@ def _row_slice(row: sqlite3.Row, start: int, end: int, *, admit_blocks: bool = T
     first = start // block_size
     last = min((end - 1) // block_size, len(table) - 2)
     parts: list[str] = []
+    total = 0
     for index in range(first, last + 1):
         lo, hi = int(table[index]), int(table[index + 1])
         compressed = data[lo:hi]
@@ -736,7 +741,15 @@ def _row_slice(row: sqlite3.Row, start: int, end: int, *, admit_blocks: bool = T
         a = max(start - base, 0)
         b = min(end - base, len(block))
         if b > a:
-            parts.append(block[a:b])
+            if prefix_limit is None:
+                parts.append(block[a:b])
+            else:
+                room = prefix_limit - total
+                if room > 0:
+                    parts.append(block[a:min(b, a + room)])
+                total += b - a
+    if decoded_length is not None:
+        decoded_length.append(total)
     return "".join(parts)
 
 
@@ -754,6 +767,30 @@ def _row_text(row: sqlite3.Row, *, admit_blocks: bool = True,
     if offsets == struct.pack("=ii", 0, len(data)):
         return _unpack_text(data)[:length]
     return _row_slice(row, 0, length, admit_blocks=admit_blocks, scan_cache=scan_cache)
+
+
+
+def _row_text_head(row: sqlite3.Row, limit: int) -> tuple[str, int]:
+    """Validate the same blocks as _row_text, retaining only an output prefix.
+
+    Return the actual joined-character count, not the declared raw_len: old or
+    malformed rows may contain shorter blocks. A corrupt suffix still makes
+    the entire result empty, exactly like the full-document reader.
+    """
+    data = _data_of(row)
+    if not data:
+        return "", 0
+    block_size = int(row["block_size"] or 0)
+    length = max(0, int(row["raw_len"] or 0))
+    offsets = row["offsets"]
+    if (limit < 0 or block_size <= 0 or not offsets or len(offsets) < 8
+            or offsets == struct.pack("=ii", 0, len(data))):
+        full = _row_text(row)
+        return full[:limit], len(full)
+    actual_length: list[int] = []
+    prefix = _row_slice(row, 0, length, admit_blocks=False, scan_cache=OrderedDict(),
+                        prefix_limit=limit, decoded_length=actual_length)
+    return prefix, actual_length[0] if actual_length else 0
 
 
 def _text_row(conn: sqlite3.Connection, digest: str | None) -> sqlite3.Row | None:
@@ -1783,6 +1820,14 @@ class Store:
             "SELECT text_hash FROM files WHERE id = ?", (int(file_id),)
         ).fetchone()
         return self.text_of(row["text_hash"]) if row else ""
+
+    def file_text_head(self, file_id: int, limit: int) -> tuple[str, int]:
+        row = self.conn.execute(
+            "SELECT text_hash FROM files WHERE id = ?", (int(file_id),)
+        ).fetchone()
+        text_row = _text_row(self.conn, row["text_hash"]) if row else None
+        return _row_text_head(text_row, limit) if text_row else ("", 0)
+
 
     def packed_negative_mask(self, ids: np.ndarray, terms: list[str]) -> np.ndarray | None:
         if not packed_content.LOCK.acquire(blocking=False):

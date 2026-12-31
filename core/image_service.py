@@ -304,6 +304,10 @@ def file_preview(open_store, file_id: int, limit: int, requested_query: str, thu
                 ).fetchone()
                 if meta is not None and (int(meta[0] or 0) > INDEX_TEXT_CHARS or int(meta[1] or 0) > INDEX_TEXT_BYTES):
                     reason = "too_large"
+                elif (not requested_query and os.environ.get("AUTOFIND_BOUNDED_HOVER_TEXT", "0") == "1"
+                      and meta is not None and int(meta[0] or 0) >= 65536 and limit >= 0):
+                    text, total = store.file_text_head(file_id, limit)
+                    text_truncated = total > len(text)
                 else:
                     full_text = store.file_text(file_id)
                     text = make_snippet(full_text, requested_query, window=limit) if requested_query else full_text[:limit]
