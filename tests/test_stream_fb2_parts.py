@@ -1,0 +1,70 @@
+"""FB2 grouped cleanup preserves historical regex semantics and cap boundaries."""
+from __future__ import annotations
+
+import random
+from unittest import mock
+
+import pytest
+
+from core.extract import fb2
+
+
+def _reference_parts(text, cap):
+    matches = fb2._FB2_PARTS.findall(text)
+    if not matches:
+        return None
+    cleaned = [fb2._FB2_MARKUP.sub("", part).strip() for part in matches]
+    return "\n".join(part for part in cleaned if part)[:cap]
+
+
+def test_group_boundaries_and_newline_caps_exact():
+    text = "<body>" + "".join(f"<p>\u0421\u0447\u0435\u0442 {i:04d} <b>\u6c49\u5b57</b></p>" for i in range(1200)) + "</body>"
+    full = _reference_parts(text, 100000)
+    assert full is not None
+    boundaries = [0, 1, 2, 13, len(full)-1, len(full), len(full)+1]
+    newline_positions = [i for i, char in enumerate(full) if char == "\n"]
+    for row in (0, 510, 511, 512, 1022, 1023, 1024):
+        position = newline_positions[row]
+        boundaries.extend((position, position+1, position+2))
+    for cap in boundaries:
+        assert fb2._fb2_stream_parts(text, cap) == full[:cap]
+
+
+@pytest.mark.parametrize("data", [
+    b"<body><p>one <b>bold</b></p><p>two</p></body>",
+    b"<body><p> </p><p><tag/></p></body>",
+    b"<body><section>no known tags</section></body>",
+    b"<title><p>nested title</p></title><annotation>annotation</text-author>",
+    b"\xef\xbb\xbf<body><p>\xff\xfe invalid UTF8</p><p>x</p></body>",
+    "\ufeff<body><p>\u0421\u0447\u0435\u0442 \u6c49\u5b57 \U0001f600</p><text-author>\u042f</text-author></body>".encode("utf-8"),
+    b"non XML <p>text</p>",
+    b" <P>before </TITLE><p broken",
+])
+def test_actual_extractor_truncated_bytes_and_fallback(tmp_path, monkeypatch, data):
+    path = tmp_path / "synthetic.fb2"
+    path.write_bytes(data)
+    monkeypatch.setattr(fb2, "_FB2_STREAM_MIN_BYTES", 0)
+    for cap in (-1, 0, 1, 2, 7, len(data)//2, len(data), len(data)+20):
+        monkeypatch.setenv("AUTOFIND_STREAM_FB2_PARTS", "0")
+        expected = fb2.extract_fb2(path, cap)
+        monkeypatch.setenv("AUTOFIND_STREAM_FB2_PARTS", "1")
+        assert fb2.extract_fb2(path, cap) == expected
+    path.unlink()
+
+
+def test_random_regex_match_semantics():
+    rng = random.Random(2027)
+    alphabet = ["<p>", "</p>", "<title>", "</annotation>", "<b>", "</b>", "<text-author>",
+                "</text-author>", " text ", "\n\t", "\u6c49\u5b57", "\U0001f600"]
+    for _ in range(300):
+        text = "".join(rng.choices(alphabet, k=rng.randrange(1, 100)))
+        cap = rng.randrange(0, 150)
+        assert fb2._fb2_stream_parts(text, cap) == _reference_parts(text, cap)
+
+
+def test_small_file_keeps_legacy_regex_list(tmp_path, monkeypatch):
+    path = tmp_path / "small.fb2"
+    path.write_text("<body><p>small text</p></body>", encoding="utf-8")
+    monkeypatch.setenv("AUTOFIND_STREAM_FB2_PARTS", "1")
+    with mock.patch.object(fb2, "_fb2_stream_parts", side_effect=AssertionError("small path changed")):
+        assert fb2.extract_fb2(path) == "small text"

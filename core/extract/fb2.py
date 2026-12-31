@@ -8,12 +8,49 @@ moves on, matching the other extractors' contract.
 
 from __future__ import annotations
 
+import os
 import re
 import zipfile
 from pathlib import Path
 
 _OFD_MAX_XML_FILES = 1000
 _OFD_READ_CHUNK = 64 * 1024
+_FB2_STREAM_MIN_BYTES = 1024 * 1024
+_FB2_PARTS = re.compile(
+    r"<(?:p|title|annotation|text-author)[^>]*>(.*?)</(?:p|title|annotation|text-author)>",
+    re.DOTALL | re.IGNORECASE,
+)
+_FB2_MARKUP = re.compile(r"<[^>]+>")
+
+
+def _fb2_stream_parts(text: str, max_chars: int) -> str | None:
+    """Same regex matches/cleanup, without retaining a Python list per pass."""
+    matched = False
+    groups: list[str] = []
+    block: list[str] = []
+    chars = 0
+    for match in _FB2_PARTS.finditer(text):
+        matched = True
+        part = _FB2_MARKUP.sub("", match.group(1)).strip()
+        if not part:
+            continue
+        if chars >= max_chars:
+            break
+        if chars:
+            chars += 1  # newline separating two nonempty paragraphs
+        take = min(len(part), max_chars - chars)
+        block.append(part[:take])  # an empty tail preserves a capped newline
+        chars += take
+        if len(block) >= 512:
+            groups.append("\n".join(block))
+            block.clear()
+        if chars >= max_chars:
+            break
+    if block:
+        groups.append("\n".join(block))
+    # Distinguish no regex matches (legacy markup fallback) from one or more
+    # matches whose cleaned text is empty (legacy empty result).
+    return "\n".join(groups) if matched else None
 
 
 def extract_fb2(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
@@ -24,13 +61,21 @@ def extract_fb2(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
         text = data.decode("utf-8-sig")
     except UnicodeDecodeError:
         text = data.decode("utf-8", "replace")
+    stream = (os.environ.get("AUTOFIND_STREAM_FB2_PARTS", "0") == "1"
+              and max_bytes >= 0 and len(data) >= _FB2_STREAM_MIN_BYTES)
+    if stream:
+        del data  # The decoded text is sufficient from this point on.
     if text.lstrip().startswith("<"):
-        parts = re.findall(r"<(?:p|title|annotation|text-author)[^>]*>(.*?)</(?:p|title|annotation|text-author)>",
-                           text, re.DOTALL | re.IGNORECASE)
-        cleaned = [re.sub(r"<[^>]+>", "", part).strip() for part in parts]
-        if cleaned:
-            return "\n".join(part for part in cleaned if part)[:max_bytes]
-    return re.sub(r"<[^>]+>", " ", text)[:max_bytes]
+        if stream:
+            result = _fb2_stream_parts(text, max_bytes)
+            if result is not None:
+                return result
+        else:
+            parts = _FB2_PARTS.findall(text)
+            cleaned = [_FB2_MARKUP.sub("", part).strip() for part in parts]
+            if cleaned:
+                return "\n".join(part for part in cleaned if part)[:max_bytes]
+    return _FB2_MARKUP.sub(" ", text)[:max_bytes]
 
 
 def extract_oofd(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
