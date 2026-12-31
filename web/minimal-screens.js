@@ -157,10 +157,25 @@ function remember(key, value) {
   try { localStorage.setItem(key, value); } catch (error) { /* session only */ }
 }
 
+let nativeClosePending = null;
+
 function syncNativeCloseMode(mode) {
-  try {
-    Promise.resolve(window.pywebview?.api?.set_close_mode?.(mode)).catch(() => {});
-  } catch (error) { /* plain browser or older shell */ }
+  const send = () => {
+    try {
+      return window.pywebview?.api?.set_close_mode?.(mode);
+    } catch (error) { return undefined; /* plain browser or older shell */ }
+  };
+  // The Rust IPC bridge is synchronous, but the Python WebView bridge uses
+  // promises. Keep those writes ordered so a slow earlier choice cannot
+  // override the last mode (and unexpectedly quit instead of hiding).
+  const operation = nativeClosePending ? nativeClosePending.then(send, send) : send();
+  if (!operation || typeof operation.then !== "function") return;
+  const pending = Promise.resolve(operation);
+  nativeClosePending = pending;
+  const clear = () => {
+    if (nativeClosePending === pending) nativeClosePending = null;
+  };
+  pending.then(clear, clear);
 }
 
 function syncCloseControl(mode) {
