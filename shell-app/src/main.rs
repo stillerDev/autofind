@@ -225,6 +225,35 @@ struct WindowAnimation {
     was_maximized: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ShowAction {
+    Wait,
+    Focus,
+    AnimateRestore,
+    ExpandNow(Rect4, bool),
+}
+
+fn plan_show(current: Option<WindowAnimation>, visible: bool, palette: bool, saved: Rect4) -> ShowAction {
+    if let Some(animation) = current {
+        if animation.kind == AnimKind::Collapse {
+            return ShowAction::ExpandNow(animation.restore, animation.was_maximized);
+        }
+        // The only restore that cannot satisfy Show on completion is the
+        // compact palette animation; a second launch requests the full window.
+        if palette {
+            return ShowAction::ExpandNow(saved, false);
+        }
+        return ShowAction::Wait;
+    }
+    if visible && palette {
+        ShowAction::ExpandNow(saved, false)
+    } else if visible {
+        ShowAction::Focus
+    } else {
+        ShowAction::AnimateRestore
+    }
+}
+
 // Both curves come from the animation craft rules: OutCubic for an exit,
 // InOutCubic for a return through the same visual path.
 fn out_cubic(t: f32) -> f32 {
@@ -1763,7 +1792,10 @@ fn main() -> wry::Result<()> {
                     } else {
                         palette_mode = true;
                         if window.is_visible() {
-                            let from = native::window_rect(hwnd).unwrap_or(target);
+                            let from = native::window_rect(hwnd).unwrap_or(saved_rect);
+                            // The user may have moved or resized the full window
+                            // since startup. Save that geometry before shrinking.
+                            saved_rect = from;
                             native::enable_alpha(hwnd);
                             native::alpha(hwnd, 255);
                             animation = Some(start_animation(
@@ -1903,26 +1935,8 @@ fn main() -> wry::Result<()> {
                     );
                 }
             }
-            Event::UserEvent(UserEvent::Show) => {
-                #[cfg(target_os = "windows")]
-                if animation.is_none() {
-                    palette_mode = false;
-                    if window.is_visible() {
-                        window.set_focus();
-                    } else {
-                        let rect = tray.as_ref().and_then(|t| t.rect());
-                        animation = Some(restore_animation(hwnd, saved_rect, rect, &proxy));
-                        // Alpha is already 0; showing now makes the growth visible.
-                        window.set_visible(true);
-                        if let Some((popup, _)) = notify.as_ref() {
-                            native::hide_popup(popup.hwnd() as native::Hwnd);
-                        }
-                    }
-                }
-                #[cfg(not(target_os = "windows"))]
-                { window.set_visible(true); window.set_focus(); }
-            }
-            Event::UserEvent(UserEvent::Tray(TrayIconEvent::Click {
+            Event::UserEvent(UserEvent::Show)
+            | Event::UserEvent(UserEvent::Tray(TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Down,
                 ..
@@ -1931,17 +1945,40 @@ fn main() -> wry::Result<()> {
                 ..
             })) => {
                 #[cfg(target_os = "windows")]
-                if animation.is_none() {
-                    palette_mode = false;
-                    if window.is_visible() {
-                        window.set_focus();
-                    } else {
-                        let rect = tray.as_ref().and_then(|t| t.rect());
-                        animation = Some(restore_animation(hwnd, saved_rect, rect, &proxy));
-                        // Alpha is already 0; showing now makes the growth visible.
-                        window.set_visible(true);
-                        if let Some((popup, _)) = notify.as_ref() {
-                            native::hide_popup(popup.hwnd() as native::Hwnd);
+                {
+                    if let Some((popup, _)) = notify.as_ref() {
+                        native::hide_popup(popup.hwnd() as native::Hwnd);
+                    }
+                    match plan_show(animation, window.is_visible(), palette_mode, saved_rect) {
+                        ShowAction::Wait => {}
+                        ShowAction::Focus => {
+                            if window.is_minimized() {
+                                window.set_minimized(false);
+                            }
+                            window.set_focus();
+                        }
+                        ShowAction::AnimateRestore => {
+                            palette_mode = false;
+                            let rect = tray.as_ref().and_then(|t| t.rect());
+                            animation = Some(restore_animation(hwnd, saved_rect, rect, &proxy));
+                            window.set_visible(true);
+                        }
+                        ShowAction::ExpandNow(rect, maximized) => {
+                            // Drop the interrupted animation so its pending
+                            // Tick messages cannot hide or shrink the window.
+                            animation = None;
+                            palette_mode = false;
+                            saved_rect = rect;
+                            window.set_visible(true);
+                            if window.is_minimized() {
+                                window.set_minimized(false);
+                            }
+                            native::place(hwnd, rect.0, rect.1, rect.2, rect.3);
+                            native::alpha(hwnd, 255);
+                            if maximized {
+                                unsafe { native::ShowWindow(hwnd, native::SW_MAXIMIZE) };
+                            }
+                            window.set_focus();
                         }
                     }
                 }
@@ -1960,23 +1997,7 @@ fn main() -> wry::Result<()> {
                     }
                 }
                 "show" => {
-                    #[cfg(target_os = "windows")]
-                    if animation.is_none() {
-                        palette_mode = false;
-                        if window.is_visible() {
-                            window.set_focus();
-                        } else {
-                            let rect = tray.as_ref().and_then(|t| t.rect());
-                            animation = Some(restore_animation(hwnd, saved_rect, rect, &proxy));
-                            // Alpha is already 0; showing now makes the growth visible.
-                            window.set_visible(true);
-                            if let Some((popup, _)) = notify.as_ref() {
-                                native::hide_popup(popup.hwnd() as native::Hwnd);
-                            }
-                        }
-                    }
-                    #[cfg(not(target_os = "windows"))]
-                    { window.set_visible(true); window.set_focus(); }
+                    let _ = proxy.send_event(UserEvent::Show);
                 }
                 _ => {}
             },
@@ -2022,6 +2043,45 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn second_launch_during_collapse_restores_full_window() {
+        let saved = (10, 20, 920, 720);
+        let animation = WindowAnimation {
+            kind: AnimKind::Collapse,
+            started: Instant::now(),
+            duration_ms: COLLAPSE_MS,
+            from: saved,
+            to: (0, 0, 24, 24),
+            restore: saved,
+            was_maximized: true,
+        };
+        assert_eq!(plan_show(Some(animation), true, false, saved), ShowAction::ExpandNow(saved, true));
+    }
+
+    #[test]
+    fn showing_visible_palette_expands_to_saved_geometry() {
+        let saved = (10, 20, 920, 720);
+        assert_eq!(plan_show(None, true, true, saved), ShowAction::ExpandNow(saved, false));
+    }
+
+    #[test]
+    fn ordinary_show_plans_focus_restore_and_wait() {
+        let saved = (10, 20, 920, 720);
+        assert_eq!(plan_show(None, true, false, saved), ShowAction::Focus);
+        assert_eq!(plan_show(None, false, false, saved), ShowAction::AnimateRestore);
+        let animation = WindowAnimation {
+            kind: AnimKind::Restore,
+            started: Instant::now(),
+            duration_ms: RESTORE_MS,
+            from: (0, 0, 24, 24),
+            to: saved,
+            restore: saved,
+            was_maximized: false,
+        };
+        assert_eq!(plan_show(Some(animation), true, false, saved), ShowAction::Wait);
+        assert_eq!(plan_show(Some(animation), true, true, saved), ShowAction::ExpandNow(saved, false));
+    }
 
     #[test]
     fn configured_chord_reads_the_first_native_binding() {
