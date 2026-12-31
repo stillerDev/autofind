@@ -865,7 +865,7 @@ syncMenuStyle();
    searches over from Kensaku, pick the folders to index, then the existing
    launcher asks how the window should open. */
 
-const setupState = { rules: {}, defaultRoots: [], ready: false, revision: 0 };
+const setupState = { rules: {}, defaultRoots: [], ready: false, revision: 0, saving: false };
 
 function setupNote(message) {
   $("setup-state").textContent = message;
@@ -891,6 +891,7 @@ function setSetupRootsReady(ready) {
 }
 
 async function syncSetup() {
+  if (setupState.saving) return;
   const revision = ++setupState.revision;
   // Do not accept changes that a pending rules load would overwrite, or
   // submit old root choices when the server could not load its rules.
@@ -973,18 +974,23 @@ window.addEventListener("keydown", (event) => {
 }, true);
 
 $("setup-start").addEventListener("click", async () => {
-  if (!setupState.ready) return;
+  if (!setupState.ready || setupState.saving || indexBusy) return;
   const rules = setupRootsFromBoxes();
   const selectedRoots = Object.keys(rules).filter((path) => rules[path].enabled !== false);
   if (!selectedRoots.length) {
     setupNote(t("setup.rootsEmpty"));
     return;
   }
+  setupState.saving = true;
+  setSetupRootsReady(false);
   try {
     await postJSON("/api/rules", { roots: rules });
   } catch (error) {
     setupNote(t("setup.error", { error: error.message }));
     return;
+  } finally {
+    setupState.saving = false;
+    setSetupRootsReady(true);
   }
   setupNote(t("setup.progress"));
   startIndex(true, selectedRoots);

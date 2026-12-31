@@ -52,3 +52,31 @@ test("setup cannot overwrite existing rules when the initial rules request fails
   assert.equal(f.posts.length,0);
   assert.equal(f.get("setup-start").disabled,true);
 });
+
+test("setup start ignores another click while the selected rules are being saved",async()=>{
+  const f=fixture(), sync=f.sync();
+  const box={dataset:{root:"custom"},checked:true};
+  f.get("setup-roots").querySelectorAll=()=>[box];
+  f.pending[0].resolve({roots:{custom:{enabled:true}}});f.pending[1].resolve({default_roots:[]});await sync;
+  const first=f.start(), second=f.start();
+  for(const post of f.posts)post.p.resolve({});
+  await Promise.all([first,second]);
+  assert.equal(f.posts.length,1);
+  assert.deepEqual(f.starts,[["custom"]]);
+});
+
+test("setup save failure allows correcting the root list and retrying",async()=>{
+  const f=fixture(), sync=f.sync();
+  const box={dataset:{root:"custom"},checked:true};
+  f.get("setup-roots").querySelectorAll=()=>[box];
+  f.pending[0].resolve({roots:{custom:{enabled:true}}});f.pending[1].resolve({default_roots:[]});await sync;
+  const first=f.start();
+  assert.equal(f.get("setup-start").disabled,true);
+  assert.equal(box.disabled,true);
+  f.posts[0].p.reject(Error("offline"));await first;
+  assert.equal(f.get("setup-start").disabled,false);
+  assert.equal(box.disabled,false);
+  assert.equal(f.starts.length,0);
+  const retry=f.start();f.posts[1].p.resolve({});await retry;
+  assert.deepEqual(f.starts,[["custom"]]);
+});

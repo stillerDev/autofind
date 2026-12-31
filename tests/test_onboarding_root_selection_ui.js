@@ -52,7 +52,7 @@ test("setup Start forwards checked roots after saving rules",async()=>{
   let click,started;
   const ctx=vm.createContext({
     $:()=>({addEventListener:(_type,fn)=>{click=fn;}}),
-    setupState:{ready:true},postJSON:async()=>{},setupRootsFromBoxes:()=>({"default-a":{enabled:false},custom:{enabled:true}}),
+    setupState:{ready:true},indexBusy:false,setSetupRootsReady(){},postJSON:async()=>{},setupRootsFromBoxes:()=>({"default-a":{enabled:false},custom:{enabled:true}}),
     setupNote(){},t:k=>k,startIndex:(...args)=>{started=args;}
   });
   const a=source.indexOf('$("setup-start").addEventListener');
