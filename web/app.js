@@ -322,8 +322,12 @@ const MONTH_PATTERN = Object.keys(MONTH_NUMBERS).join("|");
 function naturalDateCompile(raw) {
   const text = String(raw || "");
   if (/(?:^|\s)(?:modified|in|path):/.test(text)) return { query: text, changes: [] };
+  const protectedSpans = querySegments(text).filter((part) =>
+    part.raw.startsWith('"') || part.raw.startsWith("-") || part.raw.includes(":"));
   const changes = [];
   const apply = (start, end, phrase, token) => {
+    // Literal phrases, explicit filter values and exclusions are not intent.
+    if (protectedSpans.some((part) => start < part.end && end > part.start)) return;
     // A phrase like «\u043f\u043e\u0437\u0430\u0432\u0447\u0435\u0440\u0430» also contains «\u0432\u0447\u0435\u0440\u0430»: keep the first, longest
     // match rather than writing two overlapping tokens into the query.
     if (changes.some((item) => start < item.end && end > item.start)) return;
@@ -388,7 +392,7 @@ function naturalDateCompile(raw) {
   for (const change of ordered) {
     query = query.slice(0, change.start) + change.token + query.slice(change.end);
   }
-  return { query: query.replace(/\s+/g, " ").trim(), changes: changes.reverse() };
+  return { query: querySegments(query).map((part) => part.raw).join(" "), changes: changes.reverse() };
 }
 
 /* Code tiles and the code preview share one renderer: escape, highlight, then

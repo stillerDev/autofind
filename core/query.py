@@ -854,10 +854,29 @@ def _compile_time_travel(text: str, now: float, appends: list[str], chips: list[
 def compile_intent(raw: str, now: float | None = None) -> tuple[str, list[Chip]]:
     """Turn ordinary phrasing into grammar. Returns the rewritten query and chips."""
     now = time.time() if now is None else now
-    if _has_explicit_filter(raw):
+    tokens = tokenize(raw)
+    # Explicit keys and regexes already express the requested scope, including
+    # their negated forms.
+    if any(token.kind in ("key", "regex") for token in tokens):
         return raw, []
 
     work = raw
+    protected = [token for token in tokens if token.kind in
+                 ("phrase", "negated_phrase", "negated_word")]
+    literals: dict[str, str] = {}
+    if protected:
+        # Non-word, non-whitespace sentinels keep intent regexes from consuming
+        # quoted text or exclusions, even while the surrounding text is edited.
+        # Pick a prefix absent from this query to avoid colliding with user text.
+        prefix = "\ue000"
+        while prefix in raw:
+            prefix += "\ue000"
+        for index, token in reversed(list(enumerate(protected))):
+            start, end = token.span
+            marker = prefix + "\ue001" * (index + 1) + prefix
+            literals[marker] = raw[start:end]
+            work = work[:start] + marker + work[end:]
+
     appends: list[str] = []
     chips: list[Chip] = []
 
@@ -910,17 +929,10 @@ def compile_intent(raw: str, now: float | None = None) -> tuple[str, list[Chip]]
     if chips:
         work = re.sub(r"(?i)\b(?:файл\w*|files?)\b", " ", work)
 
+    for marker, literal in literals.items():
+        work = work.replace(marker, literal)
     rewritten = " ".join(part for part in [work.strip(), " ".join(appends)] if part)
     return rewritten, chips
-
-
-def _has_explicit_filter(raw: str) -> bool:
-    for token in tokenize(raw):
-        # Negated keys keep the "key"/"regex" kind with token.negated set, so
-        # `-type:pdf` and `-re:` suppress intent compilation too.
-        if token.kind == "key" or token.kind == "regex":
-            return True
-    return False
 
 
 def understand(raw: str, now: float | None = None) -> ParsedQuery:

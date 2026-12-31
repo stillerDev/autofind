@@ -149,5 +149,38 @@ class IntentTests(unittest.TestCase):
         self.assertEqual(query.text, "отчёт")
 
 
+    def test_intent_does_not_consume_quoted_literal_words(self):
+        query = understand('"oldest photos yesterday files"', self.now)
+        self.assertIsNone(query.modified)
+        self.assertIsNone(query.sort)
+        self.assertEqual(query.kinds, set())
+        self.assertEqual([(term.text,term.phrase) for term in query.terms],
+                         [("oldest photos yesterday files",True)])
+
+    def test_intent_compiles_only_unquoted_phrase_and_preserves_literal_spacing(self):
+        query = understand('"oldest  photos" yesterday', self.now)
+        self.assertIsNotNone(query.modified)
+        self.assertIsNone(query.sort)
+        self.assertEqual(query.kinds, set())
+        self.assertEqual([(term.text,term.phrase) for term in query.terms],[("oldest  photos",True)])
+
+    def test_intent_preserves_negated_words_and_phrases(self):
+        query = understand('-"last week" -yesterday photos', self.now)
+        self.assertIsNone(query.modified)
+        self.assertEqual(query.kinds, {"image"})
+        self.assertIn("last week",query.not_contents)
+        self.assertIn("yesterday",query.not_contents)
+
+
+    def test_multiple_literals_and_existing_marker_character_are_restored(self):
+        raw = '\ue000 "yesterday \\"quoted\\"" -"oldest" "photos" today'
+        query = understand(raw, self.now)
+        self.assertIsNotNone(query.modified)
+        self.assertIsNone(query.sort)
+        self.assertEqual(query.kinds,set())
+        self.assertEqual([term.text for term in query.terms],["\ue000",'yesterday "quoted"',"photos"])
+        self.assertIn("oldest",query.not_contents)
+
+
 if __name__ == "__main__":
     unittest.main()
