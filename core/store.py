@@ -1583,30 +1583,40 @@ class Store:
         if not sha256 or not new_path:
             return None
         self._begin_write()
-        rows = self.conn.execute(
-            "SELECT id, path FROM files WHERE sha256 = ?", (sha256,)
-        ).fetchall()
-        for row in rows:
+        def eligible(row: sqlite3.Row) -> bool:
             old_path = str(row["path"] or "")
-            if not old_path or old_path == new_path:
-                continue
-            if Path(old_path).exists():
-                continue
-            if self.get_file(new_path) is not None:
-                return None  # preserve an already-indexed destination's own ID
-            dirpath, name = _split_path(new_path)
-            dir_id = self._dir_id_for_path(dirpath)
-            self.conn.execute(
-                "UPDATE file_rows SET dir_id = ?, name = ?, char_mask = ? WHERE id = ?",
-                (dir_id, name, char_mask(name), int(row["id"])),
-            )
-            self.conn.execute(
-                "UPDATE images SET path = ? WHERE file_id = ?", (new_path, int(row["id"]))
-            )
-            _set_meta(self.conn, "name_path_revision", str(int(_meta(self.conn, "name_path_revision") or 0) + 1))
-            self.end_new(new_path)
-            return int(row["id"])
-        return None
+            return bool(old_path and old_path != new_path and not Path(old_path).exists())
+
+        cursor = self.conn.execute("SELECT id, path FROM files WHERE sha256 = ?", (sha256,))
+        try:
+            if os.environ.get("AUTOFIND_STREAM_RELOCATION_ROWS", "0") == "1":
+                selected = None
+                for row in cursor:
+                    # Keep scanning metadata to preserve late SQLite errors;
+                    # once a source is chosen no further filesystem probes
+                    # are needed, exactly as with the old fetched row list.
+                    if selected is None and eligible(row):
+                        selected = row
+            else:
+                selected = next((row for row in cursor.fetchall() if eligible(row)), None)
+        finally:
+            cursor.close()
+        if selected is None:
+            return None
+        if self.get_file(new_path) is not None:
+            return None  # preserve an already-indexed destination's own ID
+        dirpath, name = _split_path(new_path)
+        dir_id = self._dir_id_for_path(dirpath)
+        self.conn.execute(
+            "UPDATE file_rows SET dir_id = ?, name = ?, char_mask = ? WHERE id = ?",
+            (dir_id, name, char_mask(name), int(selected["id"])),
+        )
+        self.conn.execute(
+            "UPDATE images SET path = ? WHERE file_id = ?", (new_path, int(selected["id"]))
+        )
+        _set_meta(self.conn, "name_path_revision", str(int(_meta(self.conn, "name_path_revision") or 0) + 1))
+        self.end_new(new_path)
+        return int(selected["id"])
 
     def doc_dates(self, file_ids: Iterable[int]) -> dict[int, str]:
         """The document-claimed date per file id, when the index knows one."""
