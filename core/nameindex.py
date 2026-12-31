@@ -1449,7 +1449,7 @@ def search_rows(store, text: str, limit: int = 50) -> list[tuple[int, float]]:
     if not needle or limit <= 0:
         return []
     mask = char_mask(needle)
-    sql = "SELECT id, name, char_mask FROM file_rows"
+    sql = "SELECT id, name FROM file_rows"
     params: tuple[int, ...] = ()
     if mask:
         # SQLite integers are signed 64-bit; bit 63 set would overflow the
@@ -1457,19 +1457,20 @@ def search_rows(store, text: str, limit: int = 50) -> list[tuple[int, float]]:
         signed = mask - (1 << 64) if mask >= (1 << 63) else mask
         sql += " WHERE (char_mask & ?) = ?"
         params = (signed, signed)
-    try:
-        rows = store.conn.execute(sql, params).fetchall()
-    except Exception:
-        return []
     tokens = needle.split()
     multi = 2 <= len(tokens) <= 6
-    candidates: list[tuple[int, str, float]] = []
-    for row in rows:
-        name = str(row[1] or "").lower()
-        score = _score(needle, name)
-        if score is not None:
-            candidates.append((int(row[0]), name, score))
-    best = {file_id: score for file_id, _, score in candidates}
+    best: dict[int, float] = {}
+    try:
+        # Only positional columns are needed; avoid sqlite3.Row wrappers and
+        # retaining every candidate row alongside its finished score.
+        cursor = store.conn.execute(sql, params)
+        cursor.row_factory = None
+        for file_id, name in cursor:
+            score = _score(needle, str(name or "").lower())
+            if score is not None:
+                best[int(file_id)] = score
+    except Exception:
+        return []
     if multi and all(len(token) >= 2 for token in tokens):
         # The full subsequence (including spaces) is not required by the
         # multi-token tier. Look beyond the basename bloom: a token may be
@@ -1488,9 +1489,12 @@ def search_rows(store, text: str, limit: int = 50) -> list[tuple[int, float]]:
             score += 6.0 * sum(token in name for token in tokens)
             score += 2.0 * sum(token in path for token in tokens)
             best[file_id] = max(score, best.get(file_id, 0.0))
-    scored = [(score, file_id) for file_id, score in best.items()]
-    scored.sort(key=lambda item: item[0], reverse=True)
-    return [(file_id, score) for score, file_id in scored[:limit]]
+    if len(best) > limit * 8:
+        import heapq
+
+        # nlargest keeps input order for equal keys, like the stable full sort.
+        return heapq.nlargest(limit, best.items(), key=lambda item: item[1])
+    return sorted(best.items(), key=lambda item: item[1], reverse=True)[:limit]
 
 
 def _paths_for(store, ids: list[int]) -> dict[int, str]:

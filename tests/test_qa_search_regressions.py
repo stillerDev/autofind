@@ -89,6 +89,30 @@ def test_cold_multi_token_name_and_path_matches(tmp_path):
         store.close()
 
 
+def test_cold_top_k_retains_stable_ties_and_multitoken_path_overrides(tmp_path):
+    store, _ = _store(tmp_path)
+    try:
+        # Distinct directories preserve duplicate basename ties; some name
+        # and path matches enter/override the candidate tier after the scan.
+        ids = []
+        for i in range(160):
+            name = "invoice.txt" if i % 2 else "invoice_project.txt"
+            path = f"C:/catalog/project/{i:03d}/{name}"
+            ids.append(store.upsert_file(path, 100, 1.0, str(i), "text"))
+        store.commit()
+
+        for query in ("invoice", "invoice project", "catalog project", "invc", "i"):
+            complete = search_rows(store, query, 500)
+            assert len(complete) > 80
+            for limit in (1, 5, 10, 20, 100):
+                assert search_rows(store, query, limit) == complete[:limit]
+        assert [file_id for file_id, _ in search_rows(store, "invoice", 5)] == ids[1:10:2]
+        # The positional read cursor must not change row_factory on Store.
+        assert store.file_by_id(ids[0])["name"] == "invoice_project.txt"
+    finally:
+        store.close()
+
+
 def test_fuzzy_worker_is_joined_when_inline_channel_raises(tmp_path):
     import threading
     import time
