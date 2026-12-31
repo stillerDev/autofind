@@ -795,7 +795,19 @@ async function startIndex(advance = false, selectedRoots = null) {
         .filter((path) => rules[path]?.enabled !== false);
     }
     if (!roots.length) throw new Error(t("minimal.emptyRoots"));
-    await postJSON("/api/index", { roots, prune: false });
+    try {
+      await postJSON("/api/index", { roots, prune: false });
+    } catch (error) {
+      // The response can be lost after the backend accepted the job, or
+      // another client can already be indexing. Observe a confirmed running
+      // job rather than enabling a duplicate submission. A previous terminal
+      // result is not proof this request succeeded.
+      const current = await api("/api/progress").catch(() => null);
+      if (!current?.running) throw error;
+      setProgress(current.position || 0, current.total || 0, current.elapsed || 0, current.status || "", true);
+      // Without a confirmed submission we cannot assume this was setup's job.
+      advance = false;
+    }
   } catch (error) {
     paint("idx-status", t("minimal.progress.error", { error: error.message }));
     setIndexBusy(false);

@@ -6,13 +6,13 @@ const vm = require("node:vm");
 const web = path.join(__dirname, "..", "web");
 const minimal = fs.readFileSync(path.join(web, "minimal-screens.js"), "utf8");
 const classic = fs.readFileSync(path.join(web, "app.js"), "utf8");
-function fixture(progress) {
+function fixture(progress, submit = async () => {}) {
   const nodes = {}, timers = [];
   let starts = 0, finished = 0, refreshed = 0, stats = 0, screens = [];
   const ctx = vm.createContext({
     $: id => nodes[id] ??= {textContent:"", style:{}, disabled:false},
     api: async url => url === "/api/status" ? {default_roots:["fixture-root"]} : url === "/api/rules" ? {roots:{}} : progress(),
-    postJSON: async () => { starts++; },
+    postJSON: async () => { starts++; await submit(); },
     setTimeout: fn => { timers.push(fn); return timers.length; },
     setInterval: fn => { timers.push(fn); return timers.length; },
     clearTimeout(){}, clearInterval(){},
@@ -88,4 +88,23 @@ test("finishing an index does not reopen launcher after the user dismissed setup
   await f.timers.shift()();
   assert.equal(f.finished(),0);
   assert.deepEqual(f.screens,[]);
+});
+
+test("an ambiguous failed start resumes monitoring the running index",async()=>{
+  let reads=0;
+  const f=fixture(()=>reads++===0 ? {running:true,position:1,total:10} : {running:false,result:{indexed:2}},async()=>{throw Error("response lost");});
+  await vm.runInContext("startIndex()",f.ctx);
+  assert.equal(f.nodes["launcher-start"].disabled,true);
+  assert.equal(f.timers.length,1);
+  await f.timers.shift()();
+  assert.equal(f.starts(),1);
+  assert.equal(f.nodes["idx-status"].textContent,"minimal.progress.done");
+});
+test("failed index submission cannot present an older terminal job as a new success",async()=>{
+  const f=fixture(()=>({running:false,result:{indexed:2}}),async()=>{throw Error("not started");});
+  await vm.runInContext("startIndex(true)",f.ctx);
+  assert.equal(f.nodes["launcher-start"].disabled,false);
+  assert.equal(f.timers.length,0);
+  assert.equal(f.nodes["idx-status"].textContent,"minimal.progress.error");
+  assert.equal(f.finished(),0);
 });
