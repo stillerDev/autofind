@@ -57,16 +57,39 @@ def recent_files(open_store, limit: int, kind_key: str, ascending: bool,
             # every older screenshot despite their still being indexed.
             store.conn.create_function("af_is_screenshot", 1, lambda name: int(looks_like_screenshot(name or "")))
             where = " WHERE f.kind = 'image' AND af_is_screenshot(f.name)"
-        fetch = limit
-        rows = store.conn.execute(
-            "SELECT f.id AS file_id, f.path, f.name, f.kind, f.size, f.mtime, "
-            "COALESCE(NULLIF(u.last_open, 0), f.indexed_at, 0) AS seen_at "
-            "FROM files f LEFT JOIN usage u ON u.file_id = f.id "
-            f"{where} "
-            f"ORDER BY seen_at {'ASC' if ascending else 'DESC'}, "
-            f"f.id {'ASC' if ascending else 'DESC'} LIMIT ?",
-            (*params, fetch),
-        ).fetchall()
+        import sqlite3
+
+        direction = "ASC" if ascending else "DESC"
+        try:
+            # seen_at is computed from two tables, so the directory/name
+            # index cannot satisfy its order. A sequential file-row scan
+            # avoids random table lookups; sort only IDs and timestamps,
+            # then project full paths/metadata for the selected rows.
+            # Keep the canonical directory join before LIMIT, so malformed
+            # orphan rows never displace valid files.
+            rows = store.conn.execute(
+                "SELECT f.id AS file_id, f.path, f.name, f.kind, f.size, f.mtime, chosen.seen_at "
+                "FROM (SELECT f.id, COALESCE(NULLIF(u.last_open, 0), f.indexed_at, 0) AS seen_at "
+                "FROM file_rows f NOT INDEXED CROSS JOIN dirs d ON d.dir_id = f.dir_id "
+                "LEFT JOIN usage u ON u.file_id = f.id "
+                f"{where} ORDER BY seen_at {direction}, f.id {direction} LIMIT ?) chosen "
+                "JOIN files f ON f.id = chosen.id "
+                f"ORDER BY chosen.seen_at {direction}, chosen.id {direction}",
+                (*params, limit),
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            # A genuinely read-only legacy index may still have the original
+            # files table instead of the compact directory representation.
+            if "no such " not in str(exc):
+                raise
+            rows = store.conn.execute(
+                "SELECT f.id AS file_id, f.path, f.name, f.kind, f.size, f.mtime, "
+                "COALESCE(NULLIF(u.last_open, 0), f.indexed_at, 0) AS seen_at "
+                "FROM files f LEFT JOIN usage u ON u.file_id = f.id "
+                f"{where} ORDER BY seen_at {direction}, f.id {direction} LIMIT ?",
+                (*params, limit),
+            ).fetchall()
+
     finally:
         store.close()
     recent = []
