@@ -1208,7 +1208,7 @@ class Store:
         # the old-chunks cleanup for them — ~5 SQL round-trips per file on a
         # fresh index, which measured as the largest single wall cost.
         self._new_paths: set[str] = set()
-        self._pending_fts_rows: list[tuple[int, str]] = []
+        self._pending_fts_rows: list[tuple[int, str | tuple[str, int, int]]] = []
         self._file_key: tuple[int, int] | None = None
         self._response_cache_nonce: str | None = None
         self._read_cache_nonce = object()
@@ -1853,11 +1853,21 @@ class Store:
         count = len(chunk_rows)
         chunk_ids = list(range(last_id - count + 1, last_id + 1))
         if not self.sealed:
-            fts_rows = [
-                (chunk_id, cjk_bigrams(document[int(start):int(end)]))
-                for chunk_id, (start, end) in zip(chunk_ids, spans)
-            ]
-            self._pending_fts_rows.extend(fts_rows)
+            if count > FTS_WRITE_BATCH_ROWS:
+                # This document flushes immediately. Keep only offsets into its
+                # immutable text until SQLite requests each posting, rather than
+                # another document-sized list of transformed strings. Descriptors
+                # survive a failed flush exactly like eager pending rows.
+                self._pending_fts_rows.extend(
+                    (chunk_id, (document, int(start), int(end)))
+                    for chunk_id, (start, end) in zip(chunk_ids, spans)
+                )
+            else:
+                fts_rows = [
+                    (chunk_id, cjk_bigrams(document[int(start):int(end)]))
+                    for chunk_id, (start, end) in zip(chunk_ids, spans)
+                ]
+                self._pending_fts_rows.extend(fts_rows)
             if len(self._pending_fts_rows) >= FTS_WRITE_BATCH_ROWS:
                 self._flush_pending_fts()
         if vectors is not None:
@@ -2030,10 +2040,16 @@ class Store:
         if not self._pending_fts_rows:
             return
         rows = self._pending_fts_rows
+        # Do not consume the retained pending list. On SQL failure the savepoint
+        # rolls back postings, and the same descriptors can be attempted again.
+        sql_rows = rows if all(isinstance(part, str) for _, part in rows) else (
+            (rowid, part if isinstance(part, str) else cjk_bigrams(part[0][part[1]:part[2]]))
+            for rowid, part in rows
+        )
         self.conn.execute("SAVEPOINT autofind_pending_fts")
         try:
             self.conn.executemany(
-                "INSERT INTO chunks_fts(rowid, text) VALUES(?,?)", rows
+                "INSERT INTO chunks_fts(rowid, text) VALUES(?,?)", sql_rows
             )
             self.conn.execute("RELEASE autofind_pending_fts")
         except BaseException:
