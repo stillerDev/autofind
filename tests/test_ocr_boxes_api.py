@@ -14,6 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from core import api
+from core.config import IndexConfig
 from core.embed import HashingEmbedder
 from core.store import Store
 
@@ -41,6 +42,7 @@ class OcrBoxesLookupTests(unittest.TestCase):
                 store.close()
 
             handler = object.__new__(api.Handler)
+            handler.config = IndexConfig(home=Path(tmp))
             captured: dict = {}
             handler._json = lambda payload: captured.update(payload)
             handler._error = lambda message, status=400: captured.update(

@@ -2368,7 +2368,7 @@ class Handler(BaseHTTPRequestHandler):
         from .image_service import ocr_boxes
 
         self._json(ocr_boxes(
-            self._store, file_id, (query.get("q") or [""])[0].lower(),
+            self._store, file_id, (query.get("q") or [""])[0].lower(), self.config,
         ))
 
     def _thumb(self, query: dict) -> None:
@@ -2387,7 +2387,7 @@ class Handler(BaseHTTPRequestHandler):
 
         limit = _int_param(query, "limit", 60, 1, 200)
         offset = _int_param(query, "offset", 0, 0)
-        self._json(image_page(self._store, limit, offset, _thumb_url))
+        self._json(image_page(self._store, limit, offset, _thumb_url, self.config))
 
     def _similar(self, query: dict) -> None:
         file_id = _int_param(query, "id", 0, 0)

@@ -6,6 +6,7 @@ import threading
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
+import pytest
 from PIL import Image
 
 from core import api, image_service, vault
@@ -173,3 +174,146 @@ def test_native_and_hover_limits_and_cached_fast_path(tmp_path):
     assert image_service.thumbnail(reader, g, cfg) is None
     p.unlink()
     assert image_service.thumbnail(reader, f, cfg, preview=True) == cached.getvalue()
+
+def test_privacy_and_vault_policy_cover_all_ocr_preview_routes(tmp_path, monkeypatch):
+    cfg = IndexConfig(home=tmp_path / "home")
+    cfg.ensure_home()
+    embedder = HashingEmbedder()
+    plain = tmp_path / "plain.png"
+    secret = tmp_path / "passwords" / "hidden.png"
+    secret.parent.mkdir()
+    for path in (plain, secret):
+        Image.new("RGB", (10, 10)).save(path)
+    box = json.dumps([{"text": "ocr-content", "x": 1, "y": 2, "w": 3, "h": 4}])
+    with Store(cfg.db_path, embedder.name, embedder.dim) as store:
+        public_id = add(store, plain, "image")
+        private_id = add(store, secret, "image")
+        for path, file_id in ((plain, public_id), (secret, private_id)):
+            stamp = path.stat()
+            digest = hashlib.sha256(path.read_bytes()).digest()
+            store.upsert_image(str(path), file_id, digest, 10, 10, stamp.st_size,
+                               stamp.st_mtime, b"thumb", "ocr-content", "test",
+                               None, ocr_boxes=box)
+
+    server, base = api.start_server(cfg.db_path, cfg, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def request(path):
+        with urlopen(base + path, timeout=10) as response:
+            return json.loads(response.read())
+
+    try:
+        # An image indexed before privacy was enabled must not leak via the
+        # gallery/boxes endpoints while its ordinary preview hides content.
+        assert request(f"api/preview?id={private_id}")["preview_reason"] == "privacy"
+        gallery = {row["file_id"]: row for row in request("api/images")["images"]}
+        assert gallery[public_id]["ocr"] == "ocr-content"
+        assert gallery[private_id]["ocr"] == ""
+        assert request(f"api/ocr-boxes?id={private_id}")["boxes"] == []
+        assert request(f"api/ocr-boxes?id={public_id}")["boxes"][0]["text"] == "ocr-content"
+        cfg.privacy = False
+        gallery = {row["file_id"]: row for row in request("api/images")["images"]}
+        assert gallery[private_id]["ocr"] == "ocr-content"
+        assert request(f"api/ocr-boxes?id={private_id}")["boxes"][0]["text"] == "ocr-content"
+        cfg.privacy = True
+    finally:
+        server.server_close()
+        thread.join(5)
+
+    # Simulate previously encrypted fields with unavailable key. Metadata
+    # should stay usable; locked OCR data must never crash the whole gallery.
+    key = vault.Vault(b"X" * 32)
+    with Store(cfg.db_path, embedder.name, embedder.dim) as store:
+        store.conn.execute(
+            "UPDATE images SET ocr_text=?, ocr_boxes=? WHERE file_id=?",
+            (key.seal(b"ocr-content"), key.seal(box.encode()), public_id),
+        )
+        store.commit()
+
+    def reader():
+        return Store(cfg.db_path, embedder.name, embedder.dim, readonly=True)
+
+    monkeypatch.setattr(vault, "current", lambda: None)
+    gallery = image_service.image_page(reader, 10, 0, str, cfg)
+    assert all(row["ocr"] == "" for row in gallery["images"])
+    assert image_service.ocr_boxes(reader, public_id, "", cfg)["boxes"] == []
+
+
+def test_thumbnail_fallback_rechecks_privacy_after_raw_decode(tmp_path, monkeypatch):
+    cfg = IndexConfig(home=tmp_path / "home", privacy=False)
+    cfg.ensure_home()
+    embedder = HashingEmbedder()
+    path = tmp_path / "passwords" / "private.png"
+    path.parent.mkdir()
+    Image.new("RGB", (10, 10)).save(path)
+    with Store(cfg.db_path, embedder.name, embedder.dim) as store:
+        file_id = add(store, path, "image")
+        stamp = path.stat()
+        store.upsert_image(str(path), file_id, hashlib.sha256(path.read_bytes()).digest(),
+                           10, 10, stamp.st_size, stamp.st_mtime, b"old-thumbnail",
+                           None, None, None)
+
+    def toggle_privacy(*args):
+        cfg.privacy = True
+        return None  # raw decode was correctly rejected by the new setting
+
+    monkeypatch.setattr(image_service, "_raw_image", toggle_privacy)
+    assert image_service.thumbnail(
+        lambda: Store(cfg.db_path, embedder.name, embedder.dim, readonly=True),
+        file_id, cfg, preview=True,
+    ) is None
+
+
+def test_ocr_boxes_malformed_legacy_shape_is_ignored(tmp_path):
+    cfg = IndexConfig(home=tmp_path / "home")
+    cfg.ensure_home()
+    embedder = HashingEmbedder()
+    path = tmp_path / "plain.png"
+    Image.new("RGB", (10, 10)).save(path)
+    with Store(cfg.db_path, embedder.name, embedder.dim) as store:
+        file_id = add(store, path, "image")
+        stamp = path.stat()
+        store.upsert_image(str(path), file_id, hashlib.sha256(path.read_bytes()).digest(),
+                           10, 10, stamp.st_size, stamp.st_mtime, b"thumb",
+                           None, None, None, ocr_boxes=json.dumps({"unexpected": "shape"}))
+    assert image_service.ocr_boxes(
+        lambda: Store(cfg.db_path, embedder.name, embedder.dim, readonly=True), file_id,
+        "anything",
+    )["boxes"] == []
+
+@pytest.mark.parametrize("preview", [False, True])
+def test_thumbnail_never_falls_back_to_replaced_row(tmp_path, monkeypatch, preview):
+    cfg = IndexConfig(home=tmp_path / "home")
+    cfg.ensure_home()
+    embedder = HashingEmbedder()
+    path = tmp_path / "plain.png"
+    Image.new("RGB", (10, 10)).save(path)
+    with Store(cfg.db_path, embedder.name, embedder.dim) as store:
+        file_id = add(store, path, "image")
+        stamp = path.stat()
+        store.upsert_image(str(path), file_id, hashlib.sha256(path.read_bytes()).digest(),
+                           10, 10, stamp.st_size, stamp.st_mtime, b"old-thumbnail",
+                           None, None, None)
+
+    def replace_row():
+        Image.new("RGB", (20, 20)).save(path)
+        with Store(cfg.db_path, embedder.name, embedder.dim) as writer:
+            assert add(writer, path, "image") == file_id
+
+    if preview:
+        def interleaved_raw(*_):
+            replace_row()
+            return None
+        monkeypatch.setattr(image_service, "_raw_image", interleaved_raw)
+    else:
+        original = Store.thumb
+        def interleaved_cache(store, ident):
+            value = original(store, ident)
+            replace_row()
+            return value
+        monkeypatch.setattr(Store, "thumb", interleaved_cache)
+    assert image_service.thumbnail(
+        lambda: Store(cfg.db_path, embedder.name, embedder.dim, readonly=True),
+        file_id, cfg, preview=preview,
+    ) is None

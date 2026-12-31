@@ -40,6 +40,13 @@ def _sealed(store) -> bool:
         return True
 
 
+def _same_generation(store, row) -> bool:
+    current = store.file_by_id(int(row["id"]))
+    return current is not None and all(
+        current[key] == row[key] for key in ("path", "sha256", "size", "mtime", "kind")
+    )
+
+
 def _verified_raw(store, row, config, byte_limit: int) -> bytes | None:
     """Only a local regular file at the indexed path with exact indexed bytes."""
     if _sealed(store) or _blocked(row["path"], config):
@@ -72,8 +79,7 @@ def _verified_raw(store, row, config, byte_limit: int) -> bytes | None:
             return None
         # A concurrent index replacement/seal/privacy change cannot authorize
         # the previous file generation. No raw bytes survive the request.
-        current = store.file_by_id(int(row["id"]))
-        if current is None or any(current[k] != row[k] for k in ("path", "sha256", "size", "mtime", "kind")):
+        if not _same_generation(store, row):
             return None
         if _sealed(store) or _blocked(path, config):
             return None
@@ -105,8 +111,7 @@ def _raw_image(store, row, config, edge: int) -> bytes | None:
             finally:
                 rgba.close()
                 image.close()
-        current = store.file_by_id(int(row["id"]))
-        if current is None or any(current[k] != row[k] for k in ("path", "sha256", "size", "mtime", "kind")):
+        if not _same_generation(store, row):
             return None
         if _sealed(store) or _blocked(row["path"], config):
             return None
@@ -127,17 +132,29 @@ def thumbnail(open_store, file_id: int, config=None, *, preview: bool = False, n
             cached = store.thumb(file_id)
         except vault_mod.VaultError:
             return None
+        # Cached reads stay on the fast path (no raw decoding). Recheck the
+        # row once because a concurrent writer may replace this file ID
+        # between the metadata lookup and the cached thumbnail lookup.
         if cached and not (preview or native):
-            return cached
-        if _sealed(store):
-            return cached
-        edge = PREVIEW_EDGE if preview else min(PREVIEW_EDGE, max(1, int(config.thumb_size if config else 320)))
-        return _raw_image(store, row, config, edge) or cached
+            return cached if _same_generation(store, row) and not _blocked(row["path"], config) else None
+        sealed = _sealed(store)
+        if sealed:
+            data = cached
+        else:
+            edge = PREVIEW_EDGE if preview else min(PREVIEW_EDGE, max(1, int(config.thumb_size if config else 320)))
+            data = _raw_image(store, row, config, edge) or cached
+        # A refused raw decode must not turn into a bypass via the cached
+        # fallback when a privacy/index/sealing change occurred during hover.
+        if not data or _blocked(row["path"], config) or not _same_generation(store, row):
+            return None
+        if not sealed and _sealed(store):
+            return None
+        return data
     finally:
         store.close()
 
 
-def image_page(open_store, limit: int, offset: int, thumb_url) -> dict:
+def image_page(open_store, limit: int, offset: int, thumb_url, config=None) -> dict:
     store = open_store()
     try:
         rows = store.image_rows(limit, offset)
@@ -150,7 +167,7 @@ def image_page(open_store, limit: int, offset: int, thumb_url) -> dict:
                     "width": row["width"],
                     "height": row["height"],
                     "thumb": thumb_url(row["file_id"]),
-                    "ocr": _ocr_preview(store._unseal_text(row["ocr_text"])),
+                    "ocr": _visible_ocr_preview(store, row, config),
                 }
                 for row in rows
                 if row["file_id"] is not None
@@ -158,6 +175,17 @@ def image_page(open_store, limit: int, offset: int, thumb_url) -> dict:
         }
     finally:
         store.close()
+
+
+def _visible_ocr_preview(store, row, config) -> str:
+    if _blocked(row["path"], config):
+        return ""
+    try:
+        return _ocr_preview(store._unseal_text(row["ocr_text"]))
+    except vault_mod.VaultError:
+        # Keep metadata for other images available even when one OCR field is
+        # sealed and unreadable.
+        return ""
 
 
 def _ocr_preview(value) -> str:
@@ -168,25 +196,33 @@ def _ocr_preview(value) -> str:
     return str(value)[:180]
 
 
-def ocr_boxes(open_store, file_id: int, query: str) -> dict:
+def ocr_boxes(open_store, file_id: int, query: str, config=None) -> dict:
     import json
 
     store = open_store()
     try:
         row = store.conn.execute(
-            "SELECT i.ocr_boxes, i.width, i.height FROM images i WHERE i.file_id = ?",
+            "SELECT i.ocr_boxes, i.width, i.height, coalesce(f.path, i.path) AS path "
+            "FROM images i LEFT JOIN files f ON f.id=i.file_id WHERE i.file_id = ?",
             (file_id,),
         ).fetchone()
         if not row:
             return {"boxes": [], "width": 0, "height": 0}
-        if not row["ocr_boxes"]:
-            return {"boxes": [], "width": row["width"], "height": row["height"]}
+        empty = {"boxes": [], "width": row["width"], "height": row["height"]}
+        if not row["ocr_boxes"] or _blocked(row["path"], config):
+            return empty
         try:
             boxes = json.loads(store._unseal_text(row["ocr_boxes"]))
-        except (ValueError, TypeError):
-            return {"boxes": [], "width": row["width"], "height": row["height"]}
+        except (ValueError, TypeError, vault_mod.VaultError):
+            return empty
+        if not isinstance(boxes, list):
+            return empty
+        boxes = [
+            box for box in boxes
+            if isinstance(box, dict) and isinstance(box.get("text"), str)
+        ]
         matching = [
-            box for box in boxes if query and query in box.get("text", "").lower()
+            box for box in boxes if query and query in box["text"].lower()
         ]
         return {
             "boxes": matching if query else boxes,
