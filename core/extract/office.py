@@ -20,6 +20,7 @@ import codecs
 import os
 import re
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -387,6 +388,33 @@ _RTF_CONTROL = re.compile(r"\\[a-zA-Z]+-?\d* ?")
 _RTF_HEX = re.compile(r"\\'([0-9a-fA-F]{2})")
 
 
+_RTF_SUB_MIN_CHARS = 2 * 1024 * 1024
+_RTF_SUB_TILE = 512 * 1024
+_RTF_SPACE = re.compile(r"[ \t]+")
+
+
+def _rtf_sub(pattern: re.Pattern[str], replacement: str | Callable[[re.Match[str]], str], text: str) -> str:
+    """Use C regex substitutions in independent newline-bounded slices.
+
+    Control words, hex escapes and horizontal whitespace cannot cross LF.
+    Partitioning only at LF preserves the exact matches and replacement
+    ordering, while avoiding a document-sized list of regex result pieces.
+    The destination pattern *can* cross LF and always uses the legacy path.
+    A long single-line document also keeps its original whole-stream path.
+    """
+    if (len(text) < _RTF_SUB_MIN_CHARS
+            or pattern not in (_RTF_HEX, _RTF_CONTROL, _RTF_SPACE)):
+        return pattern.sub(replacement, text)
+    chunks: list[str] = []
+    start = 0
+    while start < len(text):
+        boundary = text.find("\n", start + _RTF_SUB_TILE)
+        end = len(text) if boundary < 0 else boundary + 1
+        chunks.append(pattern.sub(replacement, text[start:end]))
+        start = end
+    return "".join(chunks)
+
+
 def extract_rtf(path: str | Path) -> str:
     """RTF is plain markup: drop destinations, control words and braces.
 
@@ -407,11 +435,11 @@ def extract_rtf(path: str | Path) -> str:
         except LookupError:
             pass
     codec = f"cp{codepage}"
-    raw = _RTF_SKIP.sub(" ", raw)
-    raw = _RTF_HEX.sub(
-        lambda m: bytes([int(m.group(1), 16)]).decode(codec, errors="replace"), raw
+    raw = _rtf_sub(_RTF_SKIP, " ", raw)
+    raw = _rtf_sub(
+        _RTF_HEX, lambda m: bytes([int(m.group(1), 16)]).decode(codec, errors="replace"), raw
     )
-    raw = _RTF_CONTROL.sub(" ", raw)
+    raw = _rtf_sub(_RTF_CONTROL, " ", raw)
     raw = raw.replace("\\{", "{").replace("\\}", "}").replace("\\\\", "\\")
     raw = raw.replace("{", " ").replace("}", " ")
-    return re.sub(r"[ \t]+", " ", raw).strip()
+    return _rtf_sub(_RTF_SPACE, " ", raw).strip()
