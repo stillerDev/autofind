@@ -5,6 +5,7 @@
 
 let capturingHotkey = false;
 let progressTimer = 0;
+let screenRevision = 0;
 
 // Progress is sampled often enough to look live without hammering the API,
 // and the finished panel stays long enough to read the final count.
@@ -17,6 +18,7 @@ function anyScreenOpen() {
 }
 
 function hideScreens(resume = true) {
+  screenRevision += 1;
   $("settings-screen").hidden = true;
   $("launcher-screen").hidden = true;
   $("setup-screen").hidden = true;
@@ -878,24 +880,28 @@ async function startIndex(advance = false, selectedRoots = null) {
 $("launcher-start").addEventListener("click", () => startIndex());
 
 $("settings-save-reindex").addEventListener("click", async () => {
+  const revision = screenRevision;
   try {
     await savePending();
   } catch (error) {
     screenNote(t("minimal.note.notSaved", { error: error.message }));
     return;
   }
-  hideScreens();
+  // Another screen may have opened while the save was in flight.
+  if (revision === screenRevision) hideScreens();
   startIndex();
 });
 
 $("settings-save").addEventListener("click", async () => {
+  const revision = screenRevision;
   try {
     await savePending();
   } catch (error) {
     screenNote(t("minimal.note.notSaved", { error: error.message }));
     return;
   }
-  hideScreens();
+  // Another screen may have opened while the save was in flight.
+  if (revision === screenRevision) hideScreens();
 });
 
 syncThemeControls();
