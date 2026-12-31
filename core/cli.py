@@ -106,9 +106,40 @@ def _default_backup_dir() -> Path:
     return default_backup_dir()
 
 
-def main(argv: list[str] | None = None) -> int:
-    _force_utf8()
-    parser = argparse.ArgumentParser(
+def _add_search_arguments(sub) -> None:
+    search_cmd = sub.add_parser("search", help="hybrid search over the index")
+    search_cmd.add_argument("query", nargs="+", help="search query")
+    search_cmd.add_argument("-n", "--limit", type=int, default=10)
+    search_cmd.add_argument("--offset", type=int, default=0)
+    search_cmd.add_argument("--candidates", type=int, default=50)
+    search_cmd.add_argument("--kind", default=None, help="text|code|pdf|docx|image")
+    search_cmd.add_argument("--sort", default=None, choices=["best", "newest", "oldest", "largest", "name"])
+    search_cmd.add_argument("--files", action="store_true", help="collapse results to one row per file")
+    search_cmd.add_argument("--json", action="store_true", help="machine readable output")
+    # One-shot CLI searches must start fast: the static pack spends ~0.4 s
+    # parsing a 17 MB tokenizer on every process launch. The desktop/server
+    # path keeps `auto` (static-e5) and pays that cost once. `--embedder auto`
+    # restores the higher-quality text engine here when speed is not the point.
+    search_cmd.add_argument("--embedder", default="hashing", choices=["auto", "e5", "static", "hashing"])
+    search_cmd.add_argument("--local", action="store_true",
+                            help="search this process even when the app server is running")
+
+
+class _SearchParser(argparse.ArgumentParser):
+    """Probe the common command silently; canonical parser owns all errors."""
+
+    def error(self, message):
+        raise argparse.ArgumentError(None, message)
+
+    def print_help(self, file=None):
+        # argparse help actions can also be abbreviated. Let the full parser
+        # print the canonical help once, rather than duplicate or truncate it.
+        raise argparse.ArgumentError(None, "help requested")
+
+
+def _build_cli_parser(*, search_only: bool = False) -> argparse.ArgumentParser:
+    parser_class = _SearchParser if search_only else argparse.ArgumentParser
+    parser = parser_class(
         prog="autofind", description="Local search over files and screenshots. Nothing leaves the machine."
     )
     parser.add_argument("--db", type=Path, help="path to index.db (default: <AUTOFIND_HOME>/index.db)")
@@ -119,6 +150,10 @@ def main(argv: list[str] | None = None) -> int:
         help="how chunk vectors are stored and searched (default: pack)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    if search_only:
+        _add_search_arguments(sub)
+        return parser
 
     index_cmd = sub.add_parser("index", help="scan folders and build the index")
     index_cmd.add_argument("roots", nargs="+", type=Path, help="folders or files to index")
@@ -162,22 +197,7 @@ def main(argv: list[str] | None = None) -> int:
                          help="pin one model when reading, e.g. korean, arabic, cyrillic")
     ocr_cmd.add_argument("--json", action="store_true")
 
-    search_cmd = sub.add_parser("search", help="hybrid search over the index")
-    search_cmd.add_argument("query", nargs="+", help="search query")
-    search_cmd.add_argument("-n", "--limit", type=int, default=10)
-    search_cmd.add_argument("--offset", type=int, default=0)
-    search_cmd.add_argument("--candidates", type=int, default=50)
-    search_cmd.add_argument("--kind", default=None, help="text|code|pdf|docx|image")
-    search_cmd.add_argument("--sort", default=None, choices=["best", "newest", "oldest", "largest", "name"])
-    search_cmd.add_argument("--files", action="store_true", help="collapse results to one row per file")
-    search_cmd.add_argument("--json", action="store_true", help="machine readable output")
-    # One-shot CLI searches must start fast: the static pack spends ~0.4 s
-    # parsing a 17 MB tokenizer on every process launch. The desktop/server
-    # path keeps `auto` (static-e5) and pays that cost once. `--embedder auto`
-    # restores the higher-quality text engine here when speed is not the point.
-    search_cmd.add_argument("--embedder", default="hashing", choices=["auto", "e5", "static", "hashing"])
-    search_cmd.add_argument("--local", action="store_true",
-                            help="search this process even when the app server is running")
+    _add_search_arguments(sub)
 
     serve_cmd = sub.add_parser("serve", help="start the local web UI in a browser")
     _add_serve_arguments(serve_cmd, include_backend_overrides=False)
@@ -381,7 +401,25 @@ def main(argv: list[str] | None = None) -> int:
     connect_cmd.add_argument("--write", action="store_true", help="actually edit the files")
     connect_cmd.add_argument("--json", action="store_true")
 
-    args = parser.parse_args(argv)
+    return parser
+
+
+def _parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    # A successful search parse needs only its own subparser. Keep canonical
+    # help/abbreviations and errors exactly as before, including other
+    # commands whose argument happens to contain the word "search".
+    if "search" in arguments:
+        try:
+            return _build_cli_parser(search_only=True).parse_args(arguments)
+        except argparse.ArgumentError:
+            pass
+    return _build_cli_parser().parse_args(arguments)
+
+
+def main(argv: list[str] | None = None) -> int:
+    _force_utf8()
+    args = _parse_cli_args(argv)
     from .config import IndexConfig
 
     config = IndexConfig()
