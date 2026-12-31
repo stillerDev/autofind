@@ -1505,11 +1505,15 @@ function wire() {
       }
       return;
     }
-    if (!(event.ctrlKey && event.shiftKey && /^[1-9]$/.test(event.key))) return;
+    // Shift transforms number-row event.key into punctuation on many layouts
+    // (e.g. "!" rather than "1"). Use the physical digit, with a key fallback.
+    const digit = /^Digit([1-9])$/.exec(event.code || "")?.[1]
+      || (/^[1-9]$/.test(event.key) ? event.key : "");
+    if (!(event.ctrlKey && event.shiftKey && digit)) return;
     event.preventDefault();
     try {
       const data = await api("/api/saved");
-      const item = (data.saved || [])[Number(event.key) - 1];
+      const item = (data.saved || [])[Number(digit) - 1];
       if (!item) return;
       $("q").value = item.query;
       runSearch();

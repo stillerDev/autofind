@@ -13,7 +13,7 @@ function fixture(clipboard){
   const added=source.lastIndexOf("async function copyText(",a);
   vm.runInContext(source.slice(added>=0?added:a,source.indexOf("/*",a)),ctx);
   const b=source.indexOf('document.addEventListener("keydown", async (event) =>',source.indexOf("// Ctrl+Shift+1..9"));
-  const c=source.indexOf('if (!(event.ctrlKey && event.shiftKey && /^[1-9]$',b);
+  const c=source.indexOf("const digit =",b);
   vm.runInContext(source.slice(b,c)+"});",ctx);
   return {ctx,messages,events};
 }
