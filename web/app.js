@@ -1389,11 +1389,13 @@ function togglePick(id, checked) {
   updateBulkBar();
 }
 
-function copyText(text) {
-  navigator.clipboard?.writeText(text).then(
-    () => toast(t("copied")),
-    () => toast(t("toast.failed", { error: "clipboard" })),
-  );
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(t("copied"));
+  } catch (error) {
+    toast(t("toast.failed", { error: "clipboard" }));
+  }
 }
 
 /* ---------------------------------------------------------- event wiring */
@@ -1487,9 +1489,9 @@ function wire() {
   document.addEventListener("keydown", async (event) => {
     if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === "c") {
       const hit = selectedHit && selectedHit();
-      if (hit && navigator.clipboard) {
+      if (hit) {
         event.preventDefault();
-        try { await navigator.clipboard.writeText(hit.path); } catch (error) {}
+        await copyText(hit.path);
       }
       return;
     }

@@ -40,7 +40,7 @@ test("within filter follows selected file ID when its visible index changes",()=
 test("keyboard bulk pick updates the actual checkbox, not only its CSS class",()=>{
   const checkbox={checked:false}, card={classList:{toggle(){}},querySelector:()=>checkbox};
   const ctx=vm.createContext({state:{picked:new Set()},document:{querySelectorAll:()=>[card]},updateBulkBar(){}});
-  vm.runInContext(source.slice(source.indexOf("function togglePick("),source.indexOf("function copyText(")),ctx);
+  vm.runInContext(source.slice(source.indexOf("function togglePick("),source.indexOf("async function copyText(")),ctx);
   vm.runInContext("togglePick(7,true)",ctx);
   assert.equal(checkbox.checked,true);
   vm.runInContext("togglePick(7,false)",ctx);
