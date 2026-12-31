@@ -3610,6 +3610,32 @@ class Store:
         # opened without the extension (or with a vec table of another width).
         return image_vector_ops.search_blob_vectors(self.conn, query_vector, limit)
 
+    def _stream_chunk_snippets(self, rows: Iterable[sqlite3.Row], out: dict[int, dict]) -> None:
+        """Fill existing result rows without retaining every document BLOB."""
+        grouped: dict[bytes | str, list[sqlite3.Row]] = {}
+        for row in rows:
+            digest = row["text_hash"]
+            if not digest:
+                continue
+            grouped.setdefault(digest, []).append(row)
+        wanted = list(grouped)
+        for start in range(0, len(wanted), 200):
+            block = wanted[start:start + 200]
+            cursor = self.conn.execute(
+                "SELECT hash,raw_len,block_size,offsets,data FROM file_texts "
+                f"WHERE hash IN ({','.join('?' * len(block))})", block,
+            )
+            try:
+                for stored in cursor:
+                    for row in grouped.get(stored["hash"], []):
+                        lo = int(row["start"])
+                        hi = lo + int(row["len"])
+                        out[int(row["id"])]["text"] = _row_slice(stored, lo, hi)
+            finally:
+                # In particular, a missing vault key must not retain an
+                # unfinished read cursor and hold a WAL snapshot open.
+                cursor.close()
+
     def chunk_rows(
         self, ids: Iterable[int], *, include_text: bool = True, first_per_file: bool = False,
     ) -> dict[int, dict]:
@@ -3657,7 +3683,8 @@ class Store:
                     if row is not None and row["file_id"] not in seen:
                         seen.add(row["file_id"])
                         rows.append(row)
-        texts = self.text_rows({row["text_hash"] for row in rows}) if include_text else {}
+        stream_text = include_text and os.environ.get("AUTOFIND_STREAM_CHUNK_SNIPPETS", "0") == "1"
+        texts = self.text_rows({row["text_hash"] for row in rows}) if include_text and not stream_text else {}
         out: dict[int, dict] = {}
         for row in rows:
             stored = texts.get(row["text_hash"] or "")
@@ -3675,6 +3702,8 @@ class Store:
                 out[int(row["id"])]["text"] = (
                     _row_slice(stored, start, start + int(row["len"])) if stored else ""
                 )
+        if stream_text:
+            self._stream_chunk_snippets(rows, out)
         return out
 
     # ------------------------------------------------------- fuzzy / listing
