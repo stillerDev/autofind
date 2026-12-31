@@ -207,29 +207,44 @@ function paintCustomChips() {
 /* ------------------------------------------------------------ dups drawer */
 
 function setDups(open) {
-  $("dups-drawer").classList.toggle("open", Boolean(open));
-  $("dups-drawer").setAttribute("aria-hidden", String(!open));
+  const drawer = $("dups-drawer");
+  const wasOpen = drawer.classList.contains("open");
+  drawer.classList.toggle("open", Boolean(open));
+  drawer.setAttribute("aria-hidden", String(!open));
   $("scrim").classList.toggle("show", Boolean(open) && !$("panel").classList.contains("open"));
   updateActionButtons();
-  if (!open && state.dupStream) {
-    state.dupStream.abort();
+  if (!open) {
+    state.dupStream?.abort();
     state.dupStream = null;
     $("dups-progress").hidden = true;
   }
-  if (open) loadDuplicates(state.dupMode);
+  if (open) {
+    // The backend owns the fingerprinted cache. Do not retain old groups from
+    // a previous drawer visit after files may have been indexed or changed.
+    if (!wasOpen) state.dupCache = {};
+    loadDuplicates(state.dupMode);
+  }
+}
+
+function paintDupMode() {
+  document.querySelectorAll(".dup-mode").forEach((button) => {
+    button.classList.toggle("active", button.dataset.dupMode === state.dupMode);
+  });
 }
 
 async function loadDuplicates(mode, force) {
-  // A mode switch must stop the old stream: it otherwise keeps writing the
-  // shared progress bar and can render stale groups over the new mode.
-  if (state.dupStream) {
-    state.dupStream.abort();
-    state.dupStream = null;
-  }
+  // Abort is only a request to stop I/O: already buffered chunks can still
+  // resolve. The controller identity is also checked after every await.
+  state.dupStream?.abort();
+  state.dupStream = null;
+  $("dups-progress").hidden = true;
+  paintDupMode();
   if (!force && state.dupCache[mode]) {
     renderDuplicates(state.dupCache[mode]);
     return;
   }
+  $("dups-body").innerHTML = "";
+  updateActionButtons();
   const fill = $("dups-progress-fill");
   const label = $("dups-progress-label");
   $("dups-progress").hidden = false;
@@ -237,40 +252,53 @@ async function loadDuplicates(mode, force) {
   label.textContent = t("dups.scanning", { percent: 0 });
   const controller = new AbortController();
   state.dupStream = controller;
+  const current = () => state.dupStream === controller && !controller.signal.aborted;
+  let terminal = false;
+  const consume = (line) => {
+    if (!current() || terminal || !line.trim()) return;
+    const event = JSON.parse(line);
+    if (event.type === "progress" && event.total) {
+      fill.style.width = Math.round((event.done / event.total) * 100) + "%";
+      label.textContent = event.done + "/" + event.total;
+    } else if (event.type === "done") {
+      terminal = true;
+      state.dupCache[mode] = event.groups || [];
+      renderDuplicates(event.groups || []);
+      $("dups-progress").hidden = true;
+    } else if (event.type === "error") {
+      terminal = true;
+      label.textContent = event.error || t("dups.incomplete");
+    }
+  };
   try {
-    const response = await fetch(tokenUrl(`/api/duplicates/stream?mode=${encodeURIComponent(mode)}`), {
+    const response = await fetch(tokenUrl("/api/duplicates/stream?mode=" + encodeURIComponent(mode)), {
       headers: { Accept: "application/x-ndjson" },
       signal: controller.signal,
     });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!current()) return;
+    if (!response.ok) throw new Error("HTTP " + response.status);
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) break;
+      if (!current()) return;
+      if (done) {
+        consume(buffer + decoder.decode());
+        break;
+      }
       buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
+      const lines = buffer.split("\\n");
       buffer = lines.pop() || "";
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        const event = JSON.parse(line);
-        if (event.type === "progress" && event.total) {
-          fill.style.width = `${Math.round((event.done / event.total) * 100)}%`;
-          label.textContent = `${event.done}/${event.total}`;
-        } else if (event.type === "done") {
-          state.dupCache[event.mode || mode] = event.groups || [];
-          renderDuplicates(event.groups || []);
-          $("dups-progress").hidden = true;
-        } else if (event.type === "error") {
-          label.textContent = event.error;
-        }
+      for (const line of lines) consume(line);
+      if (terminal) {
+        try { await reader.cancel(); } catch (error) { /* closed stream */ }
+        break;
       }
     }
+    if (current() && !terminal) label.textContent = t("dups.incomplete");
   } catch (error) {
-    if (!controller.signal.aborted) {
-      label.textContent = error.message;
-    }
+    if (current()) label.textContent = error.message;
   } finally {
     if (state.dupStream === controller) state.dupStream = null;
   }
@@ -310,9 +338,8 @@ function renderDuplicates(groups) {
         </div>`;
     }).join("")
     : `<p class="panel-note">${esc(t("panel.noDuplicates"))}</p>`;
-  document.querySelectorAll(".dup-mode").forEach((button) => {
-    button.classList.toggle("active", button.dataset.dupMode === state.dupMode);
-  });
+  paintDupMode();
+  updateActionButtons();
 }
 
 function selectedDups() {
