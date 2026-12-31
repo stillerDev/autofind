@@ -1928,11 +1928,7 @@ def similar_images(store: Store, visual, file_id: int, limit: int = 12) -> list[
 
     source_phash = int(source["phash"] or 0)
     if source_phash:
-        phashes = _image_phashes(store)
-        for index, image_id in enumerate(id_list):
-            other = phashes.get(image_id, 0)
-            if other and hamming(other, source_phash) <= SIMILAR_MAX_HAMMING:
-                similar[index] = True
+        similar |= np.isin(ids, _similar_phash_ids(store, source_phash))
     similar[position] = False
 
     candidates = np.nonzero(similar)[0]
@@ -1962,9 +1958,25 @@ def similar_images(store: Store, visual, file_id: int, limit: int = 12) -> list[
     return hits
 
 
-def _image_phashes(store: Store) -> dict[int, int]:
-    rows = store.conn.execute("SELECT id, phash FROM images").fetchall()
-    return {int(row["id"]): int(row["phash"] or 0) for row in rows}
+def _similar_phash_ids(store: Store, source: int) -> list[int]:
+    """Exact Hamming nominations without constructing a dictionary of every image."""
+    sql = "SELECT id, phash FROM images WHERE phash IS NOT NULL"
+    params: list[int] = []
+    if 0 < source < (1 << 63) and SIMILAR_MAX_HAMMING < 9:
+        # Nine disjoint seven-bit blocks cover the 63-bit stored dHash. If
+        # at most eight bits differ, at least one block must match exactly.
+        # SQL only rejects impossible positive integers; legacy negative,
+        # real/text/blob values retain the original Python int/XOR behavior.
+        clauses = []
+        for shift in range(0, 63, 7):
+            mask = 127 << shift
+            clauses.append("(phash & ?) = ?")
+            params.extend((mask, source & mask))
+        sql += " AND (typeof(phash) <> 'integer' OR phash < 0 OR (" + " OR ".join(clauses) + "))"
+    # Negative or malformed dHashes use the canonical arbitrary-precision
+    # hamming predicate (Python counts bits in abs(xor)).
+    return [int(row[0]) for row in store.conn.execute(sql, params)
+            if (other := int(row[1] or 0)) and hamming(other, source) <= SIMILAR_MAX_HAMMING]
 
 
 def visual_text_search(store: Store, visual, query: str, limit: int = 12) -> list[ImageHit]:
