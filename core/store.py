@@ -1853,7 +1853,6 @@ class Store:
         return len(chunk_ids)
 
     def _drop_chunks_of(self, file_id: int) -> None:
-        self._flush_pending_fts()
         file_id = int(file_id)
         row = self.conn.execute(
             "SELECT text_hash FROM files WHERE id = ?", (file_id,)
@@ -1862,6 +1861,18 @@ class Store:
         old_ids = [int(row["id"]) for row in self.conn.execute(
             "SELECT id FROM chunks WHERE file_id = ?", (file_id,)
         )]
+        # A buffered posting must be published before its own deletion, but
+        # flushing every unrelated posting here destroys FTS batching across
+        # changed documents. Pending IDs are ascending: they still exist in
+        # chunks, so new SQLite row IDs are allocated above them; replacing
+        # any pending ID first flushes the buffer. A savepoint rollback restores
+        # the previous buffer and matching chunk rows together.
+        pending = self._pending_fts_rows
+        if (old_ids and pending and max(old_ids) >= pending[0][0]
+                and min(old_ids) <= pending[-1][0]):
+            old_set = set(old_ids)
+            if any(rowid in old_set for rowid, _ in pending):
+                self._flush_pending_fts()
         if old_ids:
             # Sealed mode dropped the FTS tables entirely (their postings are
             # plaintext); touching them here would raise "no such table" on
