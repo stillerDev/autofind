@@ -7,7 +7,9 @@
 function noteNaturalDate(changes) {
   const host = $("meta");
   if (!host || !changes.length) return;
-  host.querySelector(".natdate-note")?.remove();
+  // The notice is inserted after meta, not inside it.
+  const previous = host.nextElementSibling;
+  if (previous?.matches(".natdate-note")) previous.remove();
   const note = document.createElement("span");
   note.className = "natdate-note";
   note.textContent = ui("natdate.note", { phrase: changes[0].phrase, token: changes[0].token });
