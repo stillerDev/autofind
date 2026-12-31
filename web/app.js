@@ -2219,6 +2219,7 @@ document.addEventListener("keydown", (event) => {
   // Escape closes the topmost layer: boot, onboard, modals, drawers, popovers.
   if (event.key === "Escape") {
     if ($("boot")) { skipBoot(); return; }
+    if ($("confirm")?.classList.contains("open")) { closeConfirm(); return; }
     if (!$("annotate").hidden) { closeAnnotate(); return; }
     if ($("modal").classList.contains("open")) { closeSimilar(); return; }
     if ($("preview").classList.contains("open")) { closePreview(); return; }
@@ -2231,7 +2232,7 @@ document.addEventListener("keydown", (event) => {
   }
   if (interactive) return;
   if (["boot", "onboard", "annotate", "help-overlay"].some((id) => $(id)?.hidden === false)
-    || ["preview", "modal", "settings", "wall-editor", "dups-drawer"].some((id) => $(id)?.classList.contains("open"))) return;
+    || ["confirm", "preview", "modal", "settings", "wall-editor", "dups-drawer"].some((id) => $(id)?.classList.contains("open"))) return;
   const chord = chordOfEvent(event);
   const action = actionForChord(chord);
   if (["next", "prev", "open", "reveal", "preview", "select"].includes(action)) {

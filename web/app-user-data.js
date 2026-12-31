@@ -455,13 +455,31 @@ async function openFile(id, reveal) {
 }
 
 function openConfirm(text, onYes) {
+  const dialog = $("confirm"), yes = $("confirm-yes"), no = $("confirm-no");
+  if (dialog.hidden) dialog._returnFocus = document.activeElement;
   $("confirm-text").textContent = text;
-  $("confirm").classList.add("open");
-  $("confirm-yes").onclick = async () => {
-    $("confirm").classList.remove("open");
+  dialog.hidden = false;
+  dialog.classList.add("open");
+  const approve = async () => {
+    // A canceled, replaced, or already-consumed callback cannot act again.
+    if (dialog.hidden || yes.onclick !== approve) return;
+    closeConfirm();
     await onYes();
   };
-  $("confirm-no").onclick = () => $("confirm").classList.remove("open");
+  yes.onclick = approve;
+  no.onclick = closeConfirm;
+  no.focus();
+}
+
+function closeConfirm() {
+  const dialog = $("confirm");
+  $("confirm-yes").onclick = null;
+  $("confirm-no").onclick = null;
+  dialog.classList.remove("open");
+  dialog.hidden = true;
+  const previous = dialog._returnFocus;
+  dialog._returnFocus = null;
+  if (previous?.isConnected) previous.focus();
 }
 
 async function deleteIds(ids) {
