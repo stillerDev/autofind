@@ -29,7 +29,8 @@ function hideScreens(resume = true) {
 function finishOnboarding() {
   try { remember("autofind.minimal.onboarded", "1"); } catch (error) { /* storage disabled */ }
   onboarded = true;
-  try { postJSON("/api/onboarding/done", {}); } catch (error) { /* local flag still holds */ }
+  onboardingFinishedHere = true;
+  postJSON("/api/onboarding/done", {}).catch(() => { /* local flag still holds */ });
 }
 
 function syncThemeControls() {
@@ -999,6 +1000,7 @@ syncSetupLang();
 // On the very first launch the setup screen sits on top of the search view:
 // Kensaku import, folder choice and the launch step, then the launcher.
 let onboarded = false;
+let onboardingFinishedHere = false;
 try { onboarded = localStorage.getItem("autofind.minimal.onboarded") === "1"; } catch (error) { /* show it */ }
 if (!onboarded) showScreen("setup");
 
@@ -1006,7 +1008,7 @@ if (!onboarded) showScreen("setup");
 // by an older build can hide the setup on a fresh installation. The server's
 // onboarding file is authoritative; a mismatch replays the flow once.
 api("/api/onboarding").then((state) => {
-  if (state && state.first_run && onboarded) {
+  if (state && state.first_run && onboarded && !onboardingFinishedHere) {
     onboarded = false;
     try { localStorage.removeItem("autofind.minimal.onboarded"); } catch (error) { /* keep going */ }
     showScreen("setup");
