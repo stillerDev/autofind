@@ -662,23 +662,24 @@ function pollJob() {
 function paintJob(job) {
   const done = job.total ? Math.round((job.position / job.total) * 100) : 0;
   const bar = $("bar");
+  const stopped = !job.running && !job.result && job.status === "cancelled";
   if (job.error) {
     bar.style.width = "0";
     bar.style.background = "var(--red)";
   } else {
     bar.style.background = "";
-    bar.style.width = `${job.running ? done : 100}%`;
+    bar.style.width = `${job.running ? Math.min(done, 99) : (job.result ? 100 : 0)}%`;
   }
   $("progress-label").textContent = job.running
     ? `${job.position}/${job.total} · ${shortPath(job.path)}`
     : (job.result
       ? t("panel.ready")
-      : (job.error || t("panel.ready")));
+      : (job.error || t(stopped ? "minimal.progress.stopped" : "panel.jobIdle")));
   $("job-stage").textContent = job.running
     ? `${job.status || ""} ${job.position}/${job.total}`
-    : (job.error ? job.error : t("panel.jobIdle"));
+    : (job.error ? job.error : t(stopped ? "minimal.progress.stopped" : "panel.jobIdle"));
   const jobBar = $("job-bar");
-  if (jobBar) jobBar.style.width = `${job.running ? done : (job.result ? 100 : 0)}%`;
+  if (jobBar) jobBar.style.width = `${job.running ? Math.min(done, 99) : (job.result ? 100 : 0)}%`;
 }
 
 function indexNow() {

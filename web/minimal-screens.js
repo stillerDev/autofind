@@ -665,7 +665,18 @@ function setProgress(position, total, elapsed, status, running) {
   paint("idx-status", label);
 }
 
+let indexBusy = false;
+
+function setIndexBusy(busy) {
+  indexBusy = busy;
+  $("launcher-start").disabled = busy;
+  $("setup-start").disabled = busy;
+  $("settings-save-reindex").disabled = busy;
+}
+
 async function startIndex(advance = false) {
+  if (indexBusy) return;
+  setIndexBusy(true);
   clearTimeout(hideProgressTimer);
   $("idx-progress").hidden = false;
   setProgress(0, 0, 0, "scan", true);
@@ -673,42 +684,49 @@ async function startIndex(advance = false) {
     const status = await api("/api/status");
     await postJSON("/api/index", { roots: (status && status.default_roots) || [], prune: false });
   } catch (error) {
-    $("idx-status").textContent = error.message;
+    paint("idx-status", t("minimal.progress.error", { error: error.message }));
+    setIndexBusy(false);
     return;
   }
-  clearInterval(progressTimer);
-  progressTimer = setInterval(async () => {
+
+  // Schedule the next poll only after its predecessor has finished. A slow
+  // request must not paint an old running state after the terminal state.
+  const poll = async () => {
     try {
       const job = await api("/api/progress");
-      setProgress(job.position || 0, job.total || 0, job.elapsed || 0, job.status || "", job.running);
-      if (!job.running) {
-        clearInterval(progressTimer);
-        paintWidth("idx-bar", "100%");
-        paint("idx-percent", "100%");
-        if (job.error) {
-          $("idx-status").textContent = t("minimal.progress.error", { error: job.error });
-        } else {
-          $("idx-status").textContent = t("minimal.progress.done");
-          hideProgressSoon();
-          // The first-run flow ends at the launcher: indexing is done, now
-          // choose how the window opens. Started from the setup screen only.
-          if (advance) {
-            finishOnboarding();
-            showScreen("launcher");
-          }
-        }
+      if (job.running) {
+        setProgress(job.position || 0, job.total || 0, job.elapsed || 0, job.status || "", true);
+        progressTimer = setTimeout(poll, JOB_POLL_MS);
+        return;
+      }
+
+      setIndexBusy(false);
+      if (job.error || !job.result) {
+        setProgress(job.position || 0, job.total || 0, job.elapsed || 0, job.status || "", true);
+        paint("idx-status", job.error
+          ? t("minimal.progress.error", { error: job.error })
+          : t("minimal.progress.stopped"));
+        return;
+      }
+
+      setProgress(job.position || 0, job.total || 0, job.elapsed || 0, job.status || "", false);
+      paintWidth("idx-bar", "100%");
+      paint("idx-percent", "100%");
+      paint("idx-status", t("minimal.progress.done"));
+      hideProgressSoon();
+      if (advance) {
+        finishOnboarding();
+        showScreen("launcher");
       }
     } catch (error) {
-      clearInterval(progressTimer);
-      $("idx-status").textContent = error.message;
+      paint("idx-status", t("minimal.progress.error", { error: error.message }));
+      setIndexBusy(false);
     }
-  }, JOB_POLL_MS);
+  };
+  progressTimer = setTimeout(poll, JOB_POLL_MS);
 }
 
-$("launcher-start").addEventListener("click", () => {
-  $("launcher-start").disabled = true;
-  startIndex().finally(() => { $("launcher-start").disabled = false; });
-});
+$("launcher-start").addEventListener("click", () => startIndex());
 
 $("settings-save-reindex").addEventListener("click", async () => {
   try {

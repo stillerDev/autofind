@@ -1,0 +1,62 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const web = path.join(__dirname, "..", "web");
+const minimal = fs.readFileSync(path.join(web, "minimal-screens.js"), "utf8");
+const classic = fs.readFileSync(path.join(web, "app.js"), "utf8");
+function fixture(progress) {
+  const nodes = {}, timers = [];
+  let starts = 0, finished = 0;
+  const ctx = vm.createContext({
+    $: id => nodes[id] ??= {textContent:"", style:{}, disabled:false},
+    api: async url => url === "/api/status" ? {default_roots:[]} : progress(),
+    postJSON: async () => { starts++; },
+    setTimeout: fn => { timers.push(fn); return timers.length; },
+    setInterval: fn => { timers.push(fn); return timers.length; },
+    clearTimeout(){}, clearInterval(){},
+    PROGRESS_HIDE_MS: 1000, JOB_POLL_MS: 100, progressTimer:0,
+    t: key=>key, dateLocale:()=> "en", fmtEta:()=>"", statusLabel: v=>v,
+    finishOnboarding(){finished++;}, showScreen(){}
+  });
+  vm.runInContext(minimal.slice(minimal.indexOf("let hideProgressTimer"),minimal.indexOf('$("launcher-start").addEventListener')),ctx);
+  return {ctx,nodes, timers, starts:()=>starts, finished:()=>finished};
+}
+test("failed index never reaches 100% and stays on setup", async () => {
+  const f = fixture(() => ({running:false,position:30,total:100,error:"disk"}));
+  await vm.runInContext("startIndex(true)",f.ctx);
+  await f.timers.shift()();
+  assert.notEqual(f.nodes["idx-percent"].textContent,"100%");
+  assert.equal(f.nodes["idx-status"].textContent,"minimal.progress.error");
+  assert.equal(f.finished(),0);
+});
+test("cancelled index is not successful and does not finish setup", async () => {
+  const f = fixture(()=>({running:false,position:30,total:100,status:"cancelled",result:null}));
+  await vm.runInContext("startIndex(true)",f.ctx);
+  await f.timers.shift()();
+  assert.notEqual(f.nodes["idx-percent"].textContent,"100%");
+  assert.notEqual(f.nodes["idx-status"].textContent,"minimal.progress.done");
+  assert.equal(f.finished(),0);
+});
+test("second start while job is active does not resubmit", async () => {
+  const f=fixture(()=>({running:true,position:20,total:100}));
+  await vm.runInContext("startIndex()",f.ctx);
+  await vm.runInContext("startIndex()",f.ctx);
+  assert.equal(f.starts(),1);
+});
+test("successful zero-file index reaches 100% and finishes setup", async () => {
+  const f = fixture(() => ({running:false,position:0,total:0,error:null,result:{indexed:0}}));
+  await vm.runInContext("startIndex(true)",f.ctx);
+  await f.timers.shift()();
+  assert.equal(f.nodes["idx-percent"].textContent,"100%");
+  assert.equal(f.finished(),1);
+});
+test("classic cancelled progress is not displayed at 100% as ready", () => {
+  const nodes={};
+  const ctx=vm.createContext({$:id=>nodes[id]??={style:{}},t:k=>k,shortPath:p=>p});
+  vm.runInContext(classic.slice(classic.indexOf("function paintJob("),classic.indexOf("function indexNow(")),ctx);
+  vm.runInContext('paintJob({running:false,position:30,total:100,status:"cancelled",result:null})',ctx);
+  assert.notEqual(nodes.bar.style.width,"100%");
+  assert.notEqual(nodes["progress-label"].textContent,"panel.ready");
+});
