@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from ..images import visual_features
+from ..images import _rgb_for_read, visual_features
 from .devices import session_providers
 
 LAYOUT_DIM = 228
@@ -151,7 +151,7 @@ class ClipOnnx:
 
     def encode_image(self, image: Image.Image) -> np.ndarray:
         array = np.asarray(
-            image.convert("RGB").resize((224, 224), Image.Resampling.BICUBIC), dtype=np.float32
+            _rgb_for_read(image).resize((224, 224), Image.Resampling.BICUBIC), dtype=np.float32
         ) / 255.0
         mean = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
         std = np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float32)

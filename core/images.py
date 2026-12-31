@@ -64,11 +64,43 @@ def default_image_roots() -> list[Path]:
     return [path for path in candidates if path.is_dir()]
 
 
+def _borrow_rgb_enabled() -> bool:
+    return os.environ.get("AUTOFIND_BORROW_RGB_IMAGES", "0") == "1"
+
+
+def _rgb_for_read(image: Image.Image) -> Image.Image:
+    """Return existing RGB pixels only to callers that never mutate them."""
+    if _borrow_rgb_enabled() and image.mode == "RGB":
+        return image
+    return image.convert("RGB")
+
+
+def _shallow_rgb(image: Image.Image) -> Image.Image | None:
+    # Pillow's copy() creates a detached wrapper and copies its full core.
+    # Here the wrapper may share the existing core because our only operation
+    # replaces the wrapper's core with a resized image, never writes pixels.
+    if not _borrow_rgb_enabled() or image.mode != "RGB":
+        return None
+    image.load()
+    if getattr(image, "map", None) is not None:
+        return None  # do not retain file-backed decoder mappings
+    factory = getattr(image, "_new", None)
+    if not callable(factory):
+        return None
+    try:
+        shallow = factory(image.im)
+    except (AttributeError, TypeError, ValueError):
+        return None  # unsupported Pillow internals: use the established copy
+    if not isinstance(shallow, Image.Image) or shallow is image or shallow.size != image.size:
+        return None
+    return shallow if shallow.mode == "RGB" else None
+
 def load_image(path: str | Path) -> Image.Image | None:
     try:
         with Image.open(path) as handle:
             handle.load()
-            return handle.convert("RGB")
+            shallow = _shallow_rgb(handle)
+            return shallow if shallow is not None else handle.convert("RGB")
     except (OSError, ValueError, Image.DecompressionBombError):
         return None
 
@@ -107,7 +139,10 @@ def preprocess_for_ocr(
     image as-is plus an upscale when the text is small. Tesseract expects dark
     text on a light background and does need the inversion.
     """
-    working = image.convert("RGB")
+    # Keep the independent-copy contract for an unchanged RGB result.
+    will_transform = (mode != "rgb" or image.width * image.height > MAX_PIXELS
+                      or (upscale_small and image.width < SMALL_TEXT_WIDTH))
+    working = _rgb_for_read(image) if will_transform else image.convert("RGB")
     if working.width * working.height > MAX_PIXELS:
         scale = (MAX_PIXELS / (working.width * working.height)) ** 0.5
         working = working.resize(
@@ -130,7 +165,8 @@ def preprocess_for_ocr(
 def thumbnail_bytes(image: Image.Image, size: int | None = None, quality: int = 82) -> bytes:
     if size is None:
         size = IndexConfig().thumb_size  # honours a changed config default
-    thumb = image.copy()
+    shallow = _shallow_rgb(image)
+    thumb = shallow if shallow is not None else image.copy()
     thumb.thumbnail((size, size), RESAMPLE)
     buffer = io.BytesIO()
     thumb.convert("RGB").save(buffer, format="JPEG", quality=quality, optimize=True)
@@ -144,7 +180,7 @@ def visual_features(image: Image.Image) -> np.ndarray:
     work without any model weights, which is the honest baseline until CLIP is
     bundled.
     """
-    working = image.convert("RGB")
+    working = _rgb_for_read(image)
     grid = working.resize((8, 8), RESAMPLE)
     grid_vector = (np.asarray(grid, dtype=np.float32) / 255.0).reshape(-1)
 
