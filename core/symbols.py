@@ -20,6 +20,7 @@ during indexing in about a millisecond and needs nothing installed.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -138,13 +139,54 @@ def language_for(path: str | Path) -> str | None:
     return EXTENSIONS.get(suffix)
 
 
+# A generated source file can have millions of small lines. splitlines()
+# allocates them all before the symbol cap, even if the first 4000 suffice.
+_SOURCE_STREAM_THRESHOLD = 1024 * 1024
+_SOURCE_LINE_WINDOW = 256 * 1024
+_NON_LF_SEPARATORS = "\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+_LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
+def _bounded_source_lines(text: str, chunk_chars: int = _SOURCE_LINE_WINDOW) -> Iterator[str]:
+    """Yield the exact str.splitlines() sequence in bounded character windows.
+
+    Typical code contains LF or CRLF; use their C-level rfind and splitlines.
+    Other Unicode line breaks are still recognized. Never split a CRLF pair
+    or a long single line in the middle; its full context must remain intact.
+    """
+    start = 0
+    size = len(text)
+    while start < size:
+        end = min(start + chunk_chars, size)
+        if end < size:
+            cut = text.rfind("\n", start, end)
+            if cut < start:
+                cut = max(text.rfind(ch, start, end) for ch in _NON_LF_SEPARATORS)
+                if cut < start:
+                    # A single unusually long line is necessarily kept whole.
+                    match = _LINE_BREAK.search(text, end)
+                    end = match.end() if match else size
+                else:
+                    end = cut + 1
+                    if text[cut] == "\r" and text[end:end + 1] == "\n":
+                        end += 1
+            else:
+                end = cut + 1
+        yield from text[start:end].splitlines()
+        start = end
+
+
 def extract(text: str, language: str, limit: int = MAX_SYMBOLS) -> list[Symbol]:
     """Definitions in `text`, in source order. One line of context each."""
     patterns = LANGUAGES.get(language)
     if not patterns or not text:
         return []
     found: list[Symbol] = []
-    for number, line in enumerate(text.splitlines(), start=1):
+    lines: Iterable[str] = (
+        text.splitlines() if len(text) < _SOURCE_STREAM_THRESHOLD
+        else _bounded_source_lines(text)
+    )
+    for number, line in enumerate(lines, start=1):
         stripped = line.strip()
         if not stripped or stripped.startswith(("#", "//", "*", "/*")):
             continue
