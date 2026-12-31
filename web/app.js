@@ -2686,29 +2686,33 @@ async function renderAuditBreakdown() {
   }
 }
 
+let diagnosticsRevision = 0;
+
 async function showSelfTest() {
   const out = $("diag-output");
   if (!out) return;
+  const revision = ++diagnosticsRevision;
   out.hidden = false;
   out.textContent = ui("logs.running");
   try {
     const data = await api("/api/self-test");
-    out.textContent = JSON.stringify(data, null, 2);
+    if (revision === diagnosticsRevision) out.textContent = JSON.stringify(data, null, 2);
   } catch (error) {
-    out.textContent = error.message;
+    if (revision === diagnosticsRevision) out.textContent = error.message;
   }
 }
 
 async function showLog() {
   const out = $("diag-output");
   if (!out) return;
+  const revision = ++diagnosticsRevision;
   out.hidden = false;
   out.textContent = ui("logs.running");
   try {
     const data = await api("/api/log?lines=200");
-    out.textContent = (data.lines || []).join("\n") || "(empty)";
+    if (revision === diagnosticsRevision) out.textContent = (data.lines || []).join("\n") || "(empty)";
   } catch (error) {
-    out.textContent = error.message;
+    if (revision === diagnosticsRevision) out.textContent = error.message;
   }
 }
 
