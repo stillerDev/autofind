@@ -94,9 +94,6 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
     if plain:
         # csv/tsv are "text" to the store, but they read better row-shaped,
         # so they go through extract_text (see core/extract/__init__.py).
-        # Read 1 MB first: read(n) preallocates n bytes, and a 20 MB buffer per
-        # 200-byte file costs more than the file does. Only oversized files
-        # trigger the second read.
         cap = config.max_file_bytes
         native_read = _native_reader()
         if native_read is not None:
@@ -111,8 +108,15 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
             text = text or ""
         else:
             with open(entry.path, "rb") as handle:
-                data = handle.read(min(cap, 1 << 20))
-                if len(data) == min(cap, 1 << 20) and cap > (1 << 20):
+                # Size is only a buffer-sizing hint: never trust it as EOF.
+                # Probe past the scanned size, and grow to 1 MiB and then the
+                # configured cap if the file changed during the scan.
+                first = min(cap, max(4096, min(entry.size + 1, 1 << 20)))
+                data = handle.read(first)
+                medium = min(cap, 1 << 20)
+                if len(data) == first and first < medium:
+                    data += handle.read(medium - len(data))
+                if len(data) == medium and cap > medium:
                     data += handle.read(cap - len(data))
             digest = hashlib.sha256(data).digest()  # covers the indexed prefix
             text = "" if skip_content or (known_digest and digest == known_digest) else extract_plain_bytes(data)

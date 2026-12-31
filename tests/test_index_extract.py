@@ -76,6 +76,31 @@ class WorkerTextExtractionTests(unittest.TestCase):
                 self.assertEqual(result["digest"], digest)
                 self.assertEqual(decode.call_count, 2)
 
+    def test_python_fallback_scanned_size_is_only_a_buffer_hint(self):
+        data = b"sample document content\n" * 100_000
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "notes.txt"
+            path.write_bytes(data)
+            config = IndexConfig(home=Path(tmp) / "home")
+            with mock.patch("core.index_extract._native_reader", return_value=None):
+                for scanned_size in (1, 4095, 65_535, len(data), 30 * 1024**2):
+                    for cap in (0, 1, 4096, 65_536, 1024**2 + 1, len(data) + 1):
+                        with self.subTest(scanned_size=scanned_size, cap=cap):
+                            config.max_file_bytes = cap
+                            expected = hashlib.sha256(data[:cap]).digest()
+                            entry = SimpleNamespace(path=str(path), size=scanned_size,
+                                                    kind="text", indexed_digest=expected)
+                            result = _extract_text_job(entry, config, embedder=HashingEmbedder())
+                            self.assertEqual(result["status"], "same-content")
+                            self.assertEqual(result["digest"], expected)
+                # Force extraction still sees the complete capped prefix.
+                config.max_file_bytes = 9000
+                entry.size = 1
+                result = _extract_text_job(entry, config, embedder=HashingEmbedder(),
+                                           allow_reuse=False)
+                self.assertEqual(result["digest"], hashlib.sha256(data[:9000]).digest())
+                self.assertEqual(result["text"], normalize(data[:9000].decode()))
+
     def test_delimited_worker_hash_only_preserves_force_and_content_policy(self):
         from core.extract import delimited
 
