@@ -45,7 +45,7 @@ async function openPreview(fileId) {
         </div>
         ${notesEditor(fileId)}`;
       const boxesSeq = state.ocrBoxesSeq = (state.ocrBoxesSeq || 0) + 1;
-      api(`/api/ocr-boxes?id=${fileId}&q=${encodeURIComponent(state.query || "")}`)
+      api(`/api/ocr-boxes?id=${fileId}&q=${encodeURIComponent(state.query || "")}&mode=search`)
         .then((boxes) => {
           if (seq === state.previewSeq && boxesSeq === state.ocrBoxesSeq) {
             paintBoxesInto(body.querySelector(".ocr-boxes"), boxes);

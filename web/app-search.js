@@ -511,7 +511,7 @@ async function paintOcrBoxes() {
     const query = holder.dataset.q;
     if (!imageId || !query) continue;
     try {
-      const data = await api(`/api/ocr-boxes?id=${imageId}&q=${encodeURIComponent(query)}`);
+      const data = await api(`/api/ocr-boxes?id=${imageId}&q=${encodeURIComponent(query)}&mode=search`);
       if (!data.boxes?.length || !data.width || !data.height) continue;
       holder.innerHTML = data.boxes.map((box) => {
         const left = (box.x / data.width) * 100;

@@ -61,5 +61,42 @@ class OcrBoxesLookupTests(unittest.TestCase):
             self.assertEqual(captured["boxes"][0]["text"], "HELLO")
 
 
+    def test_search_query_mode_highlights_positive_ocr_words_not_filter_syntax(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "index.db"
+            emb = HashingEmbedder()
+            store = Store(db, emb.name, emb.dim)
+            words = ["INVOICE", "total", "image", "excluded", "filename", "ocr:invoice"]
+            boxes = [{"x": n, "y": n, "w": 1, "h": 1, "text": word}
+                     for n, word in enumerate(words)]
+            try:
+                store.conn.execute(
+                    "INSERT INTO images(id,path,file_id,width,height,ocr_boxes) VALUES(7,?,2901,100,200,?)",
+                    ("fixture.png",json.dumps(boxes)),
+                )
+                store.commit()
+            finally:
+                store.close()
+            handler = object.__new__(api.Handler)
+            handler.config = IndexConfig(home=Path(tmp))
+            captured = {}
+            handler._json = lambda data: captured.update(data)
+            handler._error = lambda message,status=400: self.fail(message)
+            def request(query, mode=None):
+                params = {"id": ["2901"], "q": [query]}
+                if mode:
+                    params["mode"] = [mode]
+                with patch.object(api.Handler, "_store", side_effect=lambda: Store(db,emb.name,emb.dim)):
+                    api.Handler._ocr_boxes(handler, params)
+                return [box["text"] for box in captured["boxes"]]
+            self.assertEqual(request("ocr:invoice","search"), ["INVOICE", "ocr:invoice"])
+            self.assertEqual(request('type:image ocr:"invoice total" -excluded name:filename',"search"),
+                             ["INVOICE", "total", "ocr:invoice"])
+            self.assertEqual(request("type:image -excluded name:filename","search"), [])
+            self.assertEqual(request("invoice type:image","search"), ["INVOICE", "ocr:invoice"])
+            self.assertEqual(request("ocr:invoice"), ["ocr:invoice"])  # historical literal query
+            self.assertEqual(request(""), words)
+
+
 if __name__ == "__main__":
     unittest.main()

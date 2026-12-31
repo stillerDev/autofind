@@ -213,7 +213,7 @@ def _ocr_preview(value) -> str:
     return str(value)[:180]
 
 
-def ocr_boxes(open_store, file_id: int, query: str, config=None) -> dict:
+def ocr_boxes(open_store, file_id: int, query: str, config=None, *, search_query: bool = False) -> dict:
     import json
 
     store = open_store()
@@ -242,9 +242,24 @@ def ocr_boxes(open_store, file_id: int, query: str, config=None) -> dict:
             box for box in boxes
             if isinstance(box, dict) and isinstance(box.get("text"), str)
         ]
-        matching = [
-            box for box in boxes if query and query in box["text"].lower()
-        ]
+        if search_query and query:
+            from .query import understand
+
+            parsed = understand(query)
+            # This is visual highlighting, not a document-level match test.
+            # OCR engines often emit one box per word, even for quoted phrases.
+            # Highlight positive OCR/content/general words, not filter syntax
+            # or excluded terms. Keep the historical literal mode for word clicks.
+            texts = [*parsed.ocr_terms, *(term.text for term in parsed.terms
+                                         if term.field in ("any", "content"))]
+            needles = {word.lower() for text in texts for word in text.split()}
+            matching = []
+            for box in boxes:
+                lowered = box["text"].lower()
+                if any(needle in lowered for needle in needles):
+                    matching.append(box)
+        else:
+            matching = [box for box in boxes if query and query in box["text"].lower()]
         return {
             "boxes": matching if query else boxes,
             "width": row["width"],

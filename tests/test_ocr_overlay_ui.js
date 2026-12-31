@@ -19,7 +19,7 @@ function fixture() {
     ocrWords:String,hideHoverPreview(){},loadNoteInto(){},QUICKLOOK_PREVIEW_CHARS:200,
     api:url=>{
       if(url.startsWith("/api/preview")) return Promise.resolve({name:"image",path:"fixture",exists:true,image:{thumb:"fixture",ocr:"alpha beta"}});
-      const p=deferred();requests.push(p);return p.promise;
+      const p=deferred();requests.push({...p,url});return p.promise;
     }
   });
   vm.runInContext(preview.slice(preview.indexOf("function paintBoxesInto("),preview.indexOf("/* ---------------------------------------------------------------- similar")),ctx);
@@ -40,4 +40,19 @@ test("initial preview OCR boxes cannot clear a later word highlight",async()=>{
   f.requests[1].resolve(boxes);await clicked;
   f.requests[0].resolve(boxes);await new Promise(resolve=>setImmediate(resolve));
   assert.match(f.holder.innerHTML,/ocr-box hot" title="alpha"/);
+});
+
+
+test("initial OCR overlay opts into search parsing but clicked word remains literal",async()=>{
+  const f=fixture();f.ctx.state.query="ocr:alpha type:image";
+  await vm.runInContext("openPreview(7)",f.ctx);
+  const clicked=f.word("ocr:alpha");
+  const initialUrl=new URL(f.requests[0].url,"http://fixture.invalid");
+  const clickedUrl=new URL(f.requests[1].url,"http://fixture.invalid");
+  f.requests[0].resolve(boxes);f.requests[1].resolve(boxes);
+  await clicked;
+  assert.equal(initialUrl.searchParams.get("mode"),"search");
+  assert.equal(initialUrl.searchParams.get("q"),"ocr:alpha type:image");
+  assert.equal(clickedUrl.searchParams.get("mode"),null);
+  assert.equal(clickedUrl.searchParams.get("q"),"ocr:alpha");
 });

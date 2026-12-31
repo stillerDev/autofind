@@ -2441,6 +2441,7 @@ class Handler(BaseHTTPRequestHandler):
 
         self._json(ocr_boxes(
             self._store, file_id, (query.get("q") or [""])[0].lower(), self.config,
+            search_query=(query.get("mode") or [""])[0] == "search",
         ))
 
     def _thumb(self, query: dict) -> None:

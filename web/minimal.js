@@ -1012,7 +1012,7 @@ async function paintOcrBoxes(root, isCurrent) {
     const query = shot.dataset.shotQ || "";
     if (!id || !query) continue;
     try {
-      const data = await api(`/api/ocr-boxes?id=${id}&q=${encodeURIComponent(query)}`);
+      const data = await api(`/api/ocr-boxes?id=${id}&q=${encodeURIComponent(query)}&mode=search`);
       if (!isCurrent()) return;
       if (!data.boxes?.length || !data.width || !data.height) continue;
       shot.insertAdjacentHTML("beforeend", data.boxes.map((box) => {
