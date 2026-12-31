@@ -493,6 +493,37 @@ def _basename_mask(index, fragment: str) -> np.ndarray:
     return matched
 
 
+def _filter_basename_fragments(index, matched: np.ndarray, positive: Sequence[str],
+                               negative: Sequence[str]) -> None:
+    """Apply name predicates without rescanning the whole path blob for tiny scopes."""
+    filters = [(fragment, True) for fragment in positive]
+    filters.extend((fragment, False) for fragment in negative)
+    if not filters:
+        return
+    threshold = max(64, min(2048, len(index) // 64)) if len(index) >= 8192 else 0
+    for i, (fragment, include) in enumerate(filters):
+        count = int(np.count_nonzero(matched))
+        if not count:
+            return
+        if count <= threshold:
+            positions = np.flatnonzero(matched)
+            # One canonical lowercase basename per eligible row, applying all
+            # remaining conjunctive filters. Do not retain a decoded path view.
+            required = [value.lower() for value, keep in filters[i:] if keep]
+            rejected = [value.lower() for value, keep in filters[i:] if not keep]
+            cached = getattr(index, "_paths_view", None)
+            for position in positions.tolist():
+                path = cached[position] if cached is not None else index.path(position)
+                base = basename(path.lower())
+                if (not all(value in base for value in required)
+                        or any(value in base for value in rejected)):
+                    matched[position] = False
+            return
+        mask = _basename_mask(index, fragment)
+        matched &= mask if include else ~mask
+        del mask
+
+
 def _exclude_path_substrings(index, matched: np.ndarray, positions: np.ndarray,
                             fragments: Sequence[str]) -> None:
     """Apply exact lowercased path exclusions without retaining decoded paths."""
@@ -881,10 +912,7 @@ def _listing(
             matched &= index.mtimes >= since
         if parsed.masks:
             _match_glob_candidates(index, matched, parsed.masks)
-        for fragment in parsed.names:
-            matched &= _basename_mask(index, fragment)
-        for fragment in parsed.not_names:
-            matched &= ~_basename_mask(index, fragment)
+        _filter_basename_fragments(index, matched, parsed.names, parsed.not_names)
         matched_positions = np.nonzero(matched)[0]
         if parsed.not_paths and len(matched_positions):
             # Plain negative words also exclude path substrings; evaluate

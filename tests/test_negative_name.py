@@ -227,3 +227,44 @@ def test_packed_path_filter_changes_after_relocation(tmp_path, monkeypatch):
             second = search.search_page(r, e, "-path:archive", limit=400, group=False)
             assert second.total == 201 and ids[1] in {h.file_id for h in second.hits}
     nameindex.NAME_CACHE.clear()
+
+def test_narrow_name_filters_use_exact_canonical_basename_once():
+    paths = [
+        "C:/invoice/final.txt", "C:/folder/invoice.txt",
+        "C:\\folder\\Invoice-final.txt", "C:/folder/\u039f\u03a3.txt",
+        "C:/folder/\u0130stanbul.txt", "C:/bad\x00dir/other.txt",
+        "C:/folder/invoice\x00test.log", "C:/folder/abcabc.txt",
+        "C:/folder/\u0442\u0435\u0441\u0442.dat", "C:/surrogate/\ud800test.txt",
+        "C:/ends\x00", "C:/folder/unique-needle.txt",
+    ] + [f"C:/folder/ordinary-{i}.txt" for i in range(9000)]
+    names = [p.rsplit("/", 1)[-1].rsplit("\\", 1)[-1] for p in paths]
+    index = nameindex.NameIndex(
+        np.arange(len(paths)), np.zeros(len(paths), dtype=np.int64),
+        names, [n.lower() for n in names], paths, ["text"] * len(paths),
+        np.ones(len(paths), dtype=np.int64), np.ones(len(paths)),
+    )
+    cases = (
+        (["invoice"], ["final"]), (["invoice", "test"], ["log"]),
+        (["\u03bf\u03c2"], []), (["i\u0307st"], []), (["\u0422\u0415\u0421\u0422"], []),
+        (["\x00"], []), ([""], ["\ud800"]), (["/"], []), ([], [""]),
+        (["txt"], ["invoice", "ordinary"]), (["unique-needle", "txt"], ["missing"]),
+    )
+    for required, rejected in cases:
+        for size in (12, 100):
+            eligible = np.arange(len(index)) < size
+            expected = []
+            for i, allowed in enumerate(eligible):
+                base = index.path(i).lower().rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
+                expected.append(bool(allowed) and all(f.lower() in base for f in required)
+                                and not any(f.lower() in base for f in rejected))
+            with patch.object(search, "_basename_mask", side_effect=AssertionError("narrow global scan")):
+                search._filter_basename_fragments(index, eligible, required, rejected)
+            assert eligible.tolist() == expected
+    # A rare first filter narrows the initial whole-index set, so the second
+    # and third clauses must not each rescan the entire blob.
+    eligible = np.ones(len(index), dtype=bool)
+    with patch.object(search, "_basename_mask", wraps=search._basename_mask) as scan:
+        search._filter_basename_fragments(index, eligible, ["unique-needle", "txt"], ["missing"])
+        assert scan.call_count == 1
+    assert np.flatnonzero(eligible).tolist() == [11]
+    assert index._paths_view is None
