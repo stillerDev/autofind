@@ -61,3 +61,18 @@ test("selecting an existing collection chip uses its explicit numeric ID without
   await vm.runInContext('submitAnnotate("collection-id","42")',f.ctx);
   assert.deepEqual(f.calls,[{action:"add",id:42,ids:[1]}]);
 });
+
+test("confirmed duplicate tag with different case does not create a second result chip",async()=>{
+  const f=fixture(()=>Promise.resolve({tag:"work"}));
+  f.ctx.state.hits[0].tags=["Work"];
+  f.open(1);
+  await vm.runInContext('submitAnnotate("tag","work")',f.ctx);
+  assert.deepEqual(Array.from(f.ctx.state.hits[0].tags),["Work"]);
+});
+test("local tag chip and success label use the normalized value returned by the backend",async()=>{
+  const f=fixture(()=>Promise.resolve({tag:"my tag"}));
+  f.open(1);
+  await vm.runInContext('submitAnnotate("tag","my   tag")',f.ctx);
+  assert.deepEqual(Array.from(f.ctx.state.hits[0].tags),["my tag"]);
+  assert.equal(f.toasts[0].args.tag,"my tag");
+});

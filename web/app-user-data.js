@@ -649,17 +649,22 @@ async function submitAnnotate(mode, raw, targets = null) {
   if (!clean || !ids.length) return;
   try {
     if (mode === "tag") {
-      await api("/api/tag", {
+      const saved = await api("/api/tag", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ tag: clean, ids, on: true }),
       });
+      const tag = saved?.tag ?? clean;
       for (const id of ids) {
         const hit = state.hits.find((item) => item.file_id === id);
-        if (hit) hit.tags = [...new Set([...(hit.tags || []), clean])].sort();
+        // Keep the accepted spelling/spacing and existing case-insensitive
+        // membership in sync with the index instead of inventing new chips.
+        if (hit && !(hit.tags || []).some((current) => current.toLowerCase() === tag.toLowerCase())) {
+          hit.tags = [...(hit.tags || []), tag].sort();
+        }
       }
       await loadMeta(true);
-      toast(t("annotate.tagged", { tag: clean, n: ids.length }));
+      toast(t("annotate.tagged", { tag, n: ids.length }));
     } else {
       // Text entry is a collection name, even when it happens to contain
       // digits matching another collection's internal ID. Only a selected
