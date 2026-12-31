@@ -1,5 +1,5 @@
 // The per-card tag dropdown's "+" must tag that card. It calls the same
-// submitAnnotate() as the bulk popover, which needs annotateIds to be set first.
+// submitAnnotate() as the bulk popover, with its own immutable target list.
 // The real branch is extracted from app.js and run with a stubbed event.
 const fs = require("fs");
 const path = require("path");
@@ -21,8 +21,7 @@ const ctx = {
         : null,
     },
   },
-  annotateIds: [],
-  submitAnnotate: (mode, value) => submitted.push({ mode, value, ids: ctx.annotateIds.slice() }),
+  submitAnnotate: (mode, value, ids) => submitted.push({ mode, value, ids }),
   Number, String,
 };
 vm.createContext(ctx);

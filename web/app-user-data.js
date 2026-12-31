@@ -469,9 +469,11 @@ async function dropAlias(alias) {
 /* ------------------------------------------------------- annotate popover */
 
 let annotateIds = [];
+let annotateRevision = 0;
 
 function openAnnotate(mode, ids) {
-  annotateIds = ids;
+  annotateRevision += 1;
+  annotateIds = [...ids];
   const isTag = mode === "tag";
   $("annotate-title").textContent = isTag ? t("bulk.tag") : t("bulk.collection");
   const chips = isTag
@@ -497,22 +499,24 @@ function openAnnotate(mode, ids) {
   input.focus();
 }
 
-async function submitAnnotate(mode, raw) {
+async function submitAnnotate(mode, raw, targets = null) {
   const clean = String(raw || "").trim().replace(/"/g, "");
-  if (!clean || !annotateIds.length) return;
+  const ids = [...(targets ?? annotateIds)];
+  const revision = annotateRevision;
+  if (!clean || !ids.length) return;
   try {
     if (mode === "tag") {
       await api("/api/tag", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tag: clean, ids: annotateIds, on: true }),
+        body: JSON.stringify({ tag: clean, ids, on: true }),
       });
-      for (const id of annotateIds) {
+      for (const id of ids) {
         const hit = state.hits.find((item) => item.file_id === id);
         if (hit) hit.tags = [...new Set([...(hit.tags || []), clean])].sort();
       }
       await loadMeta(true);
-      toast(t("annotate.tagged", { tag: clean, n: annotateIds.length }));
+      toast(t("annotate.tagged", { tag: clean, n: ids.length }));
     } else {
       let id = Number(clean);
       if (!Number.isFinite(id) || !state.metaCollections.some((c) => Number(c.id) === id)) {
@@ -527,12 +531,12 @@ async function submitAnnotate(mode, raw) {
       await api("/api/collections", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "add", id, ids: annotateIds }),
+        body: JSON.stringify({ action: "add", id, ids }),
       });
       await loadMeta(true);
-      toast(t("annotate.added", { n: annotateIds.length }));
+      toast(t("annotate.added", { n: ids.length }));
     }
-    closeAnnotate();
+    if (targets === null && revision === annotateRevision) closeAnnotate();
     if (state.query) renderResults({ hits: state.hits }, false);
   } catch (error) {
     toast(t("toast.failed", { error: error.message }));
@@ -540,6 +544,7 @@ async function submitAnnotate(mode, raw) {
 }
 
 function closeAnnotate() {
+  annotateRevision += 1;
   $("annotate").hidden = true;
   annotateIds = [];
 }

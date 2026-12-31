@@ -2627,10 +2627,8 @@ function wireFeatures() {
     if (newTag) {
       const value = newTag.parentElement.querySelector(".tag-dd-input")?.value.trim();
       if (value) {
-        // submitAnnotate shares the bulk popover's target list. Without this
-        // the per-card "+" silently returns because annotateIds is empty.
-        annotateIds = [Number(newTag.dataset.tagNew)];
-        submitAnnotate("tag", value);
+        // A per-card action must not replace the target of an open bulk popover.
+        submitAnnotate("tag", value, [Number(newTag.dataset.tagNew)]);
       }
     }
   });

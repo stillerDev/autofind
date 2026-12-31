@@ -1,0 +1,48 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const source=fs.readFileSync(path.join(__dirname,"..","web","app-user-data.js"),"utf8");
+function deferred(){let resolve;const promise=new Promise(ok=>{resolve=ok;});return {promise,resolve};}
+function fixture(api){
+  const nodes={},toasts=[],calls=[];
+  const ctx=vm.createContext({
+    $:id=>nodes[id]??={hidden:false,style:{},addEventListener(){},focus(){}},
+    state:{metaTags:[],metaCollections:[],hits:[{file_id:1},{file_id:2}],query:"search"},
+    document:{querySelector:()=>null},esc:String,
+    api:(url,opts)=>{calls.push(JSON.parse(opts.body));return api(url,opts);},
+    loadMeta:async()=>{},t:(key,args)=>({key,args}),toast:x=>toasts.push(x),renderResults(){}
+  });
+  vm.runInContext(source.slice(source.indexOf("let annotateIds =")),ctx);
+  const open=(id,mode="tag")=>vm.runInContext("openAnnotate("+JSON.stringify(mode)+",["+id+"])",ctx);
+  return {ctx,nodes,toasts,calls,open};
+}
+test("creating a collection cannot add a newly selected file instead of the original target",async()=>{
+  const pending=deferred();let n=0;
+  const f=fixture(()=>n++ ? Promise.resolve({}) : pending.promise);
+  f.open(1,"collection");
+  const add=vm.runInContext('submitAnnotate("collection","new collection")',f.ctx);
+  f.open(2,"collection");
+  pending.resolve({id:42});await add;
+  assert.deepEqual(f.calls[1].ids,[1]);
+  assert.equal(f.nodes.annotate.hidden,false);
+});
+test("closing tag popover while request is pending does not lose successful card update or count",async()=>{
+  const pending=deferred();const f=fixture(()=>pending.promise);
+  f.open(1);
+  const add=vm.runInContext('submitAnnotate("tag","one")',f.ctx);
+  vm.runInContext("closeAnnotate()",f.ctx);
+  pending.resolve({});await add;
+  assert.deepEqual(Array.from(f.ctx.state.hits[0].tags||[]),["one"]);
+  assert.equal(f.toasts[0].args.n,1);
+});
+test("late tag completion neither tags the next selected card locally nor closes its popover",async()=>{
+  const pending=deferred();const f=fixture(()=>pending.promise);
+  f.open(1);const add=vm.runInContext('submitAnnotate("tag","one")',f.ctx);
+  f.open(2);
+  pending.resolve({});await add;
+  assert.deepEqual(Array.from(f.ctx.state.hits[0].tags||[]),["one"]);
+  assert.deepEqual(Array.from(f.ctx.state.hits[1].tags||[]),[]);
+  assert.equal(f.nodes.annotate.hidden,false);
+});

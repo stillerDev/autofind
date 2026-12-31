@@ -143,6 +143,7 @@ function closeSimilar() {
 function openWhy(id) {
   const hit = state.hits.find((item) => item.file_id === id);
   if (!hit) return;
+  closeAnnotate();
   $("annotate-title").textContent = `${hit.name} — ${ui("why.title")}`;
   // Every channel gets a row. Translated ones use the interface wording; the
   // rest fall back to a readable name from the local table, never a raw key.
