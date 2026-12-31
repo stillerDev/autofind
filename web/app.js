@@ -2662,28 +2662,23 @@ async function renderPortableBadge() {
   }
 }
 
-async function renderAuditBreakdown() {
+function renderAuditBreakdown(data) {
   const host = $("audit-breakdown");
   if (!host) return;
-  try {
-    const data = await api("/api/audit");
-    const rows = [
-      [t("audit.files"), data.files, data.total_bytes],
-      [t("audit.chunks"), data.chunks, 0],
-      [t("audit.images"), data.images, 0],
-      [t("audit.vectors"), data.vectors, 0],
-      [t("audit.pins"), data.personal?.pins || 0, 0],
-    ];
-    const max = Math.max(...rows.map((row) => Number(row[1]) || 0), 1);
-    host.innerHTML = rows.map(([label, value, bytes]) => `
-      <div class="breakdown-row">
-        <span>${esc(label)}</span>
-        <span class="breakdown-bar"><i style="width:${Math.max(2, Math.round((Number(value) || 0) / max * 100))}%"></i></span>
-        <b>${Number(value) || 0}${bytes ? ` · ${fmtSize(bytes)}` : ""}</b>
-      </div>`).join("");
-  } catch (error) {
-    host.innerHTML = `<p class="settings-note">${esc(error.message)}</p>`;
-  }
+  const rows = [
+    [t("audit.files"), data.files, data.total_bytes],
+    [t("audit.chunks"), data.chunks, 0],
+    [t("audit.images"), data.images, 0],
+    [t("audit.vectors"), data.vectors, 0],
+    [t("audit.pins"), data.personal?.pins || 0, 0],
+  ];
+  const max = Math.max(...rows.map((row) => Number(row[1]) || 0), 1);
+  host.innerHTML = rows.map(([label, value, bytes]) => `
+    <div class="breakdown-row">
+      <span>${esc(label)}</span>
+      <span class="breakdown-bar"><i style="width:${Math.max(2, Math.round((Number(value) || 0) / max * 100))}%"></i></span>
+      <b>${Number(value) || 0}${bytes ? ` · ${fmtSize(bytes)}` : ""}</b>
+    </div>`).join("");
 }
 
 let diagnosticsRevision = 0;

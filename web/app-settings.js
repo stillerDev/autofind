@@ -402,26 +402,29 @@ function resetWallFrame() {
 
 /* --------------------------------------------------------------- settings */
 
+let auditRevision = 0;
+
 function setSettings(open) {
   $("settings").classList.toggle("open", Boolean(open));
   if (open) {
+    loadStats();
     loadAbout();
     loadCompareAvailability();
-    renderAuditBreakdown();
     renderTelemetryBadge();
     renderPortableBadge();
     loadExclusions();
+  } else {
+    auditRevision += 1;
   }
 }
 
 async function loadAbout() {
+  const revision = ++auditRevision;
   try {
-    const { stats, status } = (await loadStats()) || {};
-    const rows = [
-      ["app.title", "AutoFind"],
-      ["settings.about", status ? `${status.text_embedder || ""} · ${status.visual_embedder || ""}` : ""],
-    ];
+    // Both panels describe the same index snapshot; do not query audit twice.
     const audit = await api("/api/audit");
+    if (revision !== auditRevision) return;
+    renderAuditBreakdown(audit);
     const dl = $("about");
     const label = (key) => t(key);
     dl.innerHTML = `
@@ -441,7 +444,10 @@ async function loadAbout() {
         : t("panel.off")}</dd>
       <dt>${esc(label("audit.encrypted"))}</dt><dd>${audit.encrypted ? t("audit.yes") : t("audit.no")}</dd>`;
   } catch (error) {
-    /* the about box stays with whatever it had */
+    if (revision !== auditRevision) return;
+    // Keep the last confirmed About values, and report a current audit failure.
+    const host = $("audit-breakdown");
+    if (host) host.innerHTML = `<p class="settings-note">${esc(error.message)}</p>`;
   }
 }
 
