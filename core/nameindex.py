@@ -34,7 +34,7 @@ import threading
 import time
 from array import array
 from collections.abc import Iterable, Sequence
-from itertools import chain
+from itertools import chain, islice
 from pathlib import Path
 
 from . import store_generation
@@ -1139,6 +1139,26 @@ class NameIndex:
                 mask[:] = True
                 continue
             length = len(encoded)
+            if count >= 8192 and 8 <= length <= 4096 and b"\x00" not in encoded:
+                # The ordered index is optional and may decline large
+                # corpora. Scan long literal prefixes in C, then prove they
+                # begin at the row boundary and end on a directory separator
+                # (or exactly at the record end). Keep raw-byte fallback
+                # semantics, including paths with embedded/trailing NULs.
+                offsets = self.path_lower_offsets
+                found = re.finditer(re.escape(encoded), memoryview(self.path_lower_array))
+                while True:
+                    starts = np.fromiter((m.start() for m in islice(found, 4096)), dtype=np.int64)
+                    if not len(starts):
+                        break
+                    rows = np.searchsorted(offsets, starts, side="right") - 1
+                    rows = rows[(starts == offsets[rows]) & (lengths[rows] >= length)]
+                    if not len(rows):
+                        continue
+                    next_byte = self.path_lower_array[offsets[rows] + length]
+                    valid = (lengths[rows] == length) | (next_byte == 47) | (next_byte == 92)
+                    mask[rows[valid]] = True
+                continue
             ok = lengths >= length
             safe = len(self.path_lower_array) - 1
             for offset, byte in enumerate(encoded):
