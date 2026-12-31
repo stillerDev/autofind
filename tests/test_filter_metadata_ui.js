@@ -48,3 +48,25 @@ test("failed collection reload does not discard successful tag refresh",async()=
   assert.equal(ctx.state.metaTags[0],"new");
   assert.equal(ctx.state.metaCollections[0].name,"existing");
 });
+
+
+test("actual tag API objects become selectable names in filter datalist and query completion",async()=>{
+  const ctx=metaFixture(async url=>url.endsWith("/tags")
+    ?{tags:[{tag:"Work project",count:3},{tag:"Home",count:1}]}
+    :{collections:[{id:2,name:"Archive"}]});
+  await vm.runInContext("loadMeta(true)",ctx);
+  const datalist={innerHTML:""};
+  ctx.$=id=>id==="filter-tag-list"?datalist:null;
+  ctx.esc=String;
+  const start=filters.indexOf("const SIZE_UNITS");
+  vm.runInContext(filters.slice(start,filters.indexOf("function applyFilters(",start)),ctx);
+  vm.runInContext("syncFilterMetadata()",ctx);
+  assert.match(datalist.innerHTML,/value="Work project"/);
+  assert.doesNotMatch(datalist.innerHTML,/\[object Object\]/);
+  const app=fs.readFileSync(path.join(web,"app.js"),"utf8");
+  ctx.ui=String;
+  vm.runInContext(app.slice(app.indexOf("const FILTER_TOKEN_RE"),app.indexOf("const MONTH_NUMBERS")),ctx);
+  assert.deepEqual(Array.from(vm.runInContext('tokenValues("tag")',ctx)),["Work project","Home"]);
+  assert.deepEqual(Array.from(vm.runInContext('tokenCompletions("tag:wo")',ctx),item=>item.value),['tag:"Work project"']);
+  assert.equal(ctx.state.metaCollections[0].name,"Archive");
+});

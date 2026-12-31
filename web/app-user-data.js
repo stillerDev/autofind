@@ -81,7 +81,15 @@ async function loadMeta(force) {
     const revision = ++metaRevisions[key];
     try {
       const data = await api("/api/" + key);
-      if (revision === metaRevisions[key]) state[field] = data[key] || [];
+      if (revision !== metaRevisions[key]) return;
+      const items = data[key] || [];
+      if (!Array.isArray(items)) return;
+      // The tags endpoint returns {tag, count} records. Every classic UI
+      // consumer needs the tag name, not a stringified metadata object.
+      state[field] = key === "tags"
+        ? items.map((item) => typeof item === "string" ? item : item?.tag)
+          .filter((name) => typeof name === "string" && name.length > 0)
+        : items;
     } catch (error) {
       // A failed collection refresh must not discard a successful tag refresh,
       // and neither failure should wipe the last usable metadata.
