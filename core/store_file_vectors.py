@@ -6,6 +6,7 @@ import os
 import sqlite3
 import threading
 import uuid
+from array import array
 from collections.abc import Callable
 from typing import Any
 
@@ -110,22 +111,40 @@ def load_file_vectors(
             # These rows use positional access only. Avoid allocating 100k
             # sqlite.Row wrappers without mutating the shared connection.
             cursor.row_factory = None
-            rows = cursor.execute(
+            cursor.execute(
                 "SELECT file_id, bits FROM file_vectors WHERE dim = ? ORDER BY file_id",
                 (int(dim),),
-            ).fetchall()
+            )
+            if os.environ.get("AUTOFIND_STREAM_FILE_VECTORS", "0") == "1":
+                # Pack the snapshot directly while reading the cursor. Keep
+                # only typed IDs and joined bits, not one SQLite tuple, int
+                # and byte object per file. Freeze bits as immutable bytes,
+                # exactly like the legacy loader.
+                identifiers = array("q")
+                packed = bytearray()
+                for file_id, blob in cursor:
+                    identifiers.append(int(file_id))
+                    packed.extend(blob)
+                if identifiers:
+                    ids = np.frombuffer(identifiers, dtype=np.int64)
+                    bits = np.frombuffer(bytes(packed), dtype=np.uint8).reshape(len(identifiers), -1)
+                else:
+                    ids = np.zeros(0, dtype=np.int64)
+                    bits = np.zeros((0, 0), dtype=np.uint8)
+            else:
+                rows = cursor.fetchall()
+                if not rows:
+                    ids = np.zeros(0, dtype=np.int64)
+                    bits = np.zeros((0, 0), dtype=np.uint8)
+                else:
+                    ids = np.fromiter(
+                        (int(row[0]) for row in rows), dtype=np.int64, count=len(rows)
+                    )
+                    bits = np.frombuffer(
+                        b"".join(row[1] for row in rows), dtype=np.uint8
+                    ).reshape(len(rows), -1)
         finally:
             cursor.close()
-        if not rows:
-            ids = np.zeros(0, dtype=np.int64)
-            bits = np.zeros((0, 0), dtype=np.uint8)
-        else:
-            ids = np.fromiter(
-                (int(row[0]) for row in rows), dtype=np.int64, count=len(rows)
-            )
-            bits = np.frombuffer(
-                b"".join(row[1] for row in rows), dtype=np.uint8
-            ).reshape(len(rows), -1)
         ids.setflags(write=False)
         bits.setflags(write=False)
         # A concurrent commit may have changed the generation while rows were
