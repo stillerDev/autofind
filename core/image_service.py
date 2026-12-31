@@ -21,6 +21,7 @@ RAW_TEXT_BYTES = 256 * 1024
 INDEX_TEXT_CHARS = 2_000_000
 INDEX_TEXT_BYTES = 10 * 1024 * 1024
 PREVIEW_EDGE = 960
+_PREVIEW_BORROW_MIN_PIXELS = 1_000_000
 _RAW_SLOTS = threading.BoundedSemaphore(2)
 
 
@@ -101,7 +102,22 @@ def _raw_image(store, row, config, edge: int) -> bytes | None:
             if not 0 < source.width * source.height <= RAW_IMAGE_PIXELS:
                 return None
             # Only the first frame; preserve transparency and EXIF orientation.
-            image = ImageOps.exif_transpose(source)
+            borrowed = False
+            if (os.environ.get("AUTOFIND_BORROW_PREVIEW_PIXELS", "0") == "1"
+                    and source.width * source.height >= _PREVIEW_BORROW_MIN_PIXELS):
+                try:
+                    from inspect import signature
+
+                    borrowed = "in_place" in signature(ImageOps.exif_transpose).parameters
+                except (TypeError, ValueError):
+                    pass  # older or wrapped Pillow implementation: keep copied path
+            if borrowed:
+                # This decoded image is private to the verified raw request.
+                # In-place EXIF handling avoids a second full decoded bitmap.
+                ImageOps.exif_transpose(source, in_place=True)
+                image = source
+            else:
+                image = ImageOps.exif_transpose(source)
             image.thumbnail((edge, edge), Image.Resampling.LANCZOS)
             rgba = image.convert("RGBA")
             try:
@@ -110,7 +126,8 @@ def _raw_image(store, row, config, edge: int) -> bytes | None:
                 data = output.getvalue()
             finally:
                 rgba.close()
-                image.close()
+                if image is not source:
+                    image.close()
         if not _same_generation(store, row):
             return None
         if _sealed(store) or _blocked(row["path"], config):
