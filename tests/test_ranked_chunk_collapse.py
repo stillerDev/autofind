@@ -65,7 +65,7 @@ def test_rank_collapse_crosses_batches_and_preserves_page(store_and_ids):
     results = [(cid, 1.0 / (i + 1)) for i, cid in enumerate(ids)]
     old = Store.chunk_rows
 
-    def baseline(self, ids, *, include_text=True, first_per_file=False):
+    def baseline(self, ids, *, include_text=True, first_per_file=False, skip_file_ids=None):
         return old(self, ids, include_text=include_text, first_per_file=False)
 
     for include_text in (True, False):
@@ -81,3 +81,32 @@ def test_rank_collapse_crosses_batches_and_preserves_page(store_and_ids):
             with patch.object(Store, "chunk_rows", baseline):
                 expected = search.search_page(store, e, q, limit=12, offset=offset)
             assert search.search_page(store, e, q, limit=12, offset=offset) == expected
+
+def test_cross_batch_files_are_not_rehydrated_after_first_rank(store_and_ids):
+    store, _e, ids = store_and_ids
+    results = [(cid, 1.0 / (i + 1)) for i, cid in enumerate(ids)]
+    expected = expected_rows(store, ids, True)
+    expected_order = [int(row["file_id"]) for row in expected.values()]
+    expected_best = {int(row["file_id"]): row for row in expected.values()}
+    real_text_rows = store.text_rows
+    calls = []
+
+    def tracked(hashes):
+        hashes = set(hashes)
+        calls.append(hashes)
+        return real_text_rows(hashes)
+
+    with patch.object(store, "text_rows", side_effect=tracked):
+        assert search._files_from_chunks(store, results) == (expected_order, expected_best)
+    assert len(calls) >= 2
+    # This fixture has distinct content per file and the first randomized
+    # batch covers all files: later chunks must not fetch those texts again.
+    seen_hashes = set()
+    for hashes in calls:
+        assert not seen_hashes.intersection(hashes)
+        seen_hashes.update(hashes)
+    assert len(seen_hashes) == len(expected_order)
+
+    skipped = set(expected_order[:10])
+    filtered = {cid: row for cid, row in expected.items() if row["file_id"] not in skipped}
+    assert store.chunk_rows(ids, first_per_file=True, skip_file_ids=skipped) == filtered

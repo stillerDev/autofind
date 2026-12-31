@@ -4054,6 +4054,7 @@ class Store:
 
     def chunk_rows(
         self, ids: Iterable[int], *, include_text: bool = True, first_per_file: bool = False,
+        skip_file_ids: Collection[int] | None = None,
     ) -> dict[int, dict]:
         """Chunk metadata plus its text slice, keyed by chunk id.
 
@@ -4061,12 +4062,14 @@ class Store:
         inside a 16 384-char block, so a query inflates one block per hit
         instead of the whole document. Ranked callers can keep only the first
         requested chunk of each file, before decoding any of its text.
+        Across ranked batches, skip files already represented by a better
+        earlier chunk before fetching/decompressing their stored document.
         """
         ids = list(ids)
         if not ids:
             return {}
         rows = None
-        if first_per_file and len(ids) >= 32:
+        if first_per_file and len(ids) >= 256:
             # JSON table carries the exact incoming rank in its array key;
             # SQLite's documented bare-column MIN rule selects c.id from
             # the unique minimum rank of each file.
@@ -4099,6 +4102,8 @@ class Store:
                     if row is not None and row["file_id"] not in seen:
                         seen.add(row["file_id"])
                         rows.append(row)
+        if skip_file_ids:
+            rows = [row for row in rows if int(row["file_id"]) not in skip_file_ids]
         stream_text = include_text and os.environ.get("AUTOFIND_STREAM_CHUNK_SNIPPETS", "0") == "1"
         texts = self.text_rows({row["text_hash"] for row in rows}) if include_text and not stream_text else {}
         out: dict[int, dict] = {}

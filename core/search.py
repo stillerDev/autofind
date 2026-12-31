@@ -1255,27 +1255,28 @@ def _tag_collection_scope(store: Store, parsed: ParsedQuery,
 def _files_from_chunks(store: Store, results: Sequence[tuple[int, float]], *, include_text: bool = True):
     """Collapse a chunk ranking to file ids, keeping the best chunk per file."""
     ids = [chunk_id for chunk_id, _ in results]
-    rows = {}
-    # Let SQLite collapse a broad ranked pool before transferring repeated
-    # file metadata and inflating text. The usual 50/200-candidate pool
-    # retains its simpler indexed lookup (measured cheaper on short docs).
-    collapse = len(ids) >= 256
-    for start in range(0, len(ids), 2000):
-        batch = ids[start:start + 2000]
-        rows.update(store.chunk_rows(batch, include_text=include_text, first_per_file=collapse))
     ordered: list[int] = []
     seen: set[int] = set()
-    best_chunk: dict[int, object] = {}
-    for chunk_id, _ in results:
-        row = rows.get(chunk_id)
-        if row is None:
-            continue
-        file_id = int(row["file_id"])
-        if file_id in seen:
-            continue
-        seen.add(file_id)
-        ordered.append(file_id)
-        best_chunk[file_id] = row
+    best_chunk: dict[int, Any] = {}
+    # Rank order crosses the SQL batch boundary. Once a file has its best
+    # chunk, later batches cannot add evidence for it in this channel.
+    # Hydrate only newly represented files; small pools use the indexed
+    # row lookup, broad pools keep the existing SQL first-chunk collapse.
+    for start in range(0, len(ids), 2000):
+        batch = ids[start:start + 2000]
+        rows = store.chunk_rows(
+            batch, include_text=include_text, first_per_file=True, skip_file_ids=seen
+        )
+        for chunk_id in batch:
+            row = rows.get(chunk_id)
+            if row is None:
+                continue
+            file_id = int(row["file_id"])
+            if file_id in seen:
+                continue
+            seen.add(file_id)
+            ordered.append(file_id)
+            best_chunk[file_id] = row
     return ordered, best_chunk
 
 
