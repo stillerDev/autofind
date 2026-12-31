@@ -174,6 +174,7 @@ const I18N = {
     "group.failed": "could not load",
 
     "results.more": "show more",
+    "results.similarFiles": "similar files",
     "results.similarImages": "similar images",
     "results.noSimilar": "No similar images",
     "results.nothing": "Nothing found",
@@ -773,6 +774,7 @@ const I18N = {
     "group.failed": "не удалось загрузить",
 
     "results.more": "показать ещё",
+    "results.similarFiles": "похожие файлы",
     "results.similarImages": "похожие изображения",
     "results.noSimilar": "Нет похожих изображений",
     "results.nothing": "Ничего не найдено",
@@ -1360,6 +1362,7 @@ const I18N = {
     "group.version.many": "版本",
     "group.failed": "加载失败",
     "results.more": "显示更多",
+    "results.similarFiles": "相似文件",
     "results.similarImages": "相似图片",
     "results.noSimilar": "没有相似的图片",
     "results.nothing": "没有找到",

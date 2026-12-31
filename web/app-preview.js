@@ -86,6 +86,10 @@ function closePreview() {
 
 async function openSimilar(fileId) {
   const seq = state.similarSeq = (state.similarSeq || 0) + 1;
+  hideHoverPreview();
+  setSimilarTitle("results.similarFiles");
+  $("modal-grid").innerHTML = '<p class="settings-note" role="status">' + esc(t("status.checking")) + '</p>';
+  $("modal").classList.add("open");
   try {
     // Document neighbours come from file vectors (/api/similar-files);
     // screenshots use the visual route (/api/similar). Both are read-only.
@@ -106,14 +110,32 @@ async function openSimilar(fileId) {
     } else {
       const data = await api(`/api/similar?id=${fileId}`);
       if (seq !== state.similarSeq) return;
+      setSimilarTitle("results.similarImages");
       $("modal-grid").innerHTML = (data.images || []).length
         ? data.images.map(shot).join("")
         : `<div class="empty" style="min-height:120px"><p>${esc(t("results.nothing"))}</p></div>`;
     }
-    $("modal").classList.add("open");
   } catch (error) {
-    if (seq === state.similarSeq) toast(error.message);
+    if (seq === state.similarSeq) {
+      $("modal-grid").innerHTML = '<p class="settings-note" role="status">'
+        + esc(t("preview.failed", { error: error.message })) + '</p>';
+    }
   }
+}
+
+function setSimilarTitle(key) {
+  const title = $("modal-title");
+  const modal = $("modal");
+  title.dataset.i18n = key;
+  title.textContent = t(key);
+  modal.dataset.i18nAria = key;
+  modal.setAttribute("aria-label", t(key));
+}
+
+function closeSimilar() {
+  state.similarSeq = (state.similarSeq || 0) + 1;
+  $("modal").classList.remove("open");
+  $("modal-grid").innerHTML = "";
 }
 
 /* ---------------------------------------------------------------- why box */

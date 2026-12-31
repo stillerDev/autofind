@@ -1903,18 +1903,18 @@ function wire() {
   });
 
   // similar modal
-  $("modal-close").addEventListener("click", () => $("modal").classList.remove("open"));
+  $("modal-close").addEventListener("click", closeSimilar);
   $("modal").addEventListener("click", (event) => {
-    if (event.target === $("modal")) $("modal").classList.remove("open");
+    if (event.target === $("modal")) closeSimilar();
     const similarOpen = event.target.closest(".similar-row[data-open]");
     if (similarOpen) {
-      $("modal").classList.remove("open");
+      closeSimilar();
       openFile(similarOpen.dataset.open, false);
       return;
     }
     const shotEl = event.target.closest("[data-preview]");
     if (shotEl) {
-      $("modal").classList.remove("open");
+      closeSimilar();
       openPreview(Number(shotEl.dataset.preview));
     }
   });
@@ -2108,8 +2108,8 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     if ($("boot")) { skipBoot(); return; }
     if (!$("annotate").hidden) { closeAnnotate(); return; }
+    if ($("modal").classList.contains("open")) { closeSimilar(); return; }
     if ($("preview").classList.contains("open")) { closePreview(); return; }
-    if ($("modal").classList.contains("open")) { $("modal").classList.remove("open"); return; }
     if ($("settings").classList.contains("open")) { setSettings(false); return; }
     if ($("wall-editor").classList.contains("open")) { closeWallEditor(); return; }
     if ($("dups-drawer").classList.contains("open")) { setDups(false); return; }
