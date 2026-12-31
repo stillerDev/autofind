@@ -1934,11 +1934,15 @@ def _cmd_verify(args, config: IndexConfig, db_path: Path) -> int:
         rows = store.conn.execute("SELECT id, path, size, mtime FROM files").fetchall()
         missing = []
         changed = 0
+        unavailable = 0
         for row in rows:
             try:
                 st = os.stat(row["path"])
-            except OSError:
+            except (FileNotFoundError, NotADirectoryError):
                 missing.append((int(row["id"]), row["path"]))
+                continue
+            except (OSError, ValueError):
+                unavailable += 1
                 continue
             # The indexer treats a file as changed on size *or* mtime; verify
             # has to use the same rule or it silently misses edited files.
@@ -1947,7 +1951,10 @@ def _cmd_verify(args, config: IndexConfig, db_path: Path) -> int:
                 changed += 1
         for _, path in missing:
             print(f"  missing: {path}")
-        print(f"checked {len(rows)}: {len(missing)} missing, {changed} changed")
+        status = f"checked {len(rows)}: {len(missing)} missing, {changed} changed"
+        if unavailable:
+            status += f", {unavailable} unavailable"
+        print(status)
         if args.prune and missing:
             found = [finders.Found(path=path, name="", kind="", size=0, mtime=0)
                      for _, path in missing]

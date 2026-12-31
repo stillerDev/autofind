@@ -68,6 +68,17 @@ def duplicates(conn: sqlite3.Connection, limit: int = 50) -> list[Found]:
     )
 
 
+def _is_missing(path: str) -> bool:
+    """Only a confirmed missing path is a candidate for index cleanup."""
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except (OSError, ValueError):
+        return False  # unavailable, not proof of disappearance
+    return False
+
+
 def dead_paths(conn: sqlite3.Connection, limit: int = 100000) -> list[Found]:
     """Indexed paths that vanished from disk. Score is meaningless here; the
     caller decides whether to just list them or prune."""
@@ -78,7 +89,7 @@ def dead_paths(conn: sqlite3.Connection, limit: int = 100000) -> list[Found]:
     ).fetchall()
     found = []
     for r in rows:
-        if not os.path.exists(r[0]):
+        if _is_missing(r[0]):
             found.append(Found(path=r[0], name=r[1], kind=r[2], size=int(r[3] or 0),
                                mtime=float(r[4] or 0)))
         if len(found) >= limit:
@@ -108,6 +119,10 @@ def prune_dead(store, found: list[Found]) -> int:
     """
     removed = 0
     for item in found:
+        # A file can reappear after the report was generated. Never discard
+        # its indexed metadata on the strength of the stale observation.
+        if not _is_missing(item.path):
+            continue
         row = store.get_file(item.path)
         if row is None:
             continue
