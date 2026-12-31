@@ -2311,9 +2311,17 @@ class Store:
         return self.conn.execute("SELECT * FROM images WHERE sha256 = ?", (sha256,)).fetchone()
 
     def live_image_twin(self, sha256, path: str) -> sqlite3.Row | None:
+        return self._live_image_twin(sha256, path, include_payload=True)
+
+    def has_live_image_twin(self, sha256, path: str) -> bool:
+        """Existence checks never load the canonical thumbnail or OCR blob."""
+        return self._live_image_twin(sha256, path, include_payload=False) is not None
+
+    def _live_image_twin(self, sha256, path: str, *, include_payload: bool) -> sqlite3.Row | None:
         # A stale image row is not a usable canonical copy. Metadata from the
         # actual file must still match the generation represented by the row.
-        for row in self.conn.execute("SELECT * FROM images WHERE sha256 = ? AND path <> ?", (sha256, path)):
+        columns = "*" if include_payload else "path,size,mtime"
+        for row in self.conn.execute(f"SELECT {columns} FROM images WHERE sha256 = ? AND path <> ?", (sha256, path)):
             try:
                 stamp = Path(row["path"]).stat()
             except OSError:
@@ -2336,7 +2344,7 @@ class Store:
             return False
         if row["image_id"] is not None and row["image_digest"] == row["sha256"]:
             return True
-        return self.live_image_twin(row["sha256"], path) is not None
+        return self.has_live_image_twin(row["sha256"], path)
 
     def image_by_file_id(self, file_id: int) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM images WHERE file_id = ?", (file_id,)).fetchone()

@@ -654,8 +654,8 @@ def _index_image(entry, config: IndexConfig, store: Store, embedder, visual, sta
 
     digest = sha256_file(entry.path)
     store.relocate_stale(digest, entry.path)
-    duplicate = store.live_image_twin(digest, entry.path)
-    if not force and duplicate is not None:
+    duplicate = store.has_live_image_twin(digest, entry.path)
+    if not force and duplicate:
         # Keep the copy's file row so name search and the duplicates report
         # still see it — the twin carries the OCR and the image row.
         store.record_name_only(entry.path, entry.size, entry.mtime, digest, "image")

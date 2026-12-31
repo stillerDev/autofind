@@ -138,7 +138,7 @@ def _store_prepared(
         store.record_name_only(entry.path, entry.size, entry.mtime, digest, entry.kind, expect_new=fresh and moved is None)
         stats.skipped += 1
         return status
-    if not force and entry.kind == "image" and store.live_image_twin(digest, entry.path) is not None:
+    if not force and entry.kind == "image" and store.has_live_image_twin(digest, entry.path):
         store.record_name_only(entry.path, entry.size, entry.mtime, digest, entry.kind, expect_new=fresh and moved is None)
         stats.duplicates += 1
         stats.skipped += 1

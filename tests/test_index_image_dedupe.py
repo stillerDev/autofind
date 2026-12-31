@@ -35,6 +35,50 @@ class ImageDedupeTests(unittest.TestCase):
             sqlite3.connect(db_path).close()
             self.assertIsNone(find_twin_image(db_path, "wanted", 7))
 
+    def test_live_twin_existence_avoids_payload_and_keeps_stale_fallback(self):
+        from core.embed import HashingEmbedder
+        from core.store import Store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            digest = b"same-digest"
+            stale = root / "stale.png"
+            live = root / "live.png"
+            alias = root / "alias.png"
+            for path in (stale, live, alias):
+                path.write_bytes(b"same bytes")
+            thumb = b"x" * (512 * 1024)
+            embedder = HashingEmbedder()
+            with Store(root / "index.db", embedder.name, embedder.dim) as store:
+                for path in (stale, live):
+                    stamp = path.stat()
+                    fid = store.upsert_file(str(path), stamp.st_size, stamp.st_mtime, digest, "image")
+                    store.upsert_image(str(path), fid, digest, 1, 1, stamp.st_size,
+                                       stamp.st_mtime, thumb, "ocr", "test", None)
+                stamp = alias.stat()
+                store.record_name_only(str(alias), stamp.st_size, stamp.st_mtime, digest, "image")
+                store.commit()
+                stale.unlink()
+                trace = []
+                store.conn.set_trace_callback(trace.append)
+                try:
+                    self.assertTrue(store.has_live_image_twin(digest, str(alias)))
+                    self.assertTrue(store.image_payload_available(str(alias)))
+                finally:
+                    store.conn.set_trace_callback(None)
+                self.assertTrue(any("SELECT path,size,mtime FROM images" in sql for sql in trace))
+                self.assertFalse(any("SELECT * FROM images" in sql for sql in trace))
+                full = store.live_image_twin(digest, str(alias))
+                self.assertEqual(full["path"], str(live))
+                self.assertEqual(full["thumb"], thumb)
+                self.assertEqual(full["ocr_text"], "ocr")
+                # The public payload lookup and narrow check share the same
+                # timestamp/size proof, including an exhausted stale family.
+                live.write_bytes(b"changed size")
+                self.assertFalse(store.has_live_image_twin(digest, str(alias)))
+                self.assertIsNone(store.live_image_twin(digest, str(alias)))
+                self.assertFalse(store.image_payload_available(str(alias)))
+
     def test_exact_pixel_comparison_checks_size_mode_and_content(self):
         from PIL import Image
 
