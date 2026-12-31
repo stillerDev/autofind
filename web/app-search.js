@@ -363,7 +363,7 @@ function card(hit, index, order = 0) {
   ).join("");
   const similar = `<button class="gact" data-similar="${hit.file_id}">${esc(t("card.similar"))}</button>`;
   const group = hit.group_size > 1
-    ? `<button class="badge b-group" data-group="${hit.file_id}"
+    ? `<button class="badge b-group" aria-expanded="false" data-group="${hit.file_id}"
          title="${esc(t("card.showAll", { n: hit.group_size }))}">${hit.group_size}×</button>`
     : "";
   const channels = (hit.channels || [])

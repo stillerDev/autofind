@@ -2206,26 +2206,37 @@ function runToken(token) {
 
 async function toggleGroup(button) {
   const cardNode = button.closest(".gcard");
-  const existing = cardNode.parentElement.querySelector(`.group-list[data-for="${button.dataset.group}"]`);
-  if (existing) { existing.remove(); button.classList.remove("open"); return; }
+  const existing = cardNode.querySelector(`.group-list[data-for="${button.dataset.group}"]`);
+  if (existing) {
+    existing.remove();
+    button.classList.remove("open");
+    button.setAttribute("aria-expanded", "false");
+    return;
+  }
   const hit = visibleHits()[Number(cardNode.dataset.index)];
   if (!hit || !hit.group_members || !hit.group_members.length) return;
   button.classList.add("open");
+  button.setAttribute("aria-expanded", "true");
   const list = document.createElement("div");
   list.className = "group-list";
   list.dataset.for = button.dataset.group;
   list.innerHTML = `<p class="settings-note">${esc(t("status.checking"))}</p>`;
-  cardNode.parentElement.appendChild(list);
-  const rows = await Promise.all(
+  (cardNode.querySelector(".gbody") || cardNode).appendChild(list);
+  const results = await Promise.allSettled(
     hit.group_members.slice(0, 24).map((id) =>
-      api(`/api/preview?id=${id}&chars=0`).catch(() => null)),
+      api(`/api/preview?id=${id}&chars=0`)),
   );
+  if (cardNode.querySelector(".group-list") !== list) return;
+  const rows = results.filter((result) => result.status === "fulfilled").map((result) => result.value);
+  const failure = results.find((result) => result.status === "rejected");
   list.innerHTML = rows.filter(Boolean).map((row) => `
     <div class="group-row">
       <button class="g-name" data-open="${row.file_id}">${esc(row.name)}</button>
       <span class="g-meta">${fmtSize(row.size)} · ${fmtDate(row.mtime)}</span>
       <button class="gact" data-reveal="${row.file_id}">${esc(t("card.folder"))}</button>
-    </div>`).join("");
+    </div>`).join("") + (failure
+      ? `<p class="settings-note">${esc(t("preview.failed", { error: failure.reason?.message || String(failure.reason) }))}</p>`
+      : "");
 }
 
 document.addEventListener("keydown", (event) => {
