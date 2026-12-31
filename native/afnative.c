@@ -14,6 +14,7 @@
 #include <Python.h>
 #ifdef _WIN32
 #include <windows.h>
+#include <io.h>
 #endif
 #include <stdio.h>
 #include <stdint.h>
@@ -23,6 +24,7 @@
 /* One shared default with core/config.py MAX_FILE_BYTES. */
 #define AF_DEFAULT_CAP (20 * 1024 * 1024)
 #define AF_INITIAL_READ (4 * 1024)
+#define AF_READ_CHUNK (1024 * 1024)
 
 #ifdef _WIN32
 /* Opt into extended-length paths: without \\?\ Windows caps paths at 260
@@ -187,6 +189,20 @@ static int af_bad_cap(Py_ssize_t cap) {
 }
 
 /* CRT reader — the portable baseline. */
+/* A length from the opened file is only an allocation hint: files can grow,
+   shrink, or supply short reads. Read to actual EOF/the configured cap, but
+   do not allocate and ask Windows to pin the full cap for a 4 KiB+ file. */
+static size_t af_grow_capacity(size_t current, size_t cap, int64_t hint) {
+    if (hint >= 0 && (uint64_t)hint >= current) {
+        return (uint64_t)hint >= cap ? cap : (size_t)hint + 1;
+    }
+    return current > cap - current ? cap : current * 2;
+}
+
+static size_t af_read_size(size_t remaining) {
+    return remaining < AF_READ_CHUNK ? remaining : AF_READ_CHUNK;
+}
+
 static PyObject *af_read_text_digest(PyObject *self, PyObject *args) {
     PyObject *path_obj = NULL;
     Py_ssize_t cap = AF_DEFAULT_CAP;
@@ -206,24 +222,22 @@ static PyObject *af_read_text_digest(PyObject *self, PyObject *args) {
     /* The read is the slow part. Let other threads run while the disk works;
        a ThreadPool can then overlap I/O instead of paying for process IPC. */
     Py_BEGIN_ALLOW_THREADS
-    /* A short fread is not EOF: pipes and network files can return less than
-       requested. Loop until the cap is filled or the stream really ends. */
-    while (n < first) {
-        size_t got = fread(buf + n, 1, first - n, f);
+    /* A short fread is not EOF. Only query file size after reaching the
+       existing small-file fast-path boundary. On further growth, double the
+       allocation within the cap and keep reading. */
+    size_t allocated = first;
+    while (n < (size_t)cap) {
+        if (n == allocated) {
+            int64_t hint = allocated == first ? _filelengthi64(_fileno(f)) : -1;
+            size_t next = af_grow_capacity(allocated, (size_t)cap, hint);
+            unsigned char *grown = (unsigned char*)realloc(buf, next);
+            if (!grown) { oom = 1; break; }
+            buf = grown;
+            allocated = next;
+        }
+        size_t got = fread(buf + n, 1, af_read_size(allocated - n), f);
         if (!got) { if (ferror(f)) oom = 2; break; }
         n += got;
-    }
-    if (!oom && n == first && cap > (Py_ssize_t)first) {
-        unsigned char *grown = (unsigned char*)realloc(buf, (size_t)cap);
-        if (!grown) { oom = 1; }
-        else {
-            buf = grown;
-            while (n < (size_t)cap) {
-                size_t got = fread(buf + n, 1, (size_t)cap - n, f);
-                if (!got) { if (ferror(f)) oom = 2; break; }
-                n += got;
-            }
-        }
     }
     fclose(f);
     Py_END_ALLOW_THREADS
@@ -254,26 +268,24 @@ static PyObject *af_read_text_digest_win32(PyObject *self, PyObject *args) {
     size_t n = 0;
     int oom = 0, failed = 0;
     Py_BEGIN_ALLOW_THREADS
-    /* ReadFile may legally return fewer bytes than requested; treat that as
-       EOF only when it returns zero with no error, never as a short file. */
-    while (n < first) {
+    /* ReadFile may return fewer bytes than requested, so short reads are
+       never treated as EOF. Bound each read (including very high byte caps). */
+    size_t allocated = first;
+    while (n < (size_t)cap) {
+        if (n == allocated) {
+            LARGE_INTEGER length;
+            int64_t hint = -1;
+            if (allocated == first && GetFileSizeEx(h, &length)) hint = length.QuadPart;
+            size_t next = af_grow_capacity(allocated, (size_t)cap, hint);
+            unsigned char *grown = (unsigned char*)realloc(buf, next);
+            if (!grown) { oom = 1; break; }
+            buf = grown;
+            allocated = next;
+        }
         got = 0;
-        if (!ReadFile(h, buf + n, (DWORD)(first - n), &got, NULL)) { failed = 1; break; }
+        if (!ReadFile(h, buf + n, (DWORD)af_read_size(allocated - n), &got, NULL)) { failed = 1; break; }
         if (!got) break;
         n += got;
-    }
-    if (!failed && n == first && cap > (Py_ssize_t)first) {
-        unsigned char *grown = (unsigned char*)realloc(buf, (size_t)cap);
-        if (!grown) { oom = 1; }
-        else {
-            buf = grown;
-            while (n < (size_t)cap) {
-                got = 0;
-                if (!ReadFile(h, buf + n, (DWORD)((size_t)cap - n), &got, NULL)) { failed = 1; break; }
-                if (!got) break;
-                n += got;
-            }
-        }
     }
     CloseHandle(h);
     Py_END_ALLOW_THREADS

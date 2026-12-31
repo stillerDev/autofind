@@ -72,6 +72,21 @@ class NativeTextTests(unittest.TestCase):
     def test_cap_truncates_bytes(self):
         self._check(("abcdefghij" * 20).encode("utf-8"), cap=37)
 
+    def test_read_boundaries_around_small_buffer_and_chunk_limit(self):
+        for size in (0, 1, 4095, 4096, 4097, 8192, 1_048_575, 1_048_576, 1_048_577):
+            data = (b"sample line\n" * ((size // 12) + 1))[:size]
+            for cap in sorted({0, max(0, size - 1), size, size + 1, 20 * 1024 * 1024}):
+                with self.subTest(size=size, cap=cap):
+                    self._check(data, cap=cap)
+
+    def test_small_document_is_not_truncated_with_large_configured_cap(self):
+        self._check(b"x" * (4096 + 17), cap=1024 * 1024 * 1024)
+
+    def test_large_multibyte_document_crosses_read_chunk_boundary(self):
+        data = ("Привет 日本語 invoice\n" * 100_000).encode("utf-8")
+        self._check(data)
+        self._check(data, cap=1_048_579)
+
 
 if __name__ == "__main__":
     unittest.main()
