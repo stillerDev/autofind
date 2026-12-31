@@ -4274,7 +4274,6 @@ class Store:
         needle = name.strip().lower()
         if not needle:
             return []
-        like = f"%{needle}%"
         offset = max(0, int(offset))
         try:
             rows = []
@@ -4287,25 +4286,25 @@ class Store:
                     "SELECT s.id, s.name, s.kind, s.line, s.text, "
                     "       f.id AS file_id, f.path, f.name AS file_name, f.kind AS file_kind "
                     "FROM symbols s JOIN files f ON f.id = s.file_id "
-                    "WHERE s.lowered = ? AND s.lowered LIKE ? "
+                    "WHERE s.lowered = ? "
                     "ORDER BY length(s.name), f.path, s.line, s.id LIMIT ? OFFSET ?",
-                    (needle, like, limit, offset),
+                    (needle, limit, offset),
                 ).fetchall()
             if len(rows) != limit or limit <= 0:
                 # A partially filled exact tier is not enough evidence:
-                # keep the original global ranking, wildcard semantics and
+                # keep the original global ranking, literal semantics and
                 # pagination rather than silently dropping prefix matches.
                 rows = self.conn.execute(
                     "SELECT s.id, s.name, s.kind, s.line, s.text, "
                     "       f.id AS file_id, f.path, f.name AS file_name, f.kind AS file_kind "
                     "FROM symbols s JOIN files f ON f.id = s.file_id "
-                    "WHERE s.lowered LIKE ? "
+                    "WHERE instr(s.lowered, ?) > 0 "
                     "ORDER BY CASE "
                     "  WHEN s.lowered = ? THEN 0 "
-                    "  WHEN s.lowered LIKE ? THEN 1 "
+                    "  WHEN instr(s.lowered, ?) = 1 THEN 1 "
                     "  ELSE 2 END, length(s.name), f.path, s.line "
                     "LIMIT ? OFFSET ?",
-                    (like, needle, f"{needle}%", limit, offset),
+                    (needle, needle, needle, limit, offset),
                 ).fetchall()
         except sqlite3.OperationalError as exc:
             _reraises_unless_missing(exc)

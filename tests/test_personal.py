@@ -194,6 +194,25 @@ class SymbolSearchTests(PersonalBase):
         self.assertEqual(names[0], "parse_query")
         self.assertIn("_parse_query_legacy", names)
 
+    def test_symbol_search_underscore_is_literal_and_prefix_order_is_exact(self):
+        file_id = self.file_id("engine.py")
+        store = self.store(False)
+        try:
+            store.replace_symbols(file_id, [
+                ("aXb", "function", 1, "def aXb(): pass"),
+                ("a_b", "function", 2, "def a_b(): pass"),
+                ("a_b_long", "function", 3, "def a_b_long(): pass"),
+                ("_a_b", "function", 4, "def _a_b(): pass"),
+            ])
+            store.commit()
+            names = [row["name"] for row in store.find_symbols("A_B")]
+            self.assertEqual(names, ["a_b", "a_b_long", "_a_b"])
+            self.assertEqual([row["name"] for row in store.find_symbols("a_b", 1, 1)],
+                             ["a_b_long"])
+            self.assertEqual(store.find_symbols("%"), [])
+        finally:
+            store.close()
+
     def test_search_by_symbol_returns_the_definition_as_the_snippet(self):
         store = self.store()
         try:

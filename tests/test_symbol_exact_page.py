@@ -32,10 +32,10 @@ def test_indexed_exact_symbol_page_matches_canonical_full_ranking(tmp_path):
                     "SELECT s.id,s.name,s.kind,s.line,s.text,f.id AS file_id,f.path,"
                     "f.name AS file_name,f.kind AS file_kind "
                     "FROM symbols s JOIN files f ON f.id=s.file_id "
-                    "WHERE s.lowered LIKE ? ORDER BY CASE WHEN s.lowered=? THEN 0 "
-                    "WHEN s.lowered LIKE ? THEN 1 ELSE 2 END,length(s.name),f.path,s.line "
+                    "WHERE instr(s.lowered, ?) > 0 ORDER BY CASE WHEN s.lowered=? THEN 0 "
+                    "WHEN instr(s.lowered, ?) = 1 THEN 1 ELSE 2 END,length(s.name),f.path,s.line "
                     "LIMIT ? OFFSET ?",
-                    (f"%{needle}%", needle, f"{needle}%", limit, max(0, offset)),
+                    (needle, needle, needle, limit, max(0, offset)),
                 ).fetchall()
                 return [dict(row) for row in rows]
 
