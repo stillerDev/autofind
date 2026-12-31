@@ -41,7 +41,7 @@ check("welcome replay reopens the setup screen",
   js.includes("autofind.minimal.onboarded") &&
   /scr-replay[\s\S]{0,600}showScreen\("setup"\)/.test(js));
 check("indexing from setup continues to the launcher when the job is done",
-  js.includes("startIndex(true)") &&
+  js.includes("startIndex(true, selectedRoots)") &&
   /advance[\s\S]{0,600}showScreen\("launcher"\)/.test(js));
 
 check("setup has a language switcher like the classic onboarding",

@@ -720,15 +720,24 @@ function setIndexBusy(busy) {
   $("settings-save-reindex").disabled = busy;
 }
 
-async function startIndex(advance = false) {
+async function startIndex(advance = false, selectedRoots = null) {
   if (indexBusy) return;
   setIndexBusy(true);
   clearTimeout(hideProgressTimer);
   $("idx-progress").hidden = false;
   setProgress(0, 0, 0, "scan", true);
   try {
-    const status = await api("/api/status");
-    await postJSON("/api/index", { roots: (status && status.default_roots) || [], prune: false });
+    let roots = selectedRoots;
+    if (roots === null) {
+      // The status endpoint recommends built-in folders only. User-added
+      // folders are in the saved indexing rules, including disabled defaults.
+      const [status, saved] = await Promise.all([api("/api/status"), api("/api/rules")]);
+      const rules = saved?.roots || {};
+      roots = [...new Set([...Object.keys(rules), ...(status?.default_roots || [])])]
+        .filter((path) => rules[path]?.enabled !== false);
+    }
+    if (!roots.length) throw new Error(t("minimal.emptyRoots"));
+    await postJSON("/api/index", { roots, prune: false });
   } catch (error) {
     paint("idx-status", t("minimal.progress.error", { error: error.message }));
     setIndexBusy(false);
@@ -878,7 +887,9 @@ function addSetupFolder() {
   const input = $("setup-path");
   const path = input.value.trim();
   if (!path) return;
-  const existing = setupState.defaultRoots.includes(path);
+  // Rerendering must preserve choices made before the user adds a folder.
+  setupState.rules = { ...setupState.rules, ...setupRootsFromBoxes() };
+  const existing = setupState.defaultRoots.includes(path) || path in setupState.rules;
   if (!existing) setupState.defaultRoots.push(path);
   input.value = "";
   renderSetupRoots();
@@ -896,14 +907,20 @@ window.addEventListener("keydown", (event) => {
 }, true);
 
 $("setup-start").addEventListener("click", async () => {
+  const rules = setupRootsFromBoxes();
+  const selectedRoots = Object.keys(rules).filter((path) => rules[path].enabled !== false);
+  if (!selectedRoots.length) {
+    setupNote(t("setup.rootsEmpty"));
+    return;
+  }
   try {
-    await postJSON("/api/rules", { roots: setupRootsFromBoxes() });
+    await postJSON("/api/rules", { roots: rules });
   } catch (error) {
     setupNote(t("setup.error", { error: error.message }));
     return;
   }
   setupNote(t("setup.progress"));
-  startIndex(true);
+  startIndex(true, selectedRoots);
 });
 
 $("setup-next").addEventListener("click", () => {

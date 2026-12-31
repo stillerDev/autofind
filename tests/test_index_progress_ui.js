@@ -11,7 +11,7 @@ function fixture(progress) {
   let starts = 0, finished = 0;
   const ctx = vm.createContext({
     $: id => nodes[id] ??= {textContent:"", style:{}, disabled:false},
-    api: async url => url === "/api/status" ? {default_roots:[]} : progress(),
+    api: async url => url === "/api/status" ? {default_roots:["fixture-root"]} : url === "/api/rules" ? {roots:{}} : progress(),
     postJSON: async () => { starts++; },
     setTimeout: fn => { timers.push(fn); return timers.length; },
     setInterval: fn => { timers.push(fn); return timers.length; },
