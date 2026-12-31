@@ -233,31 +233,36 @@ async function runSearch(options = {}) {
   }
 }
 
-function clearChip(source, kind) {
-  const input = $("q");
-  if (!source) return;
+function chipSourceSpans(value, source, kind) {
+  if (!source) return [];
   if (kind === "alias") {
     // Match the dictionary's whole-word behavior, including case, and leave
     // explicit key:value tokens intact even if their values contain the alias.
     const escaped = source.replace(/[.*+?^$()|[\]\\{}]/g, "\\$&");
     const pattern = new RegExp("(?<![\\p{L}\\p{N}_:-])" + escaped + "(?![\\p{L}\\p{N}_-])", "giu");
-    const protectedSpans = querySegments(input.value)
+    const protectedSpans = querySegments(value)
       .filter((segment) => !/^-?"/.test(segment.raw) && segment.raw.includes(":"));
-    input.value = input.value.replace(pattern, (match, offset) =>
-      protectedSpans.some((segment) => segment.start < offset + match.length && offset < segment.end)
-        ? match : "").trim();
-  } else {
-    const token = querySegments(input.value).find((item) => item.raw === source);
-    if (token) {
-      input.value = (input.value.slice(0, token.start) + " " + input.value.slice(token.end)).trim();
-    } else if (/^(?:-|")|^[^\s":]+:/.test(source)) {
-      // The input changed since this explicit filter was displayed. Do not
-      // fall back to replacing unrelated text inside a larger literal.
-      return;
-    } else {
-      input.value = input.value.replace(source, " ").trim();
-    }
+    return Array.from(value.matchAll(pattern), (match) => ({
+      start: match.index, end: match.index + match[0].length,
+    })).filter((span) => !protectedSpans.some((segment) =>
+      segment.start < span.end && span.start < segment.end));
   }
+  const token = querySegments(value).find((item) => item.raw === source);
+  if (token) return [token];
+  if (/^(?:-|")|^[^\s":]+:/.test(source)) return [];
+  const start = value.indexOf(source);
+  return start < 0 ? [] : [{ start, end: start + source.length }];
+}
+
+function clearChip(source, kind) {
+  const input = $("q");
+  const spans = chipSourceSpans(input.value, source, kind);
+  if (!spans.length) return;
+  let value = input.value;
+  for (const { start, end } of spans.reverse()) {
+    value = value.slice(0, start) + (kind === "alias" ? "" : " ") + value.slice(end);
+  }
+  input.value = value.trim();
   clearTimeout(state.timer);
   runSearch();
   input.focus();

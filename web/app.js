@@ -2760,8 +2760,8 @@ function wireFeatures() {
       if (chip) {
         const input = $("q");
         input.focus();
-        const at = input.value.indexOf(chip.source || chip.raw);
-        if (at >= 0) input.setSelectionRange(at, at + (chip.source || chip.raw).length);
+        const [span] = chipSourceSpans(input.value, chip.source || chip.raw, chip.kind);
+        if (span) input.setSelectionRange(span.start, span.end);
       }
       return;
     }

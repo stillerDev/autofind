@@ -41,7 +41,7 @@ function tokenFixture(input){
   const q={value:input,focus(){}};
   const ctx=vm.createContext({$:()=>q,state:{},runSearch(){},clearTimeout(){}});
   vm.runInContext(app.slice(app.indexOf("const FILTER_TOKEN_RE"),app.indexOf("/* Token autocomplete")),ctx);
-  vm.runInContext(search.slice(search.indexOf("function clearChip("),search.indexOf("/* -------------------------------------------------------------- result card")),ctx);
+  vm.runInContext(search.slice(search.indexOf("function chipSourceSpans("),search.indexOf("/* -------------------------------------------------------------- result card")),ctx);
   return {ctx,q};
 }
 test("quoted literal filter-looking text is not emitted as a removable chip",()=>{
@@ -95,4 +95,30 @@ test("a backend chip with semantic raw and exact quoted source renders only once
   vm.runInContext(source.slice(start,source.indexOf("function applyWithin(",start)),f.ctx);
   vm.runInContext("renderQueryChips()",f.ctx);
   assert.equal(host._chips.length,1);
+});
+
+function editFixture(input,chip){
+  const f=tokenFixture(input);
+  let onClick;
+  const bar={_chips:[chip],addEventListener(_,fn){onClick=fn;}};
+  f.q.setSelectionRange=(a,b)=>{f.q.selection=[a,b];};
+  f.ctx.$=id=>id==="q"?f.q:bar;
+  const a=app.indexOf('const bar = $("query-chips");',app.indexOf("// Query toolbar: chips"));
+  vm.runInContext(app.slice(a,app.indexOf('bar?.addEventListener("input"',a)),f.ctx);
+  onClick({target:{closest:selector=>selector==="[data-chip-edit]"?{dataset:{chipEdit:"0"}}:null}});
+  return f.q;
+}
+test("editing a filter chip selects its actual token, not earlier identical text in a literal",()=>{
+  const text='"literal type:pdf" type:pdf';
+  const q=editFixture(text,{kind:"type",source:"type:pdf"});
+  const at=text.lastIndexOf("type:pdf");
+  assert.deepEqual(q.selection,[at,at+"type:pdf".length]);
+});
+test("editing an alias chip selects a real case-insensitive alias rather than a longer word",()=>{
+  const q=editFixture("cvs CV",{kind:"alias",source:"cv"});
+  assert.deepEqual(q.selection,[4,6]);
+});
+test("editing an obsolete explicit chip does not select unrelated literal text",()=>{
+  const q=editFixture('"literal type:pdf"',{kind:"type",source:"type:pdf"});
+  assert.equal(q.selection,undefined);
 });
