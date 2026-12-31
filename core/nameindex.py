@@ -33,7 +33,7 @@ import sqlite3
 import threading
 import time
 from array import array
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from itertools import chain
 from pathlib import Path
 
@@ -75,6 +75,11 @@ def scope_index_enabled() -> bool:
 def bounded_name_memory_enabled() -> bool:
     """Experimental profile: keep listing keys and fuzzy worksets bounded."""
     return os.environ.get("AUTOFIND_BOUNDED_NAME_MEMORY", "0") == "1"
+
+
+def streaming_name_build_enabled() -> bool:
+    """Experimental cold-build path, preserving the existing sidecar format."""
+    return os.environ.get("AUTOFIND_STREAM_NAME_BUILD", "0") == "1"
 
 
 ALPHA_VERSION = 3  # v3: blobs carry the trailing NUL that closes the last record
@@ -586,6 +591,96 @@ class NameIndex:
             paths.append(path)
             kinds.append(row["kind"])
         return cls(ids, masks, names, lowered, paths, kinds, sizes, mtimes, build_seconds)
+
+    @classmethod
+    def from_row_iter(cls, rows: Iterable, build_seconds: float = 0.0) -> NameIndex:
+        """Pack a SQLite row stream without retaining row objects or strings.
+
+        Grow four joined byte buffers and typed numeric buffers directly; no
+        list of SQLite rows or four lists of encoded strings is kept. The
+        resulting sidecar bytes and all array dtypes match the legacy builder.
+        """
+        ids, masks, sizes, mtimes = array("q"), array("q"), array("q"), array("d")
+        lengths, chars, codes = array("i"), array("i"), array("B")
+        blobs = [bytearray() for _ in range(4)]
+        offsets = [array("q", [0]) for _ in range(4)]
+        vocabulary: list[str] = []
+        seen: dict[str, int] = {}
+        for row in rows:
+            path = row["path"]
+            name = row["name"] or _basename(path)
+            lowered = name.lower()
+            ids.append(int(row["id"]))
+            masks.append(int(row["char_mask"] or 0) or char_mask(name))
+            sizes.append(int(row["size"] or 0))
+            mtimes.append(float(row["mtime"] or 0.0))
+            chars.append(len(lowered))
+            encoded_lower = lowered.encode("utf-8", "surrogatepass")
+            lengths.append(len(encoded_lower))
+            for blob, starts, encoded in zip(blobs, offsets, (
+                encoded_lower, name.encode("utf-8", "surrogatepass"),
+                path.encode("utf-8", "surrogatepass"),
+                path.lower().encode("utf-8", "surrogatepass"),
+            )):
+                blob.extend(encoded)
+                blob.append(0)
+                starts.append(len(blob))
+            kind = row["kind"]
+            code = seen.get(kind)
+            if code is None:
+                code = len(vocabulary)
+                seen[kind] = code
+                vocabulary.append(kind)
+            codes.append(code)
+
+        # Freeze buffers without retaining mutable aliases. The legacy alpha
+        # table is generated in bounded chunks (an O(blob length) argsort
+        # otherwise uses several simultaneous per-byte integer arrays).
+        blob_arrays = []
+        for i in range(len(blobs)):
+            blob_arrays.append(np.frombuffer(bytes(blobs[i]), dtype=np.uint8))
+            blobs[i] = bytearray()
+        flat = blob_arrays[0]
+        # Count every byte in bounded tiles; no int64 conversion of the entire
+        # string buffer. Ignore NUL and non-ASCII bytes exactly as before.
+        chunk_size = 512 * 1024
+        counts = np.zeros(256, dtype=np.int64)
+        for start in range(0, len(flat), chunk_size):
+            counts += np.bincount(flat[start:start + chunk_size], minlength=256)
+        starts = np.concatenate(([0], np.cumsum(
+            counts[ALPHABET_FIRST:ALPHABET_FIRST + len(ALPHABET_BYTES)]
+        ))).astype(np.int64, copy=False)
+        alpha = np.empty(int(starts[-1]), dtype=np.int32)
+        written = starts[:-1].copy()
+        for start in range(0, len(flat), chunk_size):
+            tile = flat[start:start + chunk_size]
+            known = (tile >= ALPHABET_FIRST) & (tile < ALPHABET_FIRST + len(ALPHABET_BYTES))
+            where = np.flatnonzero(known).astype(np.int32, copy=False)
+            values = tile[where]
+            order = np.argsort(values, kind="stable")
+            positions = where[order] + start
+            counts_tile = np.bincount(values - ALPHABET_FIRST, minlength=len(ALPHABET_BYTES))
+            tile_edges = np.concatenate(([0], np.cumsum(counts_tile)))
+            for column in np.flatnonzero(counts_tile):
+                target = written[column]
+                end = target + counts_tile[column]
+                alpha[target:end] = positions[tile_edges[column]:tile_edges[column + 1]]
+                written[column] = end
+        arrays = {
+            "ids": np.frombuffer(ids, dtype=np.int64),
+            "masks": np.frombuffer(masks, dtype=np.int64),
+            "sizes": np.frombuffer(sizes, dtype=np.int64),
+            "mtimes": np.frombuffer(mtimes, dtype=np.float64),
+            "name_len": np.frombuffer(lengths, dtype=np.int32),
+            "name_chars": np.frombuffer(chars, dtype=np.int32),
+            "kind_codes": np.frombuffer(codes, dtype=np.uint8),
+            "kind_vocab": np.array(vocabulary, dtype=np.str_),
+            "alpha_starts": starts,
+            "alpha_positions": alpha,
+        }
+        for key, buffer in zip(("offsets", "name_offsets", "path_offsets", "path_lower_offsets"), offsets):
+            arrays[key] = np.frombuffer(buffer, dtype=np.int64)
+        return cls.from_arrays(arrays, build_seconds=build_seconds, blobs=tuple(blob_arrays))
 
     # ------------------------------------------------------------------ query
 
@@ -1475,14 +1570,26 @@ def _build(store) -> NameIndex:
         if not _can_persist_sidecar(store):
             _discard_sidecars(store)
     started = time.perf_counter()
-    try:
-        rows = store.conn.execute(
-            "SELECT id, path, name, char_mask, kind, size, mtime FROM files"
-        ).fetchall()
-    except Exception:
-        rows = []
-    index = NameIndex.from_rows(rows, time.perf_counter() - started)
-    del rows  # The packed index has no references to source SQLite rows.
+    query = "SELECT id, path, name, char_mask, kind, size, mtime FROM files"
+    if streaming_name_build_enabled():
+        try:
+            cursor = store.conn.execute(query)
+        except Exception:
+            cursor = ()
+        try:
+            index = NameIndex.from_row_iter(cursor)
+        except sqlite3.Error:
+            # Like fetchall(), a failed SQLite iteration must not publish
+            # a partially built index.
+            index = NameIndex.from_rows([])
+        index.build_seconds = time.perf_counter() - started
+    else:
+        try:
+            rows = store.conn.execute(query).fetchall()
+        except Exception:
+            rows = []
+        index = NameIndex.from_rows(rows, time.perf_counter() - started)
+        del rows  # The packed index has no references to source SQLite rows.
     with _BM25_LOCK:
         if _can_persist_sidecar(store) and current_clock():
             try:
