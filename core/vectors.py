@@ -53,6 +53,7 @@ import tempfile
 import threading
 import time
 from array import array
+from collections.abc import Iterable
 from itertools import islice
 from pathlib import Path
 from typing import Any, cast
@@ -866,22 +867,25 @@ class HotLayer:
     def open(cls, path: str | Path, dim: int) -> HotLayer | None:
         try:
             path = Path(path)
-            raw = path.read_bytes()[:HOT_HEADER.size]
-            if len(raw) < HOT_HEADER.size:
-                return None
-            magic, version, stored_dim, count = HOT_HEADER.unpack(raw)
-            if magic != HOT_MAGIC or version != HOT_VERSION or stored_dim != dim:
-                return None
-            if count <= 0:
-                return None
-            expected = HOT_HEADER.size + count * 8 + count * dim * 4
-            if path.stat().st_size != expected:
-                return None
-            ids = np.fromfile(path, dtype=np.int64, count=count, offset=HOT_HEADER.size)
-            matrix = np.fromfile(
-                path, dtype=np.float32, count=count * dim,
-                offset=HOT_HEADER.size + count * 8,
-            ).reshape(count, dim)
+            # Read just the header, then use the same validated descriptor
+            # for ids and matrix. A concurrent atomic replacement must not mix
+            # metadata from the old sidecar with data from the new one.
+            with path.open("rb") as handle:
+                raw = handle.read(HOT_HEADER.size)
+                if len(raw) < HOT_HEADER.size:
+                    return None
+                magic, version, stored_dim, count = HOT_HEADER.unpack(raw)
+                if magic != HOT_MAGIC or version != HOT_VERSION or stored_dim != dim:
+                    return None
+                if count <= 0:
+                    return None
+                expected = HOT_HEADER.size + count * 8 + count * dim * 4
+                if os.fstat(handle.fileno()).st_size != expected:
+                    return None
+                ids = np.fromfile(handle, dtype=np.int64, count=count)
+                matrix = np.fromfile(handle, dtype=np.float32, count=count * dim).reshape(count, dim)
+                if len(ids) != count:
+                    return None
             if not ids.size:
                 return None
             return cls(np.ascontiguousarray(ids), matrix, dim)
@@ -901,6 +905,35 @@ class HotLayer:
             if vector.shape[0] == dim:
                 matrix[position] = vector
         return cls(ids, matrix, dim)
+
+    @classmethod
+    def from_row_iter(cls, rows: Iterable, dim: int, expected_count: int) -> HotLayer | None:
+        """Stream a delta without first retaining every SQLite row/blob.
+
+        Use the already-measured delta size; if a concurrent insert grew the
+        snapshot, collect only those extra rows and retain their original
+        order. A shorter snapshot remains visible to the caller's rebuild guard.
+        """
+        ids = array("q")
+        matrix = np.zeros((expected_count, dim), dtype=np.float32)
+        extras: list[np.ndarray] = []
+        zero = np.zeros(dim, dtype=np.float32)
+        for position, row in enumerate(rows):
+            ids.append(int(row["id"]))
+            vector = dequantize_vector(row["vec"], dim)
+            if vector.shape[0] != dim:
+                vector = zero
+            if position < expected_count:
+                matrix[position] = vector
+            else:
+                extras.append(vector)
+        if not ids:
+            return None
+        if extras:
+            matrix = np.concatenate((matrix, np.vstack(extras)), axis=0)
+        elif len(ids) < expected_count:
+            matrix = matrix[:len(ids)]
+        return cls(np.frombuffer(ids, dtype=np.int64), matrix, dim)
 
     def save(self, path: str | Path) -> bool:
         """Mirror the layer to disk, atomically. Best-effort: a failure to
@@ -1169,16 +1202,21 @@ class PackCache:
         if sidecar is not None:
             if sidecar.count == delta_rows and sidecar.max_id == table_key[1]:
                 return sidecar, True
-        rows = conn.execute(
+        cursor = conn.execute(
             "SELECT id, vec FROM vectors WHERE owner_type='chunk' AND id > ? ORDER BY id",
             (base_max,),
-        ).fetchall()
-        if len(rows) < delta_rows:
-            # Rows vanished between the (rows, max id) count and this read:
-            # another connection deleted without the epoch this connection
-            # can see yet. The base cannot be trusted — full build.
+        )
+        if os.environ.get("AUTOFIND_STREAM_VECTOR_PACK", "0") == "1":
+            hot = HotLayer.from_row_iter(cursor, dim, delta_rows)
+            count = hot.count if hot is not None else 0
+        else:
+            rows = cursor.fetchall()
+            count = len(rows)
+            hot = HotLayer.from_rows(rows, dim) if count >= delta_rows else None
+        if count < delta_rows:
+            # Rows vanished between the table count and this read: the base
+            # cannot be trusted, so rebuild instead of publishing a partial delta.
             return None, False
-        hot = HotLayer.from_rows(rows, dim)
         if hot is None:
             return None, True
         hot.save(hot_path(db_path))
