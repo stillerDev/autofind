@@ -22,6 +22,7 @@ from core.config import IndexConfig
 from core.embed import HashingEmbedder
 from core.indexer import run_index
 from core.mcp import McpServer
+from core.search import search_page
 from core.store import Store
 
 
@@ -74,6 +75,30 @@ class SealedMcpTests(unittest.TestCase):
         self.assertNotIn("VaultError", json.dumps(payload, ensure_ascii=False))
         self.assertTrue(payload["hits"], payload)
         self.assertIn("бюджет", payload["hits"][0]["snippet"].lower())
+
+    def test_first_search_waits_for_small_background_bm25_rebuild(self):
+        db, config = self._sealed(self.tmp)
+        store_mod.clear_bm25_cache()
+        # A stale/missing sidecar exercises the bounded first-query wait.
+        # The background builder must be able to publish before that wait ends.
+        with patch.object(Store, "_load_sealed_bm25", return_value=None):
+            payload = self._call(db, config, "search", {"query": "бюджет"})
+        self.assertTrue(payload["hits"], payload)
+        self.assertIn("бюджет", payload["hits"][0]["snippet"].lower())
+
+    def test_unsealed_small_index_still_uses_normal_search(self):
+        root = Path(self.tmp) / "corpus"
+        root.mkdir()
+        (root / "budget.txt").write_text("ordinary budget document with a clear searchable sentence for the test fixture", encoding="utf-8")
+        config = IndexConfig(home=Path(self.tmp) / "home")
+        db = Path(self.tmp) / "index.db"
+        embedder = HashingEmbedder()
+        store = Store(db, embedder.name, embedder.dim)
+        try:
+            run_index([root], config, store, embedder)
+            self.assertTrue(search_page(store, embedder, "budget").hits)
+        finally:
+            store.close()
 
     def test_read_snippet_returns_text_from_a_sealed_index(self):
         db, config = self._sealed(self.tmp)

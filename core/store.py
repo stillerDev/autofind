@@ -2685,49 +2685,51 @@ class Store:
                 # recent-searches row, so a key-keyed guard saw a new value on
                 # every query and started a fresh full rebuild each time.
                 budget = BM25_QUERY_WAIT_S if wait is None else max(0.0, wait)
-                with _BM25_LOCK:
-                    if _BM25.get("building_fp") != build_token:
-                        _BM25["building_fp"] = build_token
-                        threading.Thread(
-                            target=_build, daemon=True, name="af-bm25-build"
-                        ).start()
-                # Bounded wait: a small corpus finishes inside it and the query
-                # is answered in full; a big one answers degraded while the
-                # build keeps going, and the next query gets the index.
-                deadline = time.monotonic() + budget
-                while True:
-                    with _BM25_LOCK:
-                        if (_BM25.get("source_path") == key[0] and _BM25.get("fp") == fp
-                                and _BM25["index"] is not None):
-                            _BM25["key"] = key
-                            return _BM25["index"]
-                        if _BM25.get("building_fp") != build_token:
-                            return None  # the builder gave up
-                    if time.monotonic() >= deadline:
-                        return None
-                    time.sleep(0.02)
-            # Rebuild only when the corpus actually changed. The key carries
-            # the file stamps, and any commit moves them - including a
-            # recent-searches write, which has nothing to do with chunks.
-            # Gating on the fingerprint here is what keeps one search write
-            # from superseding an in-flight build every keystroke.
-            # The fingerprinted memmap sidecar serves a cold server in
-            # milliseconds and costs no private memory.
-            side = self._load_bm25_memmap(fp)
-            if side is not None:
-                _publish_bm25_index_locked(side)
-                _BM25["key"] = key
-                _BM25["source_path"] = key[0]
-                _BM25["fp"] = fp
-                return side
-            if _BM25.get("building_fp") != build_token and (
-                _BM25["index"] is None or _BM25.get("fp") != fp or cache_path != key[0]
-            ):
-                _BM25["building_fp"] = build_token
-                threading.Thread(
-                    target=_build, daemon=True, name="af-bm25-build"
-                ).start()
-        return None
+                if _BM25.get("building_fp") != build_token:
+                    _BM25["building_fp"] = build_token
+                    threading.Thread(
+                        target=_build, daemon=True, name="af-bm25-build"
+                    ).start()
+            else:
+                # Rebuild only when the corpus actually changed. The key carries
+                # the file stamps, and any commit moves them - including a
+                # recent-searches write, which has nothing to do with chunks.
+                # Gating on the fingerprint here is what keeps one search write
+                # from superseding an in-flight build every keystroke.
+                # The fingerprinted memmap sidecar serves a cold server in
+                # milliseconds and costs no private memory.
+                side = self._load_bm25_memmap(fp)
+                if side is not None:
+                    _publish_bm25_index_locked(side)
+                    _BM25["key"] = key
+                    _BM25["source_path"] = key[0]
+                    _BM25["fp"] = fp
+                    return side
+                if _BM25.get("building_fp") != build_token and (
+                    _BM25["index"] is None or _BM25.get("fp") != fp or cache_path != key[0]
+                ):
+                    _BM25["building_fp"] = build_token
+                    threading.Thread(
+                        target=_build, daemon=True, name="af-bm25-build"
+                    ).start()
+                return None
+
+        # Bounded sealed-index wait, deliberately outside the outer cache lock.
+        # The builder needs that same lock to publish its result. Sleeping with
+        # the outer reentrant lock held guarantees an empty first result until
+        # timeout, even when the small corpus was already rebuilt.
+        deadline = time.monotonic() + budget
+        while True:
+            with _BM25_LOCK:
+                if (_BM25.get("source_path") == key[0] and _BM25.get("fp") == fp
+                        and _BM25["index"] is not None):
+                    _BM25["key"] = key
+                    return _BM25["index"]
+                if _BM25.get("building_fp") != build_token:
+                    return None  # the builder gave up
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.02)
 
     def _chunks_fingerprint(self, clock: tuple | None = None) -> tuple[int, ...]:
         """(tokenizer layout, chunk count, max chunk id, content revision).
