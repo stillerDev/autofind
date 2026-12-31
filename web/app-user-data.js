@@ -678,7 +678,8 @@ function openAnnotate(mode, ids) {
 }
 
 async function submitAnnotate(mode, raw, targets = null) {
-  const clean = String(raw || "").trim().replace(/"/g, "");
+  // Annotation names are literal JSON values, not query syntax.
+  const clean = String(raw || "").trim();
   const ids = [...(targets ?? annotateIds)];
   const revision = annotateRevision;
   if (!clean || !ids.length) return;

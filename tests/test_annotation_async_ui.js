@@ -76,3 +76,24 @@ test("local tag chip and success label use the normalized value returned by the 
   assert.deepEqual(Array.from(f.ctx.state.hits[0].tags),["my tag"]);
   assert.equal(f.toasts[0].args.tag,"my tag");
 });
+
+
+test("applying existing tag chip preserves a literal quote in its actual name",async()=>{
+  const name='Client "review"';
+  const f=fixture((_url,opts)=>Promise.resolve({tag:JSON.parse(opts.body).tag}));
+  f.ctx.state.metaTags=[name];
+  f.open(1);
+  f.ctx.name=name;
+  await vm.runInContext('submitAnnotate("tag",name)',f.ctx);
+  assert.deepEqual(f.calls,[{tag:name,ids:[1],on:true}]);
+  assert.deepEqual(Array.from(f.ctx.state.hits[0].tags),[name]);
+});
+test("typing a quoted collection name creates that exact name, not another existing collection",async()=>{
+  const name='Project "A"';
+  const f=fixture((_url,opts)=>Promise.resolve({id:JSON.parse(opts.body).name===name?99:42}));
+  f.ctx.state.metaCollections=[{id:42,name:"Project A"},{id:99,name}];
+  f.open(1,"collection");
+  f.ctx.name=name;
+  await vm.runInContext('submitAnnotate("collection",name)',f.ctx);
+  assert.deepEqual(f.calls,[{action:"create",name},{action:"add",id:99,ids:[1]}]);
+});
