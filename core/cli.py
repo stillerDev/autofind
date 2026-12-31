@@ -2183,8 +2183,8 @@ def _cmd_vault(args, config: IndexConfig) -> int:
     """Inspect the key, or enable the portable passphrase-wrapped vault."""
     from . import vault as vault_mod
 
-    mode = vault_mod.key_mode(config.home)
     if args.action == "status":
+        mode = vault_mod.key_mode(config.home)
         data = {"mode": mode, "key": str(vault_mod.key_path(config.home)),
                 "present": bool(mode)}
         if args.json:
@@ -2194,22 +2194,33 @@ def _cmd_vault(args, config: IndexConfig) -> int:
             print(f"key file     {data['key']} ({'present' if mode else 'missing'})")
         return 0 if mode else 1
 
-    secret = args.passphrase or os.environ.get(vault_mod.PASSPHRASE_ENV)
-    if not secret:
-        try:
-            import getpass
+    from .applock import release, try_acquire
 
-            secret = getpass.getpass("vault passphrase (>= 8 characters): ")
-        except (EOFError, OSError):
-            print("no passphrase supplied", file=sys.stderr)
-            return 2
-    try:
-        vault_mod.enable_passphrase(config.home, secret)
-    except vault_mod.VaultError as exc:
-        print(f"cannot set passphrase: {exc}", file=sys.stderr)
+    # Creating a vault key cannot race the running server's key creation or
+    # another CLI seal transition. They all own this profile lock.
+    lock = try_acquire(config.home)
+    if lock is None:
+        print("vault setup failed: close AutoFind before changing the vault", file=sys.stderr)
         return 1
-    print(f"portable vault enabled at {vault_mod.key_path(config.home)}")
-    return 0
+    try:
+        secret = args.passphrase or os.environ.get(vault_mod.PASSPHRASE_ENV)
+        if not secret:
+            try:
+                import getpass
+
+                secret = getpass.getpass("vault passphrase (>= 8 characters): ")
+            except (EOFError, OSError):
+                print("no passphrase supplied", file=sys.stderr)
+                return 2
+        try:
+            vault_mod.enable_passphrase(config.home, secret)
+        except vault_mod.VaultError as exc:
+            print(f"cannot set passphrase: {exc}", file=sys.stderr)
+            return 1
+        print(f"portable vault enabled at {vault_mod.key_path(config.home)}")
+        return 0
+    finally:
+        release(lock)
 
 
 def _cmd_seal(args, config: IndexConfig, db_path: Path) -> int:
@@ -2217,18 +2228,16 @@ def _cmd_seal(args, config: IndexConfig, db_path: Path) -> int:
     from . import vault as vault_mod
     from .store import Store
 
-    # The embedder name must match what the index was built with, or
-    # Store._check_embedder refuses to open it — sealing is orthogonal to the
-    # embedder, so ask the index which one it holds.
-    embedder = get_embedder("auto", config.model_dir)
-
     action = args.action
     if action == "status":
         sealed = False
         try:
+            embedder = get_embedder("auto", config.model_dir)
             store = Store(db_path, embedder.name, embedder.dim, readonly=True)
-            sealed = store.sealed
-            store.close()
+            try:
+                sealed = store.sealed
+            finally:
+                store.close()
         except Exception as exc:
             print(f"status: cannot open the index ({exc})")
             return 1
@@ -2240,47 +2249,55 @@ def _cmd_seal(args, config: IndexConfig, db_path: Path) -> int:
                   "content is unreadable until vault.key is restored or the index is rebuilt")
         return 0
 
-    if not db_path.exists():
-        print(f"no index at {db_path}; run: autofind index <folder>", file=sys.stderr)
+    if action not in ("on", "off"):
+        print(f"unknown action {action!r}", file=sys.stderr)
         return 2
 
-    if action == "on":
+    from .applock import release, try_acquire
+
+    # Seal/unseal replaces derived artifacts and switches the cache/key mode.
+    # Hold the profile lease before opening the vault or the writable Store,
+    # and keep it through Store.close() just like privacy purge and restore.
+    lock = try_acquire(config.home)
+    if lock is None:
+        print("seal failed: close AutoFind before changing index encryption", file=sys.stderr)
+        return 1
+    try:
+        if not db_path.exists():
+            print(f"no index at {db_path}; run: autofind index <folder>", file=sys.stderr)
+            return 2
+
+        # The embedder name must match the one used by the index; encryption is
+        # orthogonal to the embedder.
+        embedder = get_embedder("auto", config.model_dir)
         try:
-            vault_mod.enable(config.home)
+            if action == "on":
+                vault_mod.enable(config.home)
+            else:
+                vault_mod.load(config.home)
         except vault_mod.VaultError as exc:
-            print(f"cannot enable paranoid mode: {exc}", file=sys.stderr)
+            prefix = "cannot enable paranoid mode" if action == "on" else "cannot decrypt"
+            print(f"{prefix}: {exc}", file=sys.stderr)
             return 1
+
         store = Store(db_path, embedder.name, embedder.dim, readonly=False,
                       vector_backend=config.vector_backend)
         try:
             t0 = time.perf_counter()
-            store.seal_index()
-            print(f"sealed in {time.perf_counter() - t0:.1f}s")
-            print(f"vault key     {vault_mod.key_path(config.home)}")
-            print("WARNING: vault.key is bound to this Windows account - "
-                  "if it is deleted, sealed content is unreadable and the index must be rebuilt")
+            if action == "on":
+                store.seal_index()
+                print(f"sealed in {time.perf_counter() - t0:.1f}s")
+                print(f"vault key     {vault_mod.key_path(config.home)}")
+                print("WARNING: vault.key must be preserved - "
+                      "if it is deleted, sealed content is unreadable and the index must be rebuilt")
+            else:
+                store.unseal_index()
+                print(f"unsealed in {time.perf_counter() - t0:.1f}s (FTS rebuilt)")
         finally:
             store.close()
         return 0
-
-    if action == "off":
-        try:
-            vault_mod.load(config.home)
-        except vault_mod.VaultError as exc:
-            print(f"cannot decrypt: {exc}", file=sys.stderr)
-            return 1
-        store = Store(db_path, embedder.name, embedder.dim, readonly=False,
-                      vector_backend=config.vector_backend)
-        try:
-            t0 = time.perf_counter()
-            store.unseal_index()
-            print(f"unsealed in {time.perf_counter() - t0:.1f}s (FTS rebuilt)")
-        finally:
-            store.close()
-        return 0
-
-    print(f"unknown action {action!r}", file=sys.stderr)
-    return 2
+    finally:
+        release(lock)
 
 
 def _cmd_export(args, config: IndexConfig, db_path: Path) -> int:
