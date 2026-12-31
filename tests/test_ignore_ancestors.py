@@ -64,3 +64,35 @@ def test_real_scan_does_not_apply_sibling_rules_or_reinclude_pruned_parent(tmp_p
     actual = {str(Path(entry.path).relative_to(tmp_path)).replace("\\", "/")
               for entry in iter_entries([tmp_path], privacy=False)}
     assert actual == {"a/keep.txt", "a/keep.tmp", "ab/keep.txt", "ab/normal.txt", "ab/keep.tmp"}
+
+
+
+def test_scanner_uses_directory_listing_to_skip_only_absent_manifest_probes(tmp_path, monkeypatch):
+    seen = []
+    original = IgnoreSet.add_directory
+
+    def load(self, directory):
+        seen.append(Path(directory).name)
+        return original(self, directory)
+
+    monkeypatch.setattr(IgnoreSet, "add_directory", load)
+    plain = tmp_path / "plain"
+    ruled = tmp_path / "ruled"
+    case_rule = tmp_path / "case_rule"
+    for directory in (plain, ruled, case_rule):
+        directory.mkdir()
+        for name in ("keep.txt", "drop.txt"):
+            (directory / name).write_text("synthetic fixture " * 20)
+    (ruled / ".cursorignore").write_text("drop.txt\n")
+    (case_rule / ".GITIGNORE").write_text("drop.txt\n")
+    entries = {Path(e.path).relative_to(tmp_path).as_posix() for e in iter_entries([tmp_path], privacy=False)}
+    assert sorted(seen) == ["case_rule", "ruled"]
+    assert "plain/keep.txt" in entries and "plain/drop.txt" in entries
+    assert "ruled/keep.txt" in entries and "ruled/drop.txt" not in entries
+    # Case-sensitive Windows directories and POSIX use the historical loader's
+    # exact-name behavior; a case-insensitive directory must use the rules.
+    if (case_rule / ".gitignore").is_file():
+        assert "case_rule/drop.txt" not in entries
+    else:
+        assert "case_rule/drop.txt" in entries
+    assert "case_rule/keep.txt" in entries

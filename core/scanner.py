@@ -265,14 +265,17 @@ def iter_entries(
         stack = [str(base)]
         while stack:
             dirpath = stack.pop()
-            if respect_ignore:
-                ignore.add_directory(dirpath)
             try:
                 listing = list(os.scandir(dirpath))
             except OSError as exc:
                 if scan_errors is not None:
                     scan_errors.append((dirpath, f"{type(exc).__name__}: {exc}"))
                 continue
+            # The directory listing already contains the ignore-manifest names.
+            # Most folders contain none: avoid three negative filesystem probes
+            # per directory. Windows case variants still take the normal loader.
+            if respect_ignore and any(entry.name.lower() in IGNORE_FILES for entry in listing):
+                ignore.add_directory(dirpath)
             dir_resolved: str | None = None  # resolved once per directory
             for entry in listing:
                 name = entry.name
