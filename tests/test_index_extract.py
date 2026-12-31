@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -113,27 +114,47 @@ class WorkerTextExtractionTests(unittest.TestCase):
             ocr_result = SimpleNamespace(
                 text="AutoFind search results", engine="test-engine", boxes=boxes
             )
-            with (
-                mock.patch("core.index_extract.load_image", return_value=Image.new("RGB", (2, 2))),
-                mock.patch("core.index_extract.sha256_file", return_value=b"image-digest"),
-                mock.patch("core.index_extract.dhash", return_value=7),
-                mock.patch("core.index_extract._worker_twin_image", return_value=None),
-                mock.patch("core.index_extract.lifespan.on_battery", return_value=False),
-                mock.patch("core.index_extract.ocr_image", return_value=ocr_result),
-                mock.patch("core.index_extract._worker_visual", return_value=None),
-                mock.patch(
-                    "core.index_extract._worker_embedder", return_value=HashingEmbedder()
-                ),
-            ):
-                result = _extract_image_job(entry, config)
+            image = Image.new("RGB", (2, 2))
+            kwargs = {
+                "cjk": config.ocr_cjk,
+                "cjk_model": config.ocr_cjk_model,
+                "cjk_keys": config.ocr_cjk_keys,
+            }
+            for mode in ("0", "1"):
+                with self.subTest(reuse=mode):
+                    with (
+                        mock.patch.dict(os.environ, {"AUTOFIND_REUSE_OCR_IMAGE": mode}),
+                        mock.patch("core.index_extract.load_image", return_value=image),
+                        mock.patch("core.index_extract.sha256_file", return_value=b"image-digest"),
+                        mock.patch("core.index_extract.dhash", return_value=7),
+                        mock.patch("core.index_extract._worker_twin_image", return_value=None),
+                        mock.patch("core.index_extract.lifespan.on_battery", return_value=False),
+                        mock.patch("core.index_extract.ocr_image", return_value=ocr_result) as path_ocr,
+                        mock.patch("core.index_extract.ocr_page", return_value=ocr_result) as page_ocr,
+                        mock.patch("core.index_extract._worker_visual", return_value=None),
+                        mock.patch(
+                            "core.index_extract._worker_embedder", return_value=HashingEmbedder()
+                        ),
+                    ):
+                        result = _extract_image_job(entry, config)
 
-        self.assertEqual(result["digest"], b"image-digest")
-        self.assertEqual(result["ocr_text"], ocr_result.text)
-        self.assertEqual(result["engine"], "test-engine")
-        self.assertEqual(json.loads(result["ocr_boxes"]), boxes)
-        self.assertTrue(result["spans"])
-        self.assertIsInstance(result["vector"], bytes)
-        self.assertIsInstance(result["visual"], bytes)
+                    if mode == "1":
+                        page_ocr.assert_called_once_with(
+                            image, config.ocr_languages, config.ocr_engine, **kwargs
+                        )
+                        path_ocr.assert_not_called()
+                    else:
+                        path_ocr.assert_called_once_with(
+                            entry.path, config.ocr_languages, config.ocr_engine, **kwargs
+                        )
+                        page_ocr.assert_not_called()
+                    self.assertEqual(result["digest"], b"image-digest")
+                    self.assertEqual(result["ocr_text"], ocr_result.text)
+                    self.assertEqual(result["engine"], "test-engine")
+                    self.assertEqual(json.loads(result["ocr_boxes"]), boxes)
+                    self.assertTrue(result["spans"])
+                    self.assertIsInstance(result["vector"], bytes)
+                    self.assertIsInstance(result["visual"], bytes)
 
 
 if __name__ == "__main__":
