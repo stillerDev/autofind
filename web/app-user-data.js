@@ -1,6 +1,7 @@
 /* ------------------------------------------------------------------- idle */
 
 function renderIdle() {
+  hideHoverPreview();
   paintFacets();
   $("content").innerHTML = `
     <div class="empty">

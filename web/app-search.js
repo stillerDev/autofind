@@ -47,6 +47,7 @@ function compareErrorText(code) {
 }
 
 function renderCompareShell() {
+  hideHoverPreview();
   const content = $("content");
   content.innerHTML = `
     <section class="compare-workbench" aria-labelledby="compare-heading">
@@ -386,6 +387,7 @@ function card(hit, index, order = 0) {
 }
 
 function renderResults(data, append) {
+  hideHoverPreview();
   const host = $("content");
   const grid = document.createElement("div");
   grid.className = "results-grid";

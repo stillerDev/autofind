@@ -415,6 +415,7 @@ const state = {
   queryLog: [],
   hoverTimer: 0,
   hoverId: 0,
+  hoverSeq: 0,
   freshness: null,
   exclusions: [],
   noteText: "",
@@ -2145,15 +2146,16 @@ function wireHover() {
   const host = $("hover-preview");
   const content = $("content");
   if (!host || !content) return;
-  const hide = () => { clearTimeout(state.hoverTimer); host.hidden = true; };
+  const hide = hideHoverPreview;
   content.addEventListener("mouseover", (event) => {
     const cardNode = event.target.closest(".gcard");
     if (!cardNode || cardNode.contains(event.relatedTarget)) return;
     const id = Number(cardNode.dataset.file || 0);
     if (!id) return;
-    clearTimeout(state.hoverTimer);
+    hideHoverPreview();
     state.hoverId = id;
-    state.hoverTimer = setTimeout(() => showHover(id, cardNode), HOVER_DELAY_MS);
+    const ticket = state.hoverSeq;
+    state.hoverTimer = setTimeout(() => showHover(id, cardNode, ticket), HOVER_DELAY_MS);
   });
   content.addEventListener("mouseout", (event) => {
     const cardNode = event.target.closest(".gcard");
@@ -2167,16 +2169,21 @@ function wireHover() {
 function hideHoverPreview() {
   clearTimeout(state.hoverTimer);
   state.hoverId = 0;
+  state.hoverSeq += 1;
+  state.hoverTimer = 0;
   const host = $("hover-preview");
   if (host) host.hidden = true;
 }
 
-async function showHover(id, cardNode) {
+async function showHover(id, cardNode, ticket) {
   const host = $("hover-preview");
-  if (!host || id !== state.hoverId || !cardNode.isConnected) return;
+  const query = state.query || "";
+  const currentHover = () => id === state.hoverId && ticket === state.hoverSeq
+    && cardNode.isConnected && query === (state.query || "");
+  if (!host || !currentHover()) return;
   try {
     const data = await api(`/api/preview?id=${id}&chars=${HOVER_PREVIEW_CHARS}&q=${encodeURIComponent(state.query || "")}`);
-    if (id !== state.hoverId) return;
+    if (!currentHover()) return;
     const body = data.image
       ? `${data.image.thumb ? `<img class="hv-thumb" src="${data.image.thumb}" alt="">` : ""}
          ${data.image.ocr ? `<div class="hv-text">${highlight(String(data.image.ocr), state.query, 2)}</div>` : ""}`
