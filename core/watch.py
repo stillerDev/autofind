@@ -36,6 +36,7 @@ from .indexer import run_index
 from .store import Store
 
 Snapshot = dict[str, tuple[int, float]]
+DROP_MISSING_PAGE_SIZE = 1024
 
 
 @dataclass(slots=True)
@@ -176,7 +177,7 @@ class Watcher:
             self.state.removed += self._drop_missing(store, previous)
             self.state.last_run = time.time()
             if fan is not None:
-                self._run_events(store, embedder, visual, fan)
+                self._run_events(store, embedder, visual, fan, previous)
             else:
                 self._run_polling(store, embedder, visual, previous)
         except Exception as exc:
@@ -208,9 +209,11 @@ class Watcher:
             except Exception as exc:  # a broken batch must not kill the watcher
                 self._note_error(f"{type(exc).__name__}: {exc}")
 
-    def _run_events(self, store, embedder, visual, fan: EventFan) -> None:
+    def _run_events(self, store, embedder, visual, fan: EventFan, previous: Snapshot) -> None:
+        # The fan was armed before the initial snapshot. Reuse that snapshot
+        # so a change between startup and this loop remains visible to resync,
+        # and large roots do not have to be scanned twice at startup.
         pending: dict[str, float] = {}  # path -> when the last event for it landed
-        previous = self._snapshot()
         resync = max(self.interval * 15, 60.0)
         last_resync = time.time()
         last_cycle = last_resync
@@ -319,18 +322,42 @@ class Watcher:
         a file that is gone: it only knows about changes it saw itself.
         """
         removed = 0
-        roots = [root.lower().rstrip("\\/") for root in self.roots]
-        for row in store.conn.execute("SELECT id, path FROM files").fetchall():
-            path = row["path"]
-            lowered = path.lower()
-            if not any(lowered == root or lowered.startswith((root + "\\", root + "/")) for root in roots):
-                continue
-            if path in known or Path(path).exists():
-                continue
-            if Store._within_roots(path, [root for root, _ in self._scan_errors]):
-                continue
-            store.drop_file(int(row["id"]))
-            removed += 1
+        roots = {root.lower().rstrip("\\/") for root in self.roots}
+        if not roots:
+            return 0
+        prefixes = tuple(root + sep for root in roots for sep in ("\\", "/"))
+        failed_roots = [root for root, _ in self._scan_errors]
+        # Bound Python row memory even when only a tiny subset of a large
+        # index is watched. Fetch a complete page before deleting anything:
+        # mutating a table during cursor iteration has undefined visibility
+        # in SQLite. An upper ID bound also prevents chasing new inserts.
+        upper = store.conn.execute("SELECT MAX(id) FROM files").fetchone()[0]
+        if upper is None:
+            return 0
+        last_id: int | None = None
+        while True:
+            if last_id is None:
+                rows = store.conn.execute(
+                    "SELECT id, path FROM files WHERE id <= ? ORDER BY id LIMIT ?",
+                    (upper, DROP_MISSING_PAGE_SIZE),
+                ).fetchall()
+            else:
+                rows = store.conn.execute(
+                    "SELECT id, path FROM files WHERE id > ? AND id <= ? ORDER BY id LIMIT ?",
+                    (last_id, upper, DROP_MISSING_PAGE_SIZE),
+                ).fetchall()
+            if not rows:
+                break
+            last_id = int(rows[-1]["id"])
+            for row in rows:
+                path = row["path"]
+                lowered = path.lower()
+                if lowered not in roots and not lowered.startswith(prefixes):
+                    continue
+                if path in known or Store._within_roots(path, failed_roots) or Path(path).exists():
+                    continue
+                store.drop_file(int(row["id"]))
+                removed += 1
         if removed:
             store.commit()
             if self.on_batch:
