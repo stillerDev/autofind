@@ -6,7 +6,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-from core import search
+from core import nameindex, search
 from core.embed import HashingEmbedder
 from core.store import Store
 
@@ -33,7 +33,26 @@ def test_numeric_prefix_integer_precision_and_cutoff_ties():
     assert search._listing_numeric_prefix(idx, pos, "oldest", 2) is None
 
 
-@pytest.mark.parametrize("sort", ["largest", "oldest"])
+def test_best_listing_path_prefix_matches_stable_unicode_order():
+    paths = [
+        "C:/b/x.txt", "C:/A/x.txt", "C:/a/x.txt", "C:/a/x.txt\\x00",
+        "C:/A/x.txt", "C:/\u00e9/x.txt", "C:/\u0410/x.txt", "C:/\u03a9/x.txt",
+        "C:/\ud800/x.txt", "C:/\U0001f600/x.txt", "C:/a/x\\x00z.txt",
+    ] * 30
+    names = [path.rsplit("/", 1)[-1] for path in paths]
+    index = nameindex.NameIndex(
+        np.arange(len(paths)), np.zeros(len(paths), dtype=np.int64),
+        names, [name.lower() for name in names], paths, ["text"] * len(paths),
+        np.ones(len(paths), dtype=np.int64), np.ones(len(paths)),
+    )
+    for positions in (np.arange(len(paths)), np.arange(0, len(paths), 3)):
+        for keep in (0, 1, 5, 50, 100, len(positions) - 1, len(positions), len(positions) + 1):
+            expected = sorted(positions.tolist(), key=index.path)[:keep]
+            assert search._listing_path_prefix(index, positions, keep) == expected
+    assert index._paths_view is None
+
+
+@pytest.mark.parametrize("sort", ["largest", "oldest", "best"])
 def test_numeric_listing_legacy_page_parity(tmp_path, sort):
     e = HashingEmbedder()
     db = tmp_path / "index.db"
@@ -57,7 +76,7 @@ def test_numeric_listing_legacy_page_parity(tmp_path, sort):
         def reference(store, parsed, sort, since=None, keep=None, skip=None):
             return listing(store, parsed, sort, since, keep=None)
 
-        for q in ("", "type:text", "size:>50b type:text", "-name:report",
+        for q in ("", "type:text", "size:>50b type:text", "name:report", "-name:report", "-path:A",
                   f'in:"{tmp_path / "A"}" ext:txt', "-content:needle", "type:image"):
             for group, offset, limit in ((False, 0, 13), (True, 0, 17), (True, 95, 29),
                                          (True, 550, 20), (True, 1100, 50)):

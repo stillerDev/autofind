@@ -686,6 +686,24 @@ def _listing_numeric_prefix(index, positions: np.ndarray, sort: str, keep: int) 
     return head + nsmallest(keep - len(head), map(int, tied), key=index.path)
 
 
+
+def _listing_path_prefix(index, positions: np.ndarray, keep: int) -> list[int]:
+    """Stable best-sort prefix for filter listings, whose scores are all zero."""
+    if keep <= 0 or not len(positions):
+        return []
+    paths = memoryview(index.path_blob_array)
+    offsets = memoryview(index.path_offsets)
+
+    # UTF-8 (including surrogatepass) preserves the original Unicode
+    # codepoint order. Strip the same trailing NULs as index.path().
+    def key(position: int) -> bytes:
+        return bytes(paths[offsets[position]:offsets[position + 1]]).rstrip(b"\x00")
+
+    if keep * 4 >= len(positions):
+        return sorted(map(int, positions), key=key)[:keep]
+    return nsmallest(keep, map(int, positions), key=key)
+
+
 def _listing(
     store: Store,
     parsed: ParsedQuery,
@@ -724,7 +742,7 @@ def _listing(
         return [], {}
 
     if (
-        keep is not None and sort in ("name", "newest", "oldest", "largest")
+        keep is not None and sort in ("name", "newest", "oldest", "largest", "best")
         and _simple_index_filters(parsed)
         and not ((parsed.names or parsed.not_names) and store.sealed)
     ):
@@ -852,6 +870,8 @@ def _listing(
         facets = _index_facets(index, matched_positions)
         if sort in ("oldest", "largest"):
             selected = _listing_numeric_prefix(index, matched_positions, sort, keep)
+        elif sort == "best":
+            selected = _listing_path_prefix(index, matched_positions, keep)
         else:
             order = index.name_order if sort == "name" else index.newest_order
             ordered = np.frombuffer(order, dtype=np.uint32)
@@ -871,8 +891,10 @@ def _listing(
             store, index, listing_positions, len(index), skip
         ), _index_facets(index)
 
-    if sort in ("oldest", "largest") and keep is not None and parsed.is_empty and since is None:
-        selected = _listing_numeric_prefix(index, np.arange(len(index)), sort, keep)
+    if sort in ("oldest", "largest", "best") and keep is not None and parsed.is_empty and since is None:
+        positions = np.arange(len(index))
+        selected = (_listing_path_prefix(index, positions, keep) if sort == "best"
+                    else _listing_numeric_prefix(index, positions, sort, keep))
         if selected is not None:
             return _listing_hits_for_positions(
                 store, index, selected, len(index), skip
@@ -1776,7 +1798,7 @@ def search_page(
             # A fixed grouped prefix can collapse completely to one hit;
             # keep enough raw tail for every requested grouped page.
             GROUP_WINDOW + offset + limit if group else offset + limit
-        ) if listing and resolved in ("name", "newest", "oldest", "largest") else None,
+        ) if listing and resolved in ("name", "newest", "oldest", "largest", "best") else None,
         listing_skip=(GROUP_WINDOW if group else 0, offset),
     )
     bounded_universe = isinstance(hits, _BoundedRankHits)
