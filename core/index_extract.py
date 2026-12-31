@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import time
 from typing import Any
 
@@ -40,6 +41,22 @@ def _extract_batch_job(jobs, config: IndexConfig) -> list[FileResult]:
                 if entry.kind == "image"
                 else _extract_text_job(entry, config)
             )
+            if (os.environ.get("AUTOFIND_PACKED_TEXT_IPC", "0") == "1"
+                    and entry.kind != "image"):
+                # The worker already compressed this exact normalized text
+                # for Store. For sufficiently large, compressible documents,
+                # avoid a second copy in every completed future and its IPC
+                # message. The parent restores just the document it persists.
+                text = payload.get("text")
+                packed = payload.get("packed")
+                if (isinstance(text, str) and len(text) >= 32768
+                        and isinstance(packed, tuple) and len(packed) == 5
+                        and packed[1] == len(text)
+                        and len(packed[3]) + len(packed[4]) < len(text) // 2):
+                    payload = dict(payload)
+                    del payload["text"]
+                    payload["ipc_packed_text"] = True
+                    del text
             results.append(FileResult.from_payload(entry.kind, payload))
         except Exception as exc:
             # One unreadable file must not discard the other prepared results

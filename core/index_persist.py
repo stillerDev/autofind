@@ -134,7 +134,12 @@ def _store_prepared(
         stats.duplicates += 1
         stats.skipped += 1
         return "duplicate"
-    chunks = prepared.get("text") or ""
+    if prepared.get("ipc_packed_text"):
+        from .store_text_codec import unpack_worker_text
+
+        chunks = unpack_worker_text(prepared["packed"])
+    else:
+        chunks = prepared.get("text") or ""
     spans = prepared.get("spans") or []
     vector = (
         np.frombuffer(prepared["vector"], dtype=np.float32)
