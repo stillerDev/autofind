@@ -3828,6 +3828,12 @@ class Store:
         ).fetchall()
         if not rows:
             return None, 0
+        # A known term anywhere in this exact bounded vocabulary window
+        # suppresses corrections, regardless of earlier candidate ratios.
+        # Inspect the rows already fetched before spending CPU on a dense
+        # prefix. Do not query beyond LIMIT 4000 or change its tie order.
+        if len(rows) >= 128 and any(str(row["term"]) == term for row in rows):
+            return None, len(rows)
         import difflib
 
         best: tuple[float, str] | None = None
