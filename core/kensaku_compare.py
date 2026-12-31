@@ -19,12 +19,47 @@ import time
 from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from .migrate import candidate_dirs
 
 START_TIMEOUT_S = 20.0
 REQUEST_TIMEOUT_S = 12.0
+MAX_SEARCH_RESPONSE_BYTES = 8 * 1024 * 1024
+MAX_HEALTH_RESPONSE_BYTES = 64 * 1024
+MAX_TOKEN_BYTES = 4096
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # The companion is local-only. A redirect must never forward its bearer
+        # token or the user's search query to another listener.
+        return None
+
+
+def _local_json(request: Request, timeout: float, limit: int):
+    # Explicitly ignore HTTP_PROXY/HTTPS_PROXY; even a bad NO_PROXY setting
+    # cannot send a private local search to a proxy.
+    opener = build_opener(ProxyHandler({}), _NoRedirect())
+    with opener.open(request, timeout=timeout) as response:
+        if response.status != 200:
+            raise ValueError("companion returned non-200")
+        raw = response.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError("companion response too large")
+        return json.loads(raw.decode("utf-8"))
+
+
+def _read_token(path: Path) -> str:
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_TOKEN_BYTES + 1)
+        if len(raw) > MAX_TOKEN_BYTES:
+            return ""
+        token = raw.decode("ascii").strip()
+        return token if token and all(0x21 <= ord(ch) <= 0x7e for ch in token) else ""
+    except (OSError, UnicodeError):
+        return ""
 
 
 class KensakuCompareError(RuntimeError):
@@ -147,7 +182,7 @@ class KensakuComparison:
         cli = next(iter(_cli_candidates()), None)
         data_dir = _find_data_dir() if cli is not None else None
         with self._lock:
-            running = self._process is not None and self._process.poll() is None
+            running = bool(self._token) and self._process is not None and self._process.poll() is None
         reason = None
         if cli is None:
             reason = "cli_not_found"
@@ -163,6 +198,8 @@ class KensakuComparison:
     def start(self) -> dict:
         with self._lock:
             if self._process is not None and self._process.poll() is None:
+                if not self._token:
+                    raise KensakuCompareError("start_in_progress")
                 return self.status()
             self._clear_dead_process()
             cli = next(iter(_cli_candidates()), None)
@@ -193,41 +230,53 @@ class KensakuComparison:
 
             self._process = process
             self._config_dir = data_dir
-            self._base_url = f"http://127.0.0.1:{port}"
+            base_url = f"http://127.0.0.1:{port}"
+            self._base_url = base_url
 
         deadline = time.monotonic() + START_TIMEOUT_S
         token_path = data_dir / "http.token"
-        while time.monotonic() < deadline:
-            if process.poll() is not None:
-                self.stop()
-                raise KensakuCompareError("start_failed")
-            try:
-                token = token_path.read_text(encoding="utf-8").strip()
-            except OSError:
-                token = ""
-            if token and self._health(token):
+        try:
+            while time.monotonic() < deadline:
                 with self._lock:
-                    self._token = token
-                return {"installed": True, "available": True, "running": True, "reason": None}
-            time.sleep(0.1)
+                    if self._process is not process or process.poll() is not None:
+                        raise KensakuCompareError("start_failed")
+                token = _read_token(token_path)
+                if token and self._health(base_url, token):
+                    with self._lock:
+                        if self._process is not process or process.poll() is not None:
+                            raise KensakuCompareError("start_failed")
+                        self._token = token
+                    return {"installed": True, "available": True, "running": True, "reason": None}
+                time.sleep(0.1)
+            raise KensakuCompareError("start_timeout")
+        except BaseException:
+            # A stale start must not stop (or overwrite) the replacement child
+            # selected by a later start after an explicit stop.
+            self._close_process(expected=process)
+            raise
 
-        self.stop()
-        raise KensakuCompareError("start_timeout")
-
-    def stop(self) -> dict:
+    def _close_process(self, expected: subprocess.Popen | None = None) -> None:
         with self._lock:
             process = self._process
-            self._process = None
-            self._base_url = ""
-            self._token = ""
-            self._config_dir = None
-        if process is not None and process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=2)
+            if expected is not None and process is not expected:
+                return
+            # Keep ownership and the same lock until the child has exited.
+            # Otherwise a concurrent start can race the previous termination.
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=2)
+            self._clear_dead_process()
+
+    def close(self) -> None:
+        """Stop the owned child without rescanning installed apps or indexes."""
+        self._close_process()
+
+    def stop(self) -> dict:
+        self.close()
         return self.status()
 
     def search(self, query: str, limit: int = 12) -> dict:
@@ -246,8 +295,7 @@ class KensakuComparison:
             headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
         )
         try:
-            with urlopen(request, timeout=REQUEST_TIMEOUT_S) as response:
-                payload = json.loads(response.read().decode("utf-8"))
+            payload = _local_json(request, REQUEST_TIMEOUT_S, MAX_SEARCH_RESPONSE_BYTES)
         except (OSError, URLError, TimeoutError, ValueError) as exc:
             raise KensakuCompareError("search_failed") from exc
         if not isinstance(payload, dict) or payload.get("error"):
@@ -255,20 +303,25 @@ class KensakuComparison:
         rows = payload.get("results")
         if not isinstance(rows, list):
             raise KensakuCompareError("search_failed")
+        total = payload.get("total", len(rows))
+        if not isinstance(total, int) or isinstance(total, bool) or total < 0:
+            raise KensakuCompareError("search_failed")
+        with self._lock:
+            if self._process is not process or process.poll() is not None:
+                raise KensakuCompareError("not_running")
         return {
             "results": [row for row in rows if isinstance(row, dict)],
-            "total": max(0, int(payload.get("total", len(rows)) or 0)),
+            "total": total,
         }
 
-    def _health(self, token: str) -> bool:
+    def _health(self, base_url: str, token: str) -> bool:
         request = Request(
-            f"{self._base_url}/health",
+            f"{base_url}/health",
             headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
         )
         try:
-            with urlopen(request, timeout=0.5) as response:
-                payload = json.loads(response.read().decode("utf-8"))
-            return response.status == 200 and isinstance(payload, dict) and not payload.get("error")
+            payload = _local_json(request, 0.5, MAX_HEALTH_RESPONSE_BYTES)
+            return isinstance(payload, dict) and not payload.get("error")
         except (OSError, URLError, TimeoutError, ValueError):
             return False
 
@@ -281,4 +334,4 @@ class KensakuComparison:
 
 
 COMPARISON = KensakuComparison()
-atexit.register(COMPARISON.stop)
+atexit.register(COMPARISON.close)

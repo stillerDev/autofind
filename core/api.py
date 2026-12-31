@@ -3143,6 +3143,12 @@ def _retire_server(lifetime: ServerLifetime, state: AppState, db_path: Path, hom
         # indexing job and seal worker are drained. Retire global data only now.
         if STATE is not state:
             raise RuntimeError("server profile changed before retirement")
+        # Comparison is opt-in and belongs to the retired listener. Closing the
+        # server must not carry a live child/token into the next profile.
+        if f"{__package__}.kensaku_compare" in sys.modules:
+            from . import kensaku_compare
+
+            kensaku_compare.COMPARISON.close()
         shutdown_read_stores()
         evict_caches("shutdown")
         with MCP_LOCK:
