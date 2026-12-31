@@ -13,6 +13,7 @@ callers and tests use.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 
 # ASCII and CJK sentence stops: the same boundary rule has to split Chinese and
 # Japanese prose (。！？；：) as well as English/Russian (.!?…;:).
@@ -88,29 +89,20 @@ def chunk_text(
     ]
 
 
-def _sentence_spans(text: str) -> list[tuple[int, int]]:
-    """Sentences as spans, trimmed the way `str.strip()` trimmed them before."""
-    spans: list[tuple[int, int]] = []
+def _sentence_spans(text: str) -> Iterator[tuple[int, int]]:
+    """Stream trimmed spans; do not retain one tuple per sentence in a document."""
     position = 0
     for match in _SENTENCE_RUN.finditer(text):
         start = match.start()
         if text[start] != "\n":
             start += 1
-        _append_trimmed(spans, text, position, start)
+        lo, hi = _trim(text, position, start)
+        if hi > lo:
+            yield lo, hi
         position = match.end()
-    _append_trimmed(spans, text, position, len(text))
-    return spans
-
-
-def _append_trimmed(
-    spans: list[tuple[int, int]], text: str, start: int, end: int
-) -> None:
-    piece = text[start:end]
-    stripped = piece.strip()
-    if not stripped:
-        return
-    leading = len(piece) - len(piece.lstrip())
-    spans.append((start + leading, start + leading + len(stripped)))
+    lo, hi = _trim(text, position, len(text))
+    if hi > lo:
+        yield lo, hi
 
 
 def _hard_split_spans(

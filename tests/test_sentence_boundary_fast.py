@@ -12,11 +12,18 @@ REFERENCE = re.compile(r"(?<=[.!?…;:。！？；：])\s+|\n{2,}")
 
 def reference_spans(text: str) -> list[tuple[int, int]]:
     spans = []
+    def append_trimmed(start: int, end: int) -> None:
+        piece = text[start:end]
+        stripped = piece.strip()
+        if stripped:
+            leading = len(piece) - len(piece.lstrip())
+            spans.append((start + leading, start + leading + len(stripped)))
+
     start = 0
     for match in REFERENCE.finditer(text):
-        chunker._append_trimmed(spans, text, start, match.start())
+        append_trimmed(start, match.start())
         start = match.end()
-    chunker._append_trimmed(spans, text, start, len(text))
+    append_trimmed(start, len(text))
     return spans
 
 
@@ -25,7 +32,7 @@ def test_random_unicode_separator_and_chunk_parity():
     alphabet = "abcя中😀.!?…;:。！？；： \n\t\r\v\f    "
     for _ in range(3000):
         text = "".join(rng.choices(alphabet, k=rng.randrange(200)))
-        assert chunker._sentence_spans(text) == reference_spans(text)
+        assert list(chunker._sentence_spans(text)) == reference_spans(text)
         size = rng.randrange(1, 80)
         overlap = rng.randrange(size)
         result = chunker.chunk_spans(text, size, overlap)
@@ -39,7 +46,18 @@ def test_long_sparse_and_dense_separator_runs():
         "First.\n\n \tSecond！\u2003Third\n\n\n  last" * 1000,
         "a!b?c:\n\n\n\n;\t\n:next" * 1000,
     ):
-        assert chunker._sentence_spans(text) == reference_spans(text)
+        assert list(chunker._sentence_spans(text)) == reference_spans(text)
         result = chunker.chunk_spans(text)
         with patch.object(chunker, "_sentence_spans", reference_spans):
             assert result == chunker.chunk_spans(text)
+
+
+def test_dense_sentence_iterator_does_not_prebuffer_document():
+    text = "First. Second! Third? " * 100000
+    with patch.object(chunker, "_trim", wraps=chunker._trim) as trim:
+        spans = chunker._sentence_spans(text)
+        assert trim.call_count == 0
+        assert next(spans) == (0, 6)
+        assert trim.call_count == 1
+        assert next(spans) == (7, 14)
+        assert trim.call_count == 2
