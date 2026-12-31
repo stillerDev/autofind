@@ -34,7 +34,11 @@ from .config import IndexConfig
 from .extract.dates import find_doc_date
 from .group import dhash
 from .images import load_image, thumbnail_bytes, visual_features
-from .index_checkpoint import indexing_checkpoint_policy, indexing_temp_store_policy
+from .index_checkpoint import (
+    indexing_checkpoint_policy,
+    indexing_temp_store_policy,
+    trim_large_index_wal,
+)
 from .index_decide import assert_snapshot_current, metadata_is_unchanged
 from .index_extract import _extract_batch_job, _extract_image_job, _extract_text_job
 from .index_finalize import (
@@ -270,6 +274,13 @@ def run_index(
                 if prune:
                     stats.errors.append(("", "prune skipped because the filesystem scan was incomplete"))
             finalize_index(store, stats, prune and not scan_errors, seen, roots, progress)
+            # Keep unchanged runs write-free and partial/cancelled scans out of
+            # optional maintenance. Checkpointing remains SQLite-owned.
+            if not stats.failed and not scan_errors and (stats.indexed or stats.pruned
+                                                         or stats.rehashed or stats.symbols or stats.doc_dates):
+                trim_started = time.perf_counter()
+                if trim_large_index_wal(store):
+                    stats.timings["wal_trim"] = time.perf_counter() - trim_started
         except BaseException:
             # Keep durable checkpoints, never commit an interrupted pending batch
             # through a caller's context manager, and never prune a partial scan.

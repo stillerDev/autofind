@@ -148,3 +148,41 @@ def indexing_temp_store_policy(store: Store) -> Iterator[int | None]:
             conn = store.conn
             if not conn.in_transaction and _empty_temp_schema(conn):
                 conn.execute(f"PRAGMA temp_store={original}")
+
+
+MIN_TRIM_WAL_BYTES = 16 * MIB
+
+
+def trim_large_index_wal(store: Store) -> int:
+    """Opt-in release of a large transient WAL after a successful index run.
+
+    Never wait for a reader or another writer. SQLite alone checkpoints and
+    truncates the WAL; a pinned snapshot is left intact. This is a disk-space
+    preference, not lower durability or a change to the logical index size.
+    """
+    if (os.environ.get("AUTOFIND_INDEX_TRIM_WAL") != "1" or store.readonly
+            or os.environ.get("AUTOFIND_FAST_INDEX") == "1"):
+        return 0
+    try:
+        conn = store.conn
+        if conn.in_transaction or str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+            return 0
+        if int(conn.execute("PRAGMA synchronous").fetchone()[0]) != 1:
+            return 0
+        wal = store.path.with_name(store.path.name + "-wal")
+        before = wal.stat().st_size
+        if before <= MIN_TRIM_WAL_BYTES:
+            return 0
+        timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+        conn.execute("PRAGMA busy_timeout=0")
+        try:
+            result = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        finally:
+            with suppress(sqlite3.Error):
+                conn.execute(f"PRAGMA busy_timeout={timeout}")
+        if result is None or int(result[0]):
+            return 0
+        after = wal.stat().st_size if wal.exists() else 0
+        return max(0, before - after)
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        return 0  # best effort, never fail a completed index for optional maintenance
