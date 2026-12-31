@@ -326,6 +326,19 @@ class SavedSearchTests(PersonalBase):
             store.close()
         self.assertEqual(item["query"], "type:code parse")
 
+    def test_saved_queries_keep_distinct_quoted_paths(self):
+        store = self.store(False)
+        try:
+            first = save(store, r'  in:"C:\Two  Spaces"    report  ')
+            second = save(store, r'in:"C:\Two Spaces" report')
+            repeat = save(store, r'in:"C:\Two  Spaces" report', "renamed")
+            self.assertEqual(first["query"], r'in:"C:\Two  Spaces" report')
+            self.assertNotEqual(first["id"], second["id"])
+            self.assertEqual(first["id"], repeat["id"])
+            self.assertEqual(len(store.saved_searches()), 2)
+        finally:
+            store.close()
+
     def test_empty_query_is_rejected(self):
         store = self.store(readonly=False)
         try:
@@ -353,6 +366,15 @@ class AliasTests(PersonalBase):
             text, applied = expand_aliases(store, query)
             self.assertEqual(text, r'resume in:"C:\Docs\cv files"')
             self.assertEqual([item.alias for item in applied], ["cv"])
+        finally:
+            store.close()
+
+    def test_alias_expansion_keeps_quoted_path_whitespace(self):
+        store = self.store(False)
+        try:
+            teach(store, "docs", r'  in:"C:\Two  Spaces"    report ')
+            text, _ = expand_aliases(store, "docs")
+            self.assertEqual(text, r'in:"C:\Two  Spaces" report')
         finally:
             store.close()
 

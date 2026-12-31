@@ -99,9 +99,22 @@ def toggle_pin(store: Store, file_id: int) -> bool:
     return store.set_pin(file_id, file_id not in store.pinned_ids())
 
 
+def _normalize_query_whitespace(text: str) -> str:
+    """Collapse separators, never the literal contents of a query token."""
+    parts: list[str] = []
+    pos = 0
+    for token in tokenize(text):
+        start, end = token.span
+        parts.append(re.sub(r"\s+", " ", text[pos:start]))
+        parts.append(text[start:end])
+        pos = end
+    parts.append(re.sub(r"\s+", " ", text[pos:]))
+    return "".join(parts).strip()
+
+
 def save(store: Store, query: str, label: str = "") -> dict:
     """Remember a query. Saving the same one twice is a rename, not a duplicate."""
-    query = " ".join(query.split())
+    query = _normalize_query_whitespace(query)
     if not query:
         raise ValueError("empty query")
     saved_id = store.save_search(query, label or query)
@@ -118,7 +131,7 @@ def drop(store: Store, saved_id: int) -> bool:
 def teach(store: Store, alias: str, expand: str) -> dict:
     """Add or replace one dictionary entry."""
     alias = alias.strip().lower()
-    expand = " ".join(expand.split())
+    expand = _normalize_query_whitespace(expand)
     if not alias or not expand:
         raise ValueError("alias and expansion are both required")
     if " " in alias:
