@@ -1513,6 +1513,7 @@ class Store:
     def upsert_prepared_file(
         self, path: str, size: int, mtime: float, sha256, kind: str,
         doc_date: str | None = None, *, expect_new: bool = False,
+        prepared_reference: tuple[bytes, int, bytes | None] | None = None,
     ) -> tuple[int, bool]:
         """Return the persisted ID and whether this transaction inserted it.
 
@@ -1520,15 +1521,19 @@ class Store:
         use a conflict-safe insert, falling back to an update when another
         writer has since created the path. Only an actual insert may skip
         clearing old chunks/metadata in the prepared persistence adapter.
+        A prepared reference is installed only on a successful insert; the
+        caller must persist matching packed content in the same file savepoint.
         """
         if not expect_new:
             return self.upsert_file(path, size, mtime, sha256, kind, doc_date), False
         dirpath, name = _split_path(path)
         dir_id = self._dir_id_for_path(dirpath)
         cursor = self.conn.execute(
-            "INSERT INTO file_rows(dir_id, name, char_mask, size, mtime, sha256, kind, doc_date, indexed_at) "
-            "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(dir_id, name) DO NOTHING",
-            (dir_id, name, char_mask(name), size, mtime, sha256, kind, doc_date, time.time()),
+            "INSERT INTO file_rows(dir_id, name, char_mask, size, mtime, sha256, kind, doc_date, indexed_at, "
+            "text_hash, doc_date_checked_year, doc_date_checked_hash) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(dir_id, name) DO NOTHING",
+            (dir_id, name, char_mask(name), size, mtime, sha256, kind, doc_date, time.time(),
+             *(prepared_reference or (None, 0, None))),
         )
         if cursor.rowcount == 1:
             return int(cursor.lastrowid or 0), True
@@ -1738,6 +1743,7 @@ class Store:
         packed: tuple[bytes, int, int, bytes, bytes] | None = None,
         fresh: bool = False,
         *, doc_date: str | object | None = _DOC_DATE_UNKNOWN,
+        reference_prepared: bool = False,
     ) -> int:
         """Write one document: its text once, its chunk spans, its vector.
 
@@ -1750,6 +1756,8 @@ class Store:
         here) or None. Only the file-level result is stored.
         `doc_date=None` means extraction examined the date and found none;
         omitting doc_date leaves it unknown for compatibility backfill.
+        `reference_prepared` is only for the paired fresh insert within the
+        same savepoint, where the packed digest and date receipt were set.
         """
         if isinstance(spans, np.ndarray):
             # Older callers pass the vector matrix as the third positional
@@ -1798,7 +1806,8 @@ class Store:
             "VALUES(?,?,?,?,?) ON CONFLICT(hash) DO NOTHING",
             (digest, raw_len, block_size, offsets, data),
         )
-        self._set_text_reference(file_id, digest, doc_date)
+        if not (fresh and reference_prepared):
+            self._set_text_reference(file_id, digest, doc_date)
         chunk_rows = [
             (int(file_id), order, int(start), int(end) - int(start))
             for order, (start, end) in enumerate(spans)

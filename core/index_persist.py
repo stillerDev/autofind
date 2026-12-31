@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import date
 
 import numpy as np
 
@@ -140,16 +141,25 @@ def _store_prepared(
         if prepared.get("vector") is not None
         else None
     )
+    packed = prepared.get("packed")
+    # For newly inserted rows only, write the known packed digest and date
+    # receipt with the initial metadata. A stale scan hint falls back to
+    # full replacement, including the reference update.
+    reference = None
+    if fresh and moved is None and packed is not None and chunks and spans:
+        no_date = "doc_date" in prepared and prepared["doc_date"] is None
+        reference = (packed[0], date.today().year if no_date else 0, packed[0] if no_date else None)
     file_id, actually_fresh = store.upsert_prepared_file(
         entry.path, entry.size, entry.mtime, digest, entry.kind,
-        doc_date=prepared.get("doc_date"), expect_new=fresh and moved is None,
+        doc_date=prepared.get("doc_date"), expect_new=fresh and moved is None, prepared_reference=reference,
     )
     # A missing key means the producer did not evaluate a date. An explicit
     # None is a successful negative probe; persist it with the content hash
-    # in the existing reference write, so finalization need not read it again.
+    # in the content reference, so finalization need not read it again.
     date_kwargs = {"doc_date": prepared["doc_date"]} if "doc_date" in prepared else {}
     stats.chunks += store.replace_chunks(
-        file_id, chunks, spans, vector, prepared.get("packed"), fresh=actually_fresh,
+        file_id, chunks, spans, vector, packed, fresh=actually_fresh,
+        reference_prepared=actually_fresh and reference is not None,
         **date_kwargs,
     )
     if not actually_fresh and "doc_date" not in prepared:
