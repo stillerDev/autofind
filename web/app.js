@@ -781,7 +781,7 @@ function indexNow() {
 }
 
 async function toggleWatch() {
-  if (state.watchMutationPending) return;
+  if (!state.watchKnown || state.watchMutationPending) return;
   const on = Boolean(state.watchRunning);
   state.watchMutationPending = true;
   state.watchRevision = (state.watchRevision || 0) + 1;
@@ -822,13 +822,19 @@ function renderWatch(watch) {
 function startWatchPoll() {
   clearInterval(state.watchTimer);
   state.watchRevision = (state.watchRevision || 0) + 1;
-  state.watchTimer = setInterval(async () => {
+  if (!state.watchKnown) {
+    $("watch-btn").disabled = true;
+    $("watch-label").textContent = t("status.checking");
+  }
+  const poll = async () => {
     if (state.watchMutationPending || state.watchPollPending) return;
     state.watchPollPending = true;
     const revision = state.watchRevision;
     try {
       const watch = await api("/api/watch");
       if (revision !== state.watchRevision || state.watchMutationPending) return;
+      state.watchKnown = true;
+      $("watch-btn").disabled = false;
       renderWatch(watch);
       if (!watch.running) { state.watchAdded = -1; state.watchSnapshot = null; return; }
       const snapshot = JSON.stringify([watch.added, watch.removed, watch.last_batch]);
@@ -840,10 +846,15 @@ function startWatchPoll() {
       state.watchAdded = watch.added;
     } catch (error) {
       /* a dropped poll is not a notification */
+      if (!state.watchKnown) $("watch-label").textContent = t("status.down");
     } finally {
       state.watchPollPending = false;
     }
-  }, 6000);
+  };
+  state.watchTimer = setInterval(poll, 6000);
+  // A pre-existing watcher may already be running. Do not spend one whole
+  // polling interval guessing its state or let the toggle submit that guess.
+  if (!state.watchKnown) poll();
 }
 
 /* ----------------------------------------------------------------- export */

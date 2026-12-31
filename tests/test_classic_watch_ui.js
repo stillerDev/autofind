@@ -4,11 +4,11 @@ const fs=require("node:fs"),path=require("node:path"),vm=require("node:vm");
 const source=fs.readFileSync(path.join(__dirname,"..","web","app.js"),"utf8");
 
 function deferred(){let resolve,reject;const promise=new Promise((ok,fail)=>{resolve=ok;reject=fail;});return {promise,resolve,reject};}
-function fixture(){
+function fixture(known=true){
   const nodes={},posts=[],reads=[],toasts=[];
   let tick;
   const ctx=vm.createContext({
-    state:{watchRunning:true,watchTimer:0,watchAdded:0,watchSnapshot:"old"},
+    state:{watchKnown:known,watchRunning:known,watchTimer:0,watchAdded:0,watchSnapshot:"old"},
     $:id=>nodes[id]??={value:"fixture-root",disabled:false,classList:{toggle(){}}},
     api:async(_,opts)=>{
       const req=deferred();
@@ -48,4 +48,26 @@ test("slow classic watcher reads do not accumulate overlapping polls",async()=>{
   f.reads.forEach(req=>req.resolve({running:true,added:0}));
   await Promise.all([first,second]);
   assert.equal(reads,1);
+});
+
+const flush=()=>new Promise(resolve=>setImmediate(resolve));
+test("classic watcher reads its initial state immediately rather than guessing for six seconds",async()=>{
+  const f=fixture(false);
+  assert.equal(f.reads.length,1);
+  assert.equal(f.nodes["watch-btn"].disabled,true);
+  f.reads[0].resolve({running:true,added:0});await flush();
+  assert.equal(f.ctx.state.watchRunning,true);
+  assert.equal(f.nodes["watch-btn"].disabled,false);
+});
+test("unknown watcher state never submits a guessed toggle and failed initial read can recover",async()=>{
+  const f=fixture(false);
+  const attempt=vm.runInContext("toggleWatch()",f.ctx);
+  f.posts.forEach(req=>req.resolve({running:true}));
+  await attempt;
+  assert.equal(f.posts.length,0);
+  f.reads[0].reject(Error("offline"));await flush();
+  assert.equal(f.nodes["watch-btn"].disabled,true);
+  const retry=f.tick();
+  f.reads[1].resolve({running:false});await retry;
+  assert.equal(f.nodes["watch-btn"].disabled,false);
 });
