@@ -1583,7 +1583,11 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def _set_hotkeys(self, payload: dict) -> None:
-        hotkeys = save_hotkeys(self.config.home, coerce_hotkeys(payload.get("hotkeys")))
+        try:
+            hotkeys = save_hotkeys(self.config.home, coerce_hotkeys(payload.get("hotkeys")))
+        except OSError:
+            self._error("could not save hotkey settings", 500)
+            return
         self._json({
             "hotkeys": hotkeys,
             "defaults": HOTKEY_DEFAULTS,

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 HOTKEYS_FILE = "hotkeys.json"
 # Written by the native shell after it registers global hotkeys. The web UI
@@ -152,16 +153,25 @@ def read_native_status(home: Path) -> dict[str, dict]:
 
 def save_hotkeys(home: Path, hotkeys: dict[str, list[str]]) -> dict[str, list[str]]:
     clean = coerce_hotkeys(hotkeys)
+    home.mkdir(parents=True, exist_ok=True)
+    target = home / HOTKEYS_FILE
+    temporary: Path | None = None
     try:
-        home.mkdir(parents=True, exist_ok=True)
-        target = home / HOTKEYS_FILE
-        temporary = target.with_suffix(target.suffix + ".part")
-        temporary.write_text(
-            json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        # Distinct temporary names prevent two settings panels from writing or
+        # replacing the same staging file. Replace only after closing on Windows.
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=home, prefix=target.name + ".",
+            suffix=".part", delete=False,
+        ) as staged:
+            temporary = Path(staged.name)
+            json.dump(clean, staged, ensure_ascii=False, indent=2)
         temporary.replace(target)
-    except OSError:
-        pass
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
     return clean
 
 
