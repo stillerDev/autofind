@@ -717,6 +717,37 @@ class TagCollectionTests(unittest.TestCase):
             self.assertNotIn("Urgent", store.tags_for([ids[0]])[ids[0]])
             store.close()
 
+    def test_readding_same_tag_with_different_case_does_not_duplicate_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store, ids = self._store_with_files(tmp, ["a.txt", "b.txt"])
+            try:
+                store.set_tag(ids[0], "Work")
+                store.set_tag(ids[0], "work")
+                store.set_tag(ids[1], "WORK")
+                self.assertEqual(store.tags_for([ids[0]])[ids[0]], ["Work"])
+                self.assertEqual(store.conn.execute("SELECT COUNT(*) FROM tags").fetchone()[0], 2)
+                self.assertEqual(store.all_tags()[0]["count"], 2)
+                self.assertEqual(store.file_ids_for_tags(["work"]), set(ids))
+            finally:
+                store.close()
+
+    def test_legacy_case_variant_tags_have_one_chip_and_one_file_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store, ids = self._store_with_files(tmp, ["a.txt", "b.txt"])
+            try:
+                store.set_tag(ids[0], "Work")
+                store.set_tag(ids[1], "work")
+                store.conn.execute(
+                    "INSERT INTO tags(file_id,tag,added_at) VALUES(?,?,?)",
+                    (ids[0], "work", 1.0),
+                )
+                self.assertEqual(store.tags_for([ids[0]])[ids[0]], ["Work"])
+                self.assertEqual(store.all_tags(), [{"tag": "Work", "count": 2}])
+                store.set_tag(ids[0], "work", on=False)
+                self.assertEqual(store.file_ids_for_tags(["work"]), {ids[1]})
+            finally:
+                store.close()
+
     def test_collections_are_union_and_names_are_case_insensitive(self):
         with tempfile.TemporaryDirectory() as tmp:
             store, ids = self._store_with_files(tmp, ["a.txt", "b.txt", "c.txt"])
