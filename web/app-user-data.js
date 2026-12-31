@@ -647,8 +647,11 @@ async function submitAnnotate(mode, raw, targets = null) {
       await loadMeta(true);
       toast(t("annotate.tagged", { tag: clean, n: ids.length }));
     } else {
-      let id = Number(clean);
-      if (!Number.isFinite(id) || !state.metaCollections.some((c) => Number(c.id) === id)) {
+      // Text entry is a collection name, even when it happens to contain
+      // digits matching another collection's internal ID. Only a selected
+      // chip supplies an ID directly.
+      let id = mode === "collection-id" ? Number(clean) : 0;
+      if (mode !== "collection-id") {
         const created = await api("/api/collections", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -656,7 +659,7 @@ async function submitAnnotate(mode, raw, targets = null) {
         });
         id = Number(created.id) || 0;
       }
-      if (!id) return;
+      if (!Number.isSafeInteger(id) || id <= 0) return;
       await api("/api/collections", {
         method: "POST",
         headers: { "Content-Type": "application/json" },

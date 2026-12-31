@@ -1990,7 +1990,7 @@ function wire() {
     const annotateRun = event.target.closest("[data-annotate-run]");
     if (annotateRun) { submitAnnotate("tag", annotateRun.dataset.annotateRun); return; }
     const annotateColl = event.target.closest("[data-annotate-collection]");
-    if (annotateColl) { submitAnnotate("collection", annotateColl.dataset.annotateCollection); return; }
+    if (annotateColl) { submitAnnotate("collection-id", annotateColl.dataset.annotateCollection); return; }
     const card2 = event.target.closest(".gcard");
     if (card2) selectCard(Number(card2.dataset.index));
     if (!event.target.closest("#annotate, [data-tag-new]")) closeAnnotate();
@@ -2053,7 +2053,7 @@ function wire() {
     const tagRun = event.target.closest("[data-annotate-run]");
     if (tagRun) { submitAnnotate("tag", tagRun.dataset.annotateRun); return; }
     const collRun = event.target.closest("[data-annotate-collection]");
-    if (collRun) { submitAnnotate("collection", collRun.dataset.annotateCollection); return; }
+    if (collRun) { submitAnnotate("collection-id", collRun.dataset.annotateCollection); return; }
     const lang = event.target.closest("[data-lang]");
     if (!lang) return;
     if (setLang(lang.dataset.lang)) {
@@ -2125,7 +2125,7 @@ function wire() {
     const run = event.target.closest("[data-annotate-run]");
     if (run) { submitAnnotate("tag", run.dataset.annotateRun); return; }
     const collection = event.target.closest("[data-annotate-collection]");
-    if (collection) submitAnnotate("collection", collection.dataset.annotateCollection);
+    if (collection) submitAnnotate("collection-id", collection.dataset.annotateCollection);
   });
 
   // welcome screen (the boot screen hands off to it on a first run)

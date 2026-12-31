@@ -46,3 +46,18 @@ test("late tag completion neither tags the next selected card locally nor closes
   assert.deepEqual(Array.from(f.ctx.state.hits[1].tags||[]),[]);
   assert.equal(f.nodes.annotate.hidden,false);
 });
+
+test("typing a numeric collection name cannot add the file to an unrelated collection ID",async()=>{
+  const f=fixture(()=>Promise.resolve({id:99}));
+  f.ctx.state.metaCollections=[{id:42,name:"Unrelated"}];
+  f.open(1,"collection");
+  await vm.runInContext('submitAnnotate("collection","42")',f.ctx);
+  assert.deepEqual(f.calls,[{action:"create",name:"42"},{action:"add",id:99,ids:[1]}]);
+});
+test("selecting an existing collection chip uses its explicit numeric ID without creating a name",async()=>{
+  const f=fixture(()=>Promise.resolve({}));
+  f.ctx.state.metaCollections=[{id:42,name:"Existing"}];
+  f.open(1,"collection");
+  await vm.runInContext('submitAnnotate("collection-id","42")',f.ctx);
+  assert.deepEqual(f.calls,[{action:"add",id:42,ids:[1]}]);
+});
