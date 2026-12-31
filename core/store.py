@@ -2031,11 +2031,18 @@ class Store:
         return None
 
     def image_payload_available(self, path: str) -> bool:
-        row = self.get_file(path)
+        # Existence/digest validation does not need thumbnail, OCR or other
+        # image blobs. Resolve both rows in one indexed statement.
+        dirpath, name = _split_path(path)
+        row = self.conn.execute(
+            "SELECT r.sha256, i.id AS image_id, i.sha256 AS image_digest "
+            "FROM file_rows r JOIN dirs d ON d.dir_id=r.dir_id "
+            "LEFT JOIN images i ON i.file_id=r.id WHERE d.path=? AND r.name=? LIMIT 1",
+            (dirpath, name),
+        ).fetchone()
         if row is None:
             return False
-        image = self.image_by_file_id(int(row["id"]))
-        if image is not None and image["sha256"] == row["sha256"]:
+        if row["image_id"] is not None and row["image_digest"] == row["sha256"]:
             return True
         return self.live_image_twin(row["sha256"], path) is not None
 
