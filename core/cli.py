@@ -1733,7 +1733,9 @@ def _cmd_config(args, config: IndexConfig) -> int:
     window flag goes to window.txt (read by the native shell). The fallback
     window.json belongs to the Python window and is not modified.
     """
-    from .config import read_settings, save_settings
+    import re
+
+    from .config import MAX_FILE_BYTES, read_settings, save_settings
 
     settings = read_settings(config.home)
 
@@ -1748,7 +1750,8 @@ def _cmd_config(args, config: IndexConfig) -> int:
                 # Match the native shell's geometry validation before filling
                 # legacy five-field records with the two optional flags.
                 for field in parts[:4]:
-                    int(field)
+                    if not re.fullmatch(r"[+-]?[0-9]+", field) or not -(2**31) <= int(field) < 2**31:
+                        raise ValueError("invalid native window geometry")
                 parts += ["0"] * (7 - len(parts))
         except (OSError, ValueError):
             parts = defaults
@@ -1759,9 +1762,13 @@ def _cmd_config(args, config: IndexConfig) -> int:
         path.write_text(" ".join(parts[:7]), encoding="utf-8")
         return value
 
+    effective = {
+        "start_minimized": window_start_minimized(),
+        "content_skip_over_mb": config.content_skip_over_mb,
+        "excluded_dirs": sorted(config.excluded_dirs),
+    }
     if not args.key:
-        settings["start_minimized"] = window_start_minimized()
-        print(json.dumps(settings, indent=2, ensure_ascii=False))
+        print(json.dumps({**settings, **effective}, indent=2, ensure_ascii=False))
         return 0
     if args.key not in ("start_minimized", "content_skip_over_mb", "excluded_dirs"):
         print(f"unknown setting: {args.key} "
@@ -1769,9 +1776,7 @@ def _cmd_config(args, config: IndexConfig) -> int:
               file=sys.stderr)
         return 2
     if args.value is None:
-        current_value = (window_start_minimized() if args.key == "start_minimized"
-                         else settings.get(args.key, [] if args.key == "excluded_dirs" else 0))
-        print(json.dumps(current_value, indent=2, ensure_ascii=False))
+        print(json.dumps(effective[args.key], indent=2, ensure_ascii=False))
         return 0
     raw = args.value
     if args.key == "excluded_dirs":
@@ -1803,8 +1808,9 @@ def _cmd_config(args, config: IndexConfig) -> int:
         except ValueError:
             print(f"{args.key} expects an integer number of MB", file=sys.stderr)
             return 2
-        if value < 0:
-            print(f"{args.key} cannot be negative", file=sys.stderr)
+        limit = MAX_FILE_BYTES // (1024 * 1024)
+        if not 0 <= value <= limit:
+            print(f"{args.key} must be between 0 and {limit} MB", file=sys.stderr)
             return 2
     try:
         config.ensure_home()
