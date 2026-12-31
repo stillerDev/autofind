@@ -7,6 +7,13 @@ import pytest
 from core import bm25
 
 
+@pytest.fixture(autouse=True)
+def default_batch_mode(monkeypatch):
+    # Exercise the batch path even when the caller runs the RAM profile.
+    # The explicit bounded-mode test below overrides this fixture.
+    monkeypatch.setenv("AUTOFIND_BOUNDED_BM25_SCORE", "0")
+
+
 @pytest.fixture(scope="module")
 def index():
     rows = []
