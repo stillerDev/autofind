@@ -374,7 +374,10 @@ def normalize_path(path: str) -> str:
     separators are collapsed too, because a path that travelled through a JSON
     round-trip or a shell is not always spelled the way the filesystem spells it.
     """
-    return re.sub(r"/{2,}", "/", path.replace("\\", "/")).rstrip("/").casefold()
+    path = path.replace("\\", "/")
+    if "//" in path:
+        path = re.sub(r"/{2,}", "/", path)
+    return path.rstrip("/").casefold()
 
 
 def _regexp(pattern: str, value: str | None) -> bool:
@@ -3435,10 +3438,14 @@ class Store:
         wanted = {path: normalize_path(path) for path in paths}
         if not wanted:
             return {}
-        index = {
-            normalize_path(row["path"]): int(row["id"])
-            for row in self.conn.execute("SELECT id, path FROM files").fetchall()
-        }
+        wanted_keys = set(wanted.values())
+        index = {}
+        # Preserve the last matching row for normalization collisions, but do
+        # not allocate a normalized-path dictionary for every indexed file.
+        for row in self.conn.execute("SELECT id, path FROM files"):
+            key = normalize_path(row["path"])
+            if key in wanted_keys:
+                index[key] = int(row["id"])
         return {path: index[key] for path, key in wanted.items() if key in index}
 
     def file_rows_by_ids(self, ids: Iterable[int]) -> list[sqlite3.Row]:
