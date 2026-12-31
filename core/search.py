@@ -120,6 +120,7 @@ SIMILAR_MAX_HAMMING = 8
 SIMILAR_MIN_COSINE = 0.99
 
 SORTS = ("best", "newest", "oldest", "largest", "name")
+_NARROW_FALLBACK_MIN_ROWS = 8192
 
 
 @dataclass(slots=True)
@@ -535,7 +536,7 @@ def _filter_basename_fragments(index, matched: np.ndarray, positive: Sequence[st
     filters.extend((fragment, False) for fragment in negative)
     if not filters:
         return
-    threshold = max(64, min(2048, len(index) // 64)) if len(index) >= 8192 else 0
+    threshold = max(64, min(2048, len(index) // 64)) if len(index) >= _NARROW_FALLBACK_MIN_ROWS else 0
     for i, (fragment, include) in enumerate(filters):
         count = int(np.count_nonzero(matched))
         if not count:
@@ -1028,28 +1029,63 @@ def _listing(
                 store, index, selected, len(index), skip
             ), _index_facets(index)
 
-    path_scope = None if scope_positions is None else set(index.ids[scope_positions].tolist())
-    usage = store.usage_map()
+    # The canonical fallback is still used by complex filter-only queries and
+    # hybrid_search's unsliced listing. A small directory or personal scope
+    # must not populate decoded column caches for the entire corpus.
+    narrow_positions = None
+    narrow_limit = min(2048, len(index) // 32) if len(index) >= 8192 else 0
+    if narrow_limit:
+        if scope_positions is not None and len(scope_positions) <= narrow_limit:
+            narrow_positions = scope_positions
+        elif scope is not None and len(scope) <= narrow_limit:
+            narrow_positions = np.flatnonzero(np.isin(index.ids, tuple(scope)))
+            if scope_positions is not None:
+                narrow_positions = np.intersect1d(narrow_positions, scope_positions, assume_unique=True)
+    # A narrow personal scope intersected with a broad folder has already
+    # passed the exact path admission; keep only its relevant IDs here.
+    selected_scope = narrow_positions if narrow_positions is not None else scope_positions
+    path_scope = (None if scope_positions is None
+                  else set(index.ids[selected_scope].tolist()))
     text_filter = _text_filter(parsed)
     hits: list[Hit] = []
     kinds: list[str] = []
-    # One C-level conversion instead of three numpy scalar boxes per row; on
-    # a 52k listing that was ~40 ms of pure Python indexing.
-    sizes = index.sizes.tolist()
-    mtimes = index.mtimes.tolist()
-    ids = index.ids.tolist()
-    # The name index already keeps lazy decoded views. Use them here instead
-    # of slicing/decoding three blobs per row: a 52k listing made 375k tiny
-    # bytes copies and 263k numpy scalar lookups to show 12 rows.
-    paths = index.paths
-    kinds_all = index.kinds
-    names_all = index.names
-    if sort == "name":
-        candidate_positions: Sequence[int] = index.name_order
-    elif sort == "newest":
-        candidate_positions = index.newest_order
+    candidate_positions: Sequence[int]
+    sizes: Sequence[int] | dict[int, int]
+    mtimes: Sequence[float] | dict[int, float]
+    ids: Sequence[int] | dict[int, int]
+    paths: Sequence[str] | dict[int, str]
+    kinds_all: Sequence[str] | dict[int, str]
+    names_all: Sequence[str] | dict[int, str]
+    if narrow_positions is not None:
+        usage = store.usage_for(index.ids[narrow_positions])
+        sizes = {int(i): int(index.sizes[i]) for i in narrow_positions}
+        mtimes = {int(i): float(index.mtimes[i]) for i in narrow_positions}
+        ids = {int(i): int(index.ids[i]) for i in narrow_positions}
+        paths = {int(i): index.path(i) for i in narrow_positions}
+        kinds_all = {int(i): index.kind(i) for i in narrow_positions}
+        names_all = {int(i): index.name(i) for i in narrow_positions}
+        if sort in ("name", "newest"):
+            local_order = _cold_scoped_order(index, narrow_positions, sort, len(narrow_positions))
+            if local_order is None:
+                # Already-cached orders (or unusual mtime NaNs) use exactly
+                # the global comparator/order, restricted to the small scope.
+                wanted = set(map(int, narrow_positions))
+                order = index.name_order if sort == "name" else index.newest_order
+                local_order = [i for i in order if i in wanted]
+            candidate_positions = local_order
+        else:
+            candidate_positions = narrow_positions.tolist()
     else:
-        candidate_positions = range(len(index))
+        usage = store.usage_map()
+        # Broad fallback retains its established fast warm decoded views.
+        sizes, mtimes, ids = index.sizes.tolist(), index.mtimes.tolist(), index.ids.tolist()
+        paths, kinds_all, names_all = index.paths, index.kinds, index.names
+        if sort == "name":
+            candidate_positions = index.name_order
+        elif sort == "newest":
+            candidate_positions = index.newest_order
+        else:
+            candidate_positions = range(len(index))
     for position in candidate_positions:
         path = paths[position]
         kind = kinds_all[position]
