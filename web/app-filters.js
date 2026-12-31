@@ -226,12 +226,20 @@ async function reindexFolder() {
 
 const SIZE_UNITS = { b: 1, kb: 1024, mb: 1048576, gb: 1073741824 };
 
+function quoteFilterValue(value) {
+  // The query grammar recognizes \" and \\ inside quoted values. In
+  // particular a trailing Windows directory separator must not eat the quote.
+  return '"' + String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+}
+
+let builderOwnedTokens = [];
+
 function builtFilterTokens() {
   const tokens = [];
   const type = $("f-type")?.value || "";
   if (type && !type.startsWith("custom:")) tokens.push(`type:${type}`);
   const folder = $("f-folder")?.value.trim();
-  if (folder) tokens.push(`in:"${folder.replace(/"/g, "")}"`);
+  if (folder) tokens.push(`in:${quoteFilterValue(folder)}`);
   const min = Number($("f-size-min")?.value);
   const max = Number($("f-size-max")?.value);
   const minUnit = $("f-size-min-unit")?.value || "mb";
@@ -241,9 +249,9 @@ function builtFilterTokens() {
   const period = $("f-period")?.value;
   if (period) tokens.push(`modified:${period}`);
   const tag = $("f-tag")?.value.trim();
-  if (tag) tokens.push(`tag:"${tag.replace(/"/g, "")}"`);
+  if (tag) tokens.push(`tag:${quoteFilterValue(tag)}`);
   const collection = $("f-collection")?.value;
-  if (collection) tokens.push(`collection:"${collection.replace(/"/g, "")}"`);
+  if (collection) tokens.push(`collection:${quoteFilterValue(collection)}`);
   return tokens;
 }
 
@@ -268,11 +276,17 @@ function populateFilterMenus() {
 }
 
 function applyFilters() {
-  const tokens = builtFilterTokens().join(" ");
+  const tokens = builtFilterTokens();
   const input = $("q");
-  // Strip any tokens the builder wrote earlier, then append the fresh ones:
-  // the builder owns its own words in the query and nothing else's.
-  input.value = `${input.value.replace(/(?:type:\S+|in:"[^"]*"|size:>=?\S+|size:<\S+|modified:\S+|tag:"[^"]*"|collection:"[^"]*")/g, " ").replace(/\s+/g, " ").trim()} ${tokens}`.trim();
+  // Only remove tokens this builder previously appended. Never regex-strip
+  // manual predicates or words inside a quoted phrase.
+  const segments = querySegments(input.value).map((token) => token.raw);
+  for (const token of builderOwnedTokens) {
+    const index = segments.lastIndexOf(token);
+    if (index >= 0) segments.splice(index, 1);
+  }
+  builderOwnedTokens = tokens;
+  input.value = [...segments, ...tokens].join(" ");
   openFilters(false);
   runSearch();
 }

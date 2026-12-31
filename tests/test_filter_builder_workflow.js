@@ -1,0 +1,63 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const web=path.join(__dirname,"..","web");
+const source=fs.readFileSync(path.join(web,"app-filters.js"),"utf8");
+const app=fs.readFileSync(path.join(web,"app.js"),"utf8");
+const search=fs.readFileSync(path.join(web,"app-search.js"),"utf8");
+function fixture(query){
+  const fields={q:{value:query}, "f-type":{value:""}, "f-tag":{value:""}, "f-folder":{value:""}};
+  const ctx=vm.createContext({$:id=>fields[id],runSearch(){}});
+  vm.runInContext(app.slice(app.indexOf("const FILTER_TOKEN_RE"),app.indexOf("/* Token autocomplete")),ctx);
+  vm.runInContext(source.slice(source.indexOf("const SIZE_UNITS"),source.indexOf("/* --------------------------------------------------------------- calendar")),ctx);
+  vm.runInContext("openFilters=()=>{}",ctx);
+  return {ctx,fields,apply:()=>vm.runInContext("applyFilters()",ctx)};
+}
+test("applying filter builder preserves literal quoted filter-looking text, negated filters and manual tokens",()=>{
+  const f=fixture('"literal type:pdf text" -type:exe ext:txt');
+  f.fields["f-tag"].value="work";f.apply();
+  assert.equal(f.fields.q.value,'"literal type:pdf text" -type:exe ext:txt tag:"work"');
+});
+test("reapplying then clearing builder removes only previous builder tokens",()=>{
+  const f=fixture("report type:pdf");
+  f.fields["f-tag"].value="one";f.apply();
+  f.fields.q.value+=" extra";
+  f.fields["f-tag"].value="two";f.apply();
+  assert.equal(f.fields.q.value,"report type:pdf extra tag:\"two\"");
+  f.fields["f-tag"].value="";f.apply();
+  assert.equal(f.fields.q.value,"report type:pdf extra");
+});
+test("builder escapes a trailing Windows path backslash so later filter stays separate",()=>{
+  const f=fixture("report");
+  f.fields["f-folder"].value="C:\\";
+  f.fields["f-tag"].value="work";
+  f.apply();
+  assert.equal(f.fields.q.value,'report in:"C:\\\\" tag:"work"');
+});
+
+function tokenFixture(input){
+  const q={value:input,focus(){}};
+  const ctx=vm.createContext({$:()=>q,state:{},runSearch(){},clearTimeout(){}});
+  vm.runInContext(app.slice(app.indexOf("const FILTER_TOKEN_RE"),app.indexOf("/* Token autocomplete")),ctx);
+  vm.runInContext(search.slice(search.indexOf("function clearChip("),search.indexOf("/* -------------------------------------------------------------- result card")),ctx);
+  return {ctx,q};
+}
+test("quoted literal filter-looking text is not emitted as a removable chip",()=>{
+  const f=tokenFixture('"literal type:pdf text" type:pdf');
+  const tokens=vm.runInContext("filterTokens($().value)",f.ctx);
+  assert.equal(tokens.length,1);
+  assert.equal(tokens[0].start,24);
+});
+test("escaped Windows path is decoded back to its actual directory value",()=>{
+  const f=tokenFixture('in:"C:' + String.fromCharCode(92,92) + '" tag:"work"');
+  const tokens=vm.runInContext("filterTokens($().value)",f.ctx);
+  assert.equal(tokens[0].value,"C:" + String.fromCharCode(92));
+  assert.equal(tokens[1].value,"work");
+});
+test("removing a real chip leaves its same text inside a quoted phrase intact",()=>{
+  const f=tokenFixture('"literal type:pdf text" type:pdf');
+  vm.runInContext('clearChip("type:pdf")',f.ctx);
+  assert.equal(f.q.value,'"literal type:pdf text"');
+});

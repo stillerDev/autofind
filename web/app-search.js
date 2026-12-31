@@ -236,7 +236,10 @@ async function runSearch(options = {}) {
 function clearChip(source) {
   const input = $("q");
   if (!source) return;
-  input.value = input.value.replace(source, " ").replace(/\s+/g, " ").trim();
+  const token = filterTokens(input.value).find((item) => item.raw === source);
+  input.value = (token
+    ? input.value.slice(0, token.start) + " " + input.value.slice(token.end)
+    : input.value.replace(source, " ")).trim();
   clearTimeout(state.timer);
   runSearch();
   input.focus();

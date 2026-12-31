@@ -195,27 +195,44 @@ function escapeRe(text) {
   return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-const FILTER_TOKEN_RE = /(?:^|\s)((?:type|ext|in|path|name|content|modified|size|re|tag|collection|sym|from|subject|lang):)("[^"]*"|'[^']*'|\S+)/g;
+const FILTER_TOKEN_RE = /^((?:type|ext|in|path|name|content|modified|size|re|tag|collection|sym|from|subject|lang):)(.+)$/s;
 
-/* Every filter token in the query, with its exact span so a chip can remove
-   or select just that token without touching the free words around it. */
-function filterTokens(raw) {
-  const text = String(raw || "");
+function querySegments(raw) {
   const tokens = [];
-  FILTER_TOKEN_RE.lastIndex = 0;
-  let match;
-  while ((match = FILTER_TOKEN_RE.exec(text))) {
-    const lead = /^\s/.test(match[0]) ? 1 : 0;
-    const start = match.index + lead;
+  let i = 0;
+  while (i < raw.length) {
+    while (i < raw.length && /\s/.test(raw[i])) i += 1;
+    if (i === raw.length) break;
+    const start = i;
+    let quoted = false;
+    while (i < raw.length) {
+      if (quoted && raw[i] === "\\" && (raw[i + 1] === "\\" || raw[i + 1] === '"')) {
+        i += 2;
+        continue;
+      }
+      if (raw[i] === '"') quoted = !quoted;
+      if (!quoted && /\s/.test(raw[i])) break;
+      i += 1;
+    }
+    tokens.push({ raw: raw.slice(start, i), start, end: i });
+  }
+  return tokens;
+}
+
+/* Every actual filter token, preserving its exact source span. Quoted phrases
+   may contain text that looks like a filter but is not part of the grammar. */
+function filterTokens(raw) {
+  const tokens = [];
+  for (const segment of querySegments(String(raw || ""))) {
+    const match = FILTER_TOKEN_RE.exec(segment.raw);
+    if (!match) continue;
     let value = match[2];
-    if (/^["'].*["']$/.test(value)) value = value.slice(1, -1);
-    tokens.push({
-      kind: match[1].slice(0, -1),
-      value,
-      raw: match[1] + match[2],
-      start,
-      end: start + match[1].length + match[2].length,
-    });
+    if (value.startsWith('"') && value.endsWith('"')) {
+      value = value.slice(1, -1).replace(/\\(["\\])/g, "$1");
+    } else if (value.startsWith("'") && value.endsWith("'")) {
+      value = value.slice(1, -1);
+    }
+    tokens.push({ kind: match[1].slice(0, -1), value, ...segment });
   }
   return tokens;
 }
