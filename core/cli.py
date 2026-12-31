@@ -1589,6 +1589,21 @@ def _cmd_open_top(args, config: IndexConfig, db_path: Path) -> int:
     except (OSError, AttributeError) as exc:
         print(f"cannot open {hit.path}: {exc}", file=sys.stderr)
         return 1
+    # Match the GUI: only a successful open feeds frecency and top files.
+    # An unavailable writer must not turn an already successful open into
+    # a failed command. Recheck the file ID in case the index changed meanwhile.
+    try:
+        writer = Store(db_path, emb.name, emb.dim, readonly=False,
+                       vector_backend=config.vector_backend)
+        try:
+            row = writer.file_by_id(int(hit.file_id))
+            if row is not None and row["path"] == hit.path:
+                writer.record_open(int(hit.file_id))
+                writer.commit()
+        finally:
+            writer.close()
+    except (sqlite3.Error, OSError, RuntimeError):
+        pass
     print(hit.path)
     return 0
 

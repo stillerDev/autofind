@@ -97,3 +97,40 @@ def test_explicit_alias_with_empty_expansion_is_an_error_not_listing(tmp_path, c
     assert _cmd_alias(SimpleNamespace(alias=None, expand=None, drop=None, json=True),
                       config, db) == 0
     assert json.loads(capsys.readouterr().out) == {"xyzalias": "budget"}
+
+
+def test_successful_cli_open_counts_in_usage_and_top_files(tmp_path):
+    from core import finders
+    config, db, embedder, path = _fixture(tmp_path)
+    with patch("core.cli.os.startfile", create=True) as launch:
+        for _ in range(2):
+            assert _cmd_open_top(SimpleNamespace(query="budget"), config, db) == 0
+        assert launch.call_count == 2
+        launch.assert_called_with(str(path))
+    store = Store(db, embedder.name, embedder.dim, readonly=True)
+    try:
+        assert [(row.path, row.score) for row in finders.most_opened(store.conn)] == [(str(path), 2)]
+    finally:
+        store.close()
+
+
+def test_failed_cli_open_does_not_increment_usage(tmp_path):
+    config, db, embedder, _ = _fixture(tmp_path)
+    with patch("core.cli.os.startfile", side_effect=OSError("file unavailable"), create=True):
+        assert _cmd_open_top(SimpleNamespace(query="budget"), config, db) == 1
+    store = Store(db, embedder.name, embedder.dim, readonly=True)
+    try:
+        assert store.usage_map() == {}
+    finally:
+        store.close()
+
+
+def test_successful_cli_open_is_not_failed_by_unavailable_usage_writer(tmp_path, capsys):
+    import sqlite3
+    config, db, _, path = _fixture(tmp_path)
+    with patch("core.cli.os.startfile", create=True) as launch, \
+            patch.object(Store, "record_open", side_effect=sqlite3.OperationalError("locked")) as write:
+        assert _cmd_open_top(SimpleNamespace(query="budget"), config, db) == 0
+    launch.assert_called_once_with(str(path))
+    write.assert_called_once()
+    assert capsys.readouterr().out.strip() == str(path)
