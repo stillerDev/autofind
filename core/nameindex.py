@@ -851,11 +851,21 @@ class NameIndex:
         if not len(candidates):
             return []
         if skip:
-            keep = np.fromiter(
-                (position not in skip for position in candidates.tolist()),
-                dtype=bool,
-                count=len(candidates),
-            )
+            if len(candidates) >= 256:
+                # The literal tier supplies only a small set of positions.
+                # Filter in NumPy instead of boxing every fuzzy candidate
+                # into Python ints; boolean indexing retains original order.
+                if len(skip) == 1:
+                    keep = candidates != next(iter(skip))
+                else:
+                    taken = np.fromiter(skip, dtype=np.intp, count=len(skip))
+                    keep = ~np.isin(candidates, taken, assume_unique=True)
+            else:
+                keep = np.fromiter(
+                    (position not in skip for position in candidates.tolist()),
+                    dtype=bool,
+                    count=len(candidates),
+                )
             candidates = candidates[keep]
             if not len(candidates):
                 return []
