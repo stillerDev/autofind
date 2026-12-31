@@ -413,6 +413,7 @@ const state = {
   filterStack: [],
   filterPos: -1,
   queryLog: [],
+  historyQuery: "",
   hoverTimer: 0,
   hoverId: 0,
   hoverSeq: 0,

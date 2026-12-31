@@ -129,6 +129,7 @@ function loadHistory() {
 
 function recordHistory(query, count) {
   if (!query) return;
+  state.historyQuery = query;
   const list = loadHistory();
   const last = list[0];
   if (last && last.query === query) {
@@ -142,11 +143,11 @@ function recordHistory(query, count) {
   renderHistory();
 }
 
-function openedInHistory(name) {
+function openedInHistory(name, query) {
   const list = loadHistory();
-  if (!list.length || !name) return;
-  if (list[0].opened === name) return;
-  list[0].opened = name;
+  const entry = query && list.find((item) => item.query === query);
+  if (!entry || !name || entry.opened === name) return;
+  entry.opened = name;
   storageSet(HISTORY_KEY, list);
   renderHistory();
 }

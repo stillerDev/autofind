@@ -140,6 +140,7 @@ async function runSearch(options = {}) {
   $("save-btn").classList.toggle("show", Boolean(state.query));
   if (state.compareActive) {
     state.pageKey = null;
+    state.historyQuery = "";
     state.selected = -1;
     state.selectedId = null;
     const seq = ++state.searchSeq;
@@ -159,6 +160,7 @@ async function runSearch(options = {}) {
     state.total = 0;
     state.nextOffset = null;
     state.pageKey = null;
+    state.historyQuery = "";
     state.selected = -1;
     state.selectedId = null;
     clearPicks();

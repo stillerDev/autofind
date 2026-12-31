@@ -318,6 +318,10 @@ function selectedDups() {
 
 async function openFile(id, reveal) {
   hideHoverPreview();
+  // Capture the rendered query and filename before the OS-open request.
+  // DOM dataset IDs are strings, but search-result IDs are numbers.
+  const historyQuery = !reveal && !state.compareActive ? state.historyQuery : "";
+  const historyHit = historyQuery && state.hits.find((item) => Number(item.file_id) === Number(id));
   try {
     // POST, not GET: a GET would be reachable as <img src="/api/open?id=1">
     // from any page the user visits, and the response is an executable file.
@@ -325,11 +329,7 @@ async function openFile(id, reveal) {
       method: "POST",
       body: JSON.stringify({ id: Number(id) }),
     });
-    if (!reveal) {
-      // The most recent query log entry gains the name of what it opened.
-      const hit = state.hits.find((item) => item.file_id === id);
-      if (hit) openedInHistory(hit.name);
-    }
+    if (historyHit) openedInHistory(historyHit.name, historyQuery);
   } catch (error) {
     toast(error.message);
   }
