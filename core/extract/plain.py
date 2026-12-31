@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from ..config import MAX_FILE_BYTES
 
 ENCODINGS = ("utf-8-sig", "utf-8", "cp1251", "koi8-r", "latin-1")
 BINARY_MARKERS = (b"\x00", b"\xff\xd8\xff", b"PK\x03\x04", b"%PDF")
+# C-level matching keeps the exact historical definition: only C0 controls,
+# except LF/CR/TAB. Unicode controls outside that range remain unchanged.
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
 def extract_plain(path: str | Path, max_bytes: int = MAX_FILE_BYTES) -> str:
@@ -49,5 +53,5 @@ def _looks_like_text(text: str) -> bool:
     sample = text[:4096]
     if not sample:
         return True
-    control = sum(1 for ch in sample if ord(ch) < 32 and ch not in "\n\r\t")
+    control = len(_CONTROL_CHARS.findall(sample))
     return control / len(sample) < 0.02

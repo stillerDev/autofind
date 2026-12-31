@@ -129,13 +129,20 @@ class IgnoreSet:
         if not self.rules:
             return False
         target = self._key(str(path))
-        applicable = [
-            (base, rules) for base, rules in self.rules.items()
-            if target == base or target.startswith(base + "/")
-        ]
+        # Only ancestors can apply. Walking the actual path is bounded by
+        # depth, whereas iterating all loaded rules repeatedly scans unrelated
+        # sibling repositories (and grows quadratically with a large tree).
+        applicable = []
+        base = target
+        while True:
+            if base in self.rules:
+                applicable.append((base, self.rules[base]))
+            base, sep, _ = base.rpartition("/")
+            if not sep:
+                break
         if not applicable:
             return False
-        applicable.sort(key=lambda item: len(item[0]))
+        applicable.reverse()
 
         ignored = False
         for base, rules in applicable:
