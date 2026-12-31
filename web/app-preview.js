@@ -44,9 +44,12 @@ async function openPreview(fileId) {
           <button class="btn" data-copy-path="${esc(data.path)}">${esc(t("ctx.copy"))}</button>
         </div>
         ${notesEditor(fileId)}`;
+      const boxesSeq = state.ocrBoxesSeq = (state.ocrBoxesSeq || 0) + 1;
       api(`/api/ocr-boxes?id=${fileId}&q=${encodeURIComponent(state.query || "")}`)
         .then((boxes) => {
-          if (seq === state.previewSeq) paintBoxesInto(body.querySelector(".ocr-boxes"), boxes);
+          if (seq === state.previewSeq && boxesSeq === state.ocrBoxesSeq) {
+            paintBoxesInto(body.querySelector(".ocr-boxes"), boxes);
+          }
         })
         .catch(() => {});
     } else {

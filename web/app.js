@@ -2687,9 +2687,13 @@ function wireFeatures() {
       const term = word.dataset.ocrWord;
       if (!term) return;
       const holder = $("preview-body").querySelector(".ocr-boxes");
+      const previewSeq = state.previewSeq;
+      const boxesSeq = state.ocrBoxesSeq = (state.ocrBoxesSeq || 0) + 1;
       try {
         const data = await api(`/api/ocr-boxes?id=${state.previewId || currentPreviewId()}&q=${encodeURIComponent(term)}`);
-        paintBoxesInto(holder, data, term);
+        if (previewSeq === state.previewSeq && boxesSeq === state.ocrBoxesSeq) {
+          paintBoxesInto(holder, data, term);
+        }
       } catch (error) { /* keep the existing overlay */ }
       return;
     }
