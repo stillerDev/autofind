@@ -164,6 +164,8 @@ function syncCloseControl(mode) {
 }
 
 function selectOpenMode(mode) {
+  openMode = mode === "window" ? "window" : "launcher";
+  mode = openMode;
   document.querySelectorAll("[data-mode]").forEach((node) => {
     node.classList.toggle("on", node.dataset.mode === mode);
   });
@@ -189,9 +191,7 @@ selectOpenMode(openMode);
    that translates this page and the classic window. */
 function applyMinimalLanguage() {
   applyStaticText();
-  let mode = "launcher";
-  try { mode = localStorage.getItem("autofind.minimal.openMode") || "launcher"; } catch (error) { /* default */ }
-  syncCloseControl(mode);
+  syncCloseControl(openMode);
   document.title = t("minimal.title");
   refreshMinimalText();
   syncThemeControls();
