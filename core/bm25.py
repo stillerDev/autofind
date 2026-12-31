@@ -51,6 +51,8 @@ MAX_PREFIX_TERMS = 200  # safety cap on a prefix expansion
 SCORE_TILE = 32768
 SCORE_TILE_MIN = 250000
 _SPARSE_SINGLE_MIN_ROWS = 65536
+SCORE_TILE_DEFAULT_MIN = 500_000
+DENSE_RANK_MIN = 131_072
 
 # Bumped whenever the tokenizer or the CSR layout changes: the fingerprint
 # includes it, so an old sidecar rebuilds instead of serving postings that
@@ -383,8 +385,8 @@ class InRamBM25:
                 scores += token_best
         if not matched_any:
             return []
-        if os.environ.get("AUTOFIND_BOUNDED_BM25_SCORE", "0") == "1":
-            del token_best
+        # No later ranking phase uses this private token accumulation buffer.
+        del token_best
         # A compound the caller typed is a requirement, not a hint. Typing
         # `zoom_camera_1_to_1` asks for that identifier; without this the page
         # filled with files that merely say "zoom" and "camera" (a rig widget
@@ -412,6 +414,22 @@ class InRamBM25:
                 return []
             top = hits[np.lexsort((self.ids[hits], -scores[hits]))[:limit]]
             return [(int(self.ids[i]), float(scores[i])) for i in top]
+        return self._rank_unscoped_scores(scores, limit)
+
+    def _rank_unscoped_scores(self, scores: np.ndarray, limit: int) -> list[tuple[int, float]]:
+        # When every chunk matched, flatnonzero is just an identity index: it
+        # and a gathered score copy duplicate corpus-sized arrays for no gain.
+        # Keep the exact same partition/sort keys (including ties), reusing
+        # the request's private scores as negative sort keys.
+        # Quickly rule out ordinary sparse queries without another complete
+        # score scan. The sample can only reject, never prove dense matching.
+        if (len(scores) >= DENSE_RANK_MIN and scores[::max(1, len(scores) // 64)].all()
+                and np.count_nonzero(scores) == len(scores)):
+            take = min(limit, len(scores))
+            np.negative(scores, out=scores)
+            top = np.argpartition(scores, take - 1)[:take]
+            top = top[np.argsort(scores[top])]
+            return [(int(self.ids[i]), float(-scores[i])) for i in top]
         hits = np.flatnonzero(scores)
         if not len(hits):
             return []
@@ -526,7 +544,12 @@ class InRamBM25:
         if not df:
             return
         idf = math.log((len(self.ids) - df + 0.5) / (df + 0.5) + 1.0)
-        if df >= SCORE_TILE_MIN and os.environ.get("AUTOFIND_BOUNDED_BM25_SCORE", "0") == "1":
+        # Very broad ordinary postings benefit from cache-sized arithmetic
+        # even without the low-memory profile. The lower opt-in threshold and
+        # segmented encrypted-reader policy retain their existing behavior.
+        if ((type(self) is InRamBM25 and df >= SCORE_TILE_DEFAULT_MIN)
+                or (df >= SCORE_TILE_MIN
+                    and os.environ.get("AUTOFIND_BOUNDED_BM25_SCORE", "0") == "1")):
             # The global IDF and average document length are unchanged. Each
             # posting is unique within a term, so independent slices preserve
             # every element's arithmetic and the final top-k tie policy.
