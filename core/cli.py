@@ -1506,11 +1506,13 @@ def _cmd_restore(args, config: IndexConfig) -> int:
 
 
 def _results_markdown(store, embedder, query: str, limit: int) -> str:
+    from .personal import expand_aliases
     from .query import understand
     from .search import search_page
 
-    page = search_page(store, embedder, query, limit=limit,
-                       parsed=understand(query), load_usage=True)
+    expanded, applied = expand_aliases(store, query)
+    page = search_page(store, embedder, expanded, limit=limit,
+                       parsed=understand(expanded), load_usage=True, applied=applied)
     lines = [f"# AutoFind: {query}", ""]
     for hit in page.hits:
         lines.append(f"- **{hit.name}** — `{hit.path}` ({hit.kind}, {hit.size} B)")
@@ -1528,7 +1530,7 @@ def _cmd_share(args, config: IndexConfig, db_path: Path) -> int:
         print(f"no index at {db_path}", file=sys.stderr)
         return 2
     emb = get_embedder("auto", config.model_dir)
-    store = Store(db_path, emb.name, emb.dim, readonly=True)
+    store = Store(db_path, emb.name, emb.dim, readonly=True, vector_backend=config.vector_backend)
     try:
         text = _results_markdown(store, emb, args.query, args.limit)
     finally:
@@ -1544,11 +1546,13 @@ def _cmd_share(args, config: IndexConfig, db_path: Path) -> int:
 
 
 def _top_hit(store, embedder, query: str):
+    from .personal import expand_aliases
     from .query import understand
     from .search import search_page
 
-    page = search_page(store, embedder, query, limit=1,
-                       parsed=understand(query), load_usage=True)
+    expanded, applied = expand_aliases(store, query)
+    page = search_page(store, embedder, expanded, limit=1,
+                       parsed=understand(expanded), load_usage=True, applied=applied)
     return page.hits[0] if page.hits else None
 
 
@@ -1561,7 +1565,7 @@ def _cmd_open_top(args, config: IndexConfig, db_path: Path) -> int:
         print(f"no index at {db_path}", file=sys.stderr)
         return 2
     emb = get_embedder("auto", config.model_dir)
-    store = Store(db_path, emb.name, emb.dim, readonly=True)
+    store = Store(db_path, emb.name, emb.dim, readonly=True, vector_backend=config.vector_backend)
     try:
         hit = _top_hit(store, emb, args.query)
     finally:
@@ -1569,8 +1573,12 @@ def _cmd_open_top(args, config: IndexConfig, db_path: Path) -> int:
     if hit is None:
         print("no results", file=sys.stderr)
         return 1
+    try:
+        os.startfile(hit.path)
+    except (OSError, AttributeError) as exc:
+        print(f"cannot open {hit.path}: {exc}", file=sys.stderr)
+        return 1
     print(hit.path)
-    os.startfile(hit.path)
     return 0
 
 
@@ -1583,7 +1591,7 @@ def _cmd_pin_top(args, config: IndexConfig, db_path: Path) -> int:
         print(f"no index at {db_path}", file=sys.stderr)
         return 2
     emb = get_embedder("auto", config.model_dir)
-    store = Store(db_path, emb.name, emb.dim, readonly=True)
+    store = Store(db_path, emb.name, emb.dim, readonly=True, vector_backend=config.vector_backend)
     try:
         hit = _top_hit(store, emb, args.query)
     finally:
@@ -2358,6 +2366,7 @@ def _cmd_export(args, config: IndexConfig, db_path: Path) -> int:
     import io as _io
 
     from .embed import get_embedder
+    from .personal import expand_aliases
     from .query import understand
     from .search import search_page
     from .store import Store
@@ -2366,10 +2375,11 @@ def _cmd_export(args, config: IndexConfig, db_path: Path) -> int:
         print(f"no index at {db_path}", file=sys.stderr)
         return 2
     emb = get_embedder("auto", config.model_dir)
-    store = Store(db_path, emb.name, emb.dim, readonly=True)
+    store = Store(db_path, emb.name, emb.dim, readonly=True, vector_backend=config.vector_backend)
     try:
-        page = search_page(store, emb, args.query, limit=args.limit,
-                          parsed=understand(args.query), load_usage=True)
+        expanded, applied = expand_aliases(store, args.query)
+        page = search_page(store, emb, expanded, limit=args.limit,
+                          parsed=understand(expanded), load_usage=True, applied=applied)
         tags = store.tags_for(hit.file_id for hit in page.hits)
     finally:
         store.close()
@@ -2426,7 +2436,11 @@ def _cmd_export(args, config: IndexConfig, db_path: Path) -> int:
 
     out = args.out
     if out:
-        Path(out).write_bytes(body)
+        try:
+            Path(out).write_bytes(body)
+        except OSError as exc:
+            print(f"cannot write export {out}: {exc}", file=sys.stderr)
+            return 2
         print(f"exported {len(rows)} results to {out}")
     else:
         sys.stdout.buffer.write(body)
