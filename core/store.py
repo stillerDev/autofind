@@ -3557,10 +3557,15 @@ class Store:
             batch = ids[start:start + 500]
             marks = ",".join("?" for _ in batch)
             try:
-                rows = self.conn.execute(
+                # This projection is a single INTEGER PRIMARY KEY. Avoid
+                # constructing a named sqlite3.Row for every chunk in a large
+                # selected folder; retain the exact SQL order and cap.
+                cursor = self.conn.cursor()
+                cursor.row_factory = None
+                rows = cursor.execute(
                     f"SELECT id FROM chunks WHERE file_id IN ({marks}) LIMIT ?", (*batch, limit - len(chunks) + 1),
                 )
-                chunks.extend(int(row[0]) for row in rows)
+                chunks.extend(row[0] for row in rows)
             except sqlite3.OperationalError:
                 return None
             if len(chunks) > limit:
@@ -3572,9 +3577,17 @@ class Store:
         self._flush_pending_fts()
         hits: list[tuple[int, float]] = []
         ids = sorted(file_ids)
+        # Each batch scans the same global FTS postings. Use one bounded
+        # batch for the usual <=2,000-file cold scope when SQLite supports
+        # enough parameters; global BM25 statistics and (score,id) ties
+        # are identical to the merged top-k from the 500-file batches.
+        batch_size = 2000 if (
+            len(ids) > 500
+            and self.conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) >= min(len(ids), 2000) + 2
+        ) else 500
         try:
-            for start in range(0, len(ids), 500):
-                batch = ids[start:start + 500]
+            for start in range(0, len(ids), batch_size):
+                batch = ids[start:start + batch_size]
                 marks = ",".join("?" for _ in batch)
                 rows = self.conn.execute(
                     "SELECT f.rowid AS id, bm25(chunks_fts) AS score FROM chunks_fts f "
