@@ -1177,12 +1177,47 @@ class NameIndex:
             if not encoded:
                 continue
             matched = lengths >= len(encoded)
-            for offset, byte in enumerate(encoded):
+            if count < 32768:
+                # Small corpora have cheap full-array comparisons; avoid the
+                # candidate gathers and cardinality probes on their hot path.
+                for offset, byte in enumerate(encoded):
+                    positions = np.minimum(
+                        np.maximum(ends - len(encoded) + offset, 0), safe
+                    )
+                    matched &= self.blob_array[positions] == byte
+                found |= matched
+                continue
+            # The final byte is usually the most selective one (".pdf",
+            # ".png", ".zip"). Once few rows remain, gather only those
+            # offsets for the preceding bytes instead of scanning N rows
+            # for every character of a missing or rare suffix.
+            for offset in range(len(encoded) - 1, -1, -1):
                 positions = np.minimum(
                     np.maximum(ends - len(encoded) + offset, 0), safe
                 )
-                matched &= self.blob_array[positions] == byte
-            found |= matched
+                matched &= self.blob_array[positions] == encoded[offset]
+                del positions
+                if not offset:
+                    found |= matched
+                    break
+                remaining = int(np.count_nonzero(matched))
+                if not remaining:
+                    break
+                if remaining <= max(32, count // 8):
+                    rows = np.flatnonzero(matched)
+                    for earlier in range(offset - 1, -1, -1):
+                        indexes = np.minimum(
+                            np.maximum(ends[rows] - len(encoded) + earlier, 0), safe
+                        )
+                        rows = rows[self.blob_array[indexes] == encoded[earlier]]
+                        del indexes
+                        if not len(rows):
+                            break
+                    found[rows] = True
+                    del rows
+                    break
+            if found.all():
+                break
         return np.nonzero(found)[0]
 
     # ------------------------------------------------------------- accessors
