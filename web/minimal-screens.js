@@ -355,6 +355,7 @@ function renderStats(stats) {
 }
 
 async function syncScreenSettings() {
+  const revision = watchRevision;
   const [watch, autostart, privacy] = await Promise.all([
     api("/api/watch").catch(() => null),
     api("/api/autostart").catch(() => null),
@@ -362,14 +363,8 @@ async function syncScreenSettings() {
   ]);
   // Keep the shared prefs from minimal.js current, so applyWatch and
   // applyPrivacy post what this screen actually shows.
-  prefs.watch = Boolean(watch && watch.running);
-  prefs.idle = !watch || watch.idle_only !== false;
-  if (watch && watch.roots && watch.roots.length) prefs.roots = watch.roots;
+  acceptWatchState(watch, revision);
   prefs.privacy = Boolean(privacy && privacy.enabled);
-  syncToggle("scr-watch", prefs.watch);
-  syncToggle("scr-idle", prefs.idle);
-  syncToggle("set-watch", prefs.watch);
-  syncToggle("set-idle", prefs.idle);
   const startBox = $("scr-autostart");
   startBox.checked = Boolean(autostart && autostart.enabled);
   startBox.disabled = !autostart || !autostart.supported;
@@ -456,15 +451,11 @@ async function savePending() {
 }
 
 $("scr-watch").addEventListener("change", (event) => {
-  prefs.watch = event.target.checked;
-  syncToggle("set-watch", event.target.checked);
-  applyWatch();
+  changeWatchSetting("watch", event.target.checked);
 });
 
 $("scr-idle").addEventListener("change", (event) => {
-  prefs.idle = event.target.checked;
-  syncToggle("set-idle", event.target.checked);
-  if (prefs.watch) applyWatch();
+  changeWatchSetting("idle", event.target.checked);
 });
 
 $("scr-autostart").addEventListener("change", async (event) => {

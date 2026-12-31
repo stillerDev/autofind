@@ -450,14 +450,11 @@ function syncWatchDot() {
 }
 
 async function loadWatchState() {
+  const revision = watchRevision;
   try {
     const watch = await api("/api/watch");
-    prefs.watch = Boolean(watch && watch.running);
-    if (watch && watch.roots && watch.roots.length) prefs.roots = watch.roots;
-  } catch (error) {
-    prefs.watch = false;
-  }
-  syncWatchDot();
+    acceptWatchState(watch, revision);
+  } catch (error) { /* keep the known state during a failed refresh */ }
 }
 
 async function loadStats() {
@@ -675,20 +672,16 @@ $("settings-panel").addEventListener("mouseleave", () => {
 $("settings-panel").addEventListener("wheel", (event) => event.stopPropagation());
 
 async function loadSettings() {
+  const revision = watchRevision;
   const [watch, autostart, privacy] = await Promise.all([
     api("/api/watch").catch(() => null),
     api("/api/autostart").catch(() => null),
     api("/api/privacy").catch(() => null),
   ]);
-  prefs.watch = Boolean(watch && watch.running);
-  prefs.idle = !watch || watch.idle_only !== false;
-  if (watch && watch.roots && watch.roots.length) prefs.roots = watch.roots;
+  acceptWatchState(watch, revision);
   prefs.privacy = Boolean(privacy && privacy.enabled);
   prefs.categories = (privacy && privacy.categories) || [];
 
-  $("set-watch").checked = prefs.watch;
-  $("set-idle").checked = prefs.idle;
-  syncWatchDot();
   $("set-autostart").checked = Boolean(autostart && autostart.enabled);
   $("set-autostart").disabled = !autostart || !autostart.supported;
   $("set-autostart").title = !autostart || !autostart.supported
@@ -706,7 +699,50 @@ async function loadSettings() {
   $("set-purge").classList.remove("confirm");
 }
 
-async function applyWatch() {
+let watchBusy = false;
+let watchRevision = 0;
+
+function acceptWatchState(watch, revision) {
+  if (!watch || watchBusy || revision !== watchRevision) return;
+  prefs.watch = Boolean(watch.running);
+  if (typeof watch.idle_only === "boolean" && watch.running) prefs.idle = watch.idle_only;
+  if (watch.roots && watch.roots.length) prefs.roots = watch.roots;
+  syncWatchControls();
+}
+
+function syncWatchControls() {
+  for (const [id, value] of [
+    ["set-watch", prefs.watch], ["scr-watch", prefs.watch],
+    ["set-idle", prefs.idle], ["scr-idle", prefs.idle],
+  ]) {
+    const node = $(id);
+    if (node) {
+      node.checked = value;
+      node.disabled = watchBusy;
+    }
+  }
+  syncWatchDot();
+}
+
+function changeWatchSetting(field, wanted) {
+  if (watchBusy) {
+    syncWatchControls();
+    return;
+  }
+  const previous = { watch: prefs.watch, idle: prefs.idle };
+  prefs[field] = wanted;
+  if (field === "idle" && !prefs.watch) {
+    watchRevision += 1;
+    syncWatchControls();
+    return;
+  }
+  return applyWatch(previous);
+}
+
+async function applyWatch(previous) {
+  watchRevision += 1;
+  watchBusy = true;
+  syncWatchControls();
   try {
     const data = await postJSON("/api/watch", {
       enabled: prefs.watch,
@@ -716,11 +752,14 @@ async function applyWatch() {
     });
     if (data.roots && data.roots.length) prefs.roots = data.roots;
     prefs.watch = Boolean(data.running);
-    $("set-watch").checked = prefs.watch;
-    syncWatchDot();
+    if (typeof data.idle_only === "boolean") prefs.idle = data.idle_only;
   } catch (error) {
-    $("set-watch").checked = !prefs.watch;
+    prefs.watch = previous.watch;
+    prefs.idle = previous.idle;
     $("status").textContent = t("minimal.status.error", { error: error.message });
+  } finally {
+    watchBusy = false;
+    syncWatchControls();
   }
 }
 
@@ -738,13 +777,11 @@ async function applyPrivacy() {
 }
 
 $("set-watch").addEventListener("change", (event) => {
-  prefs.watch = event.target.checked;
-  applyWatch();
+  changeWatchSetting("watch", event.target.checked);
 });
 
 $("set-idle").addEventListener("change", (event) => {
-  prefs.idle = event.target.checked;
-  if (prefs.watch) applyWatch();
+  changeWatchSetting("idle", event.target.checked);
 });
 
 $("set-autostart").addEventListener("change", async (event) => {

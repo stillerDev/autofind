@@ -159,8 +159,9 @@ check("watch state is fetched on startup",
   /loadWatchState[\s\S]{0,200}loadStats\(\)|loadStats\(\);[\s\S]{0,100}loadWatchState\(\)/.test(js) &&
   js.includes('api("/api/watch")'));
 check("toggles keep the dot in step",
-  /loadSettings[\s\S]{0,900}syncWatchDot\(\)/.test(js) &&
-  /applyWatch[\s\S]{0,700}syncWatchDot\(\)/.test(js));
+  /loadSettings[\s\S]{0,900}acceptWatchState\(watch, revision\)/.test(js) &&
+  /syncWatchControls[\s\S]{0,1200}syncWatchDot\(\)/.test(js) &&
+  /applyWatch\(previous\)[\s\S]{0,900}syncWatchControls\(\)/.test(js));
 check("an idle dot looks idle",
   css.includes(".dot.off") && !/\.dot\.off\s*{[^}]*background:\s*var\(--green\)/.test(css));
 check("watch motion remains optional in detailed view",
