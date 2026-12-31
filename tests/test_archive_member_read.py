@@ -49,3 +49,38 @@ def test_tar_member_read_uses_validated_size_not_full_cap(tmp_path):
     with patch.object(tarfile.ExFileObject, "read", tracked):
         archive.extract_tar(path)
     assert reads == [0, 100, 1000, archive.MAX_ENTRY_BYTES]
+
+
+@pytest.mark.parametrize("suffix", [".gz", ".bz2", ".xz"])
+def test_single_compressed_stream_preserves_capped_prefix_and_concatenation(tmp_path, suffix):
+    import bz2
+    import gzip
+    import lzma
+
+    module = {".gz": gzip, ".bz2": bz2, ".xz": lzma}[suffix]
+    path = tmp_path / ("log" + suffix)
+    first = ("sample invoice document \u0410\u0411\u0412\n" * 5000).encode()
+    second = b"other line end\n" * 150_000
+    path.write_bytes(module.compress(first) + module.compress(second))
+    for cap in (0, 1, 4096, 65536, 65537, len(first), len(first) + 1,
+                archive.MAX_ENTRY_BYTES, archive.MAX_ENTRY_BYTES + 1, -1):
+        with module.open(path, "rb") as handle:
+            baseline = archive._decode(handle.read(min(cap, archive.MAX_ENTRY_BYTES)))
+        expected = f"=== log ===\n{baseline}" if baseline is not None else ""
+        assert archive.extract_single(path, max_bytes=cap) == expected
+
+
+@pytest.mark.parametrize("suffix", [".gz", ".bz2", ".xz"])
+def test_single_compressed_short_binary_and_truncated_stream(tmp_path, suffix):
+    import bz2
+    import gzip
+    import lzma
+
+    module = {".gz": gzip, ".bz2": bz2, ".xz": lzma}[suffix]
+    path = tmp_path / ("log" + suffix)
+    path.write_bytes(module.compress(b"sample invoice document"))
+    assert archive.extract_single(path) == "=== log ===\nsample invoice document"
+    path.write_bytes(module.compress(b"\x00binary"))
+    assert archive.extract_single(path) == ""
+    path.write_bytes(module.compress(b"sample invoice document" * 5000)[:-5])
+    assert archive.extract_single(path) == ""

@@ -140,7 +140,13 @@ def extract_single(path: str | Path, max_bytes: int = MAX_TOTAL_BYTES) -> str:
         return ""
     try:
         with opener(path, "rb") as handle:
-            data = handle.read(min(int(max_bytes), MAX_ENTRY_BYTES))
+            cap = min(int(max_bytes), MAX_ENTRY_BYTES)
+            # A compressed log may inflate to only a few bytes. Probe with a
+            # modest buffer, then read the same remaining cap if it fills.
+            first = min(cap, 64 * 1024)
+            data = handle.read(first)
+            if len(data) == first and first < cap:
+                data += handle.read(cap - len(data))
     except (OSError, EOFError, lzma.LZMAError):
         return ""
     text = _decode(data)
