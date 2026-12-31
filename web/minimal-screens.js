@@ -373,7 +373,11 @@ $("hotkey-change").addEventListener("click", (event) => {
    the same APIs and reuse applyWatch/applyPrivacy plus the custom.* state from
    minimal.js, so both surfaces write the same underlying settings. */
 
-const screenState = { rules: {}, defaultRoots: [] };
+const screenState = {
+  rules: {}, defaultRoots: [], revision: 0,
+  rootsReady: false, exclusionsReady: false,
+  rootsDirty: false, exclusionsDirty: false, saving: false,
+};
 
 function syncToggle(id, checked) {
   const box = $(id);
@@ -417,12 +421,18 @@ function renderStats(stats) {
 }
 
 async function syncScreenSettings() {
+  const screenRevision = ++screenState.revision;
+  screenState.rootsReady = screenState.exclusionsReady = false;
+  screenState.rootsDirty = screenState.exclusionsDirty = false;
+  $("scr-roots").querySelectorAll("input[data-root]").forEach((box) => { box.disabled = true; });
+  $("scr-exclusions").disabled = true;
   const revision = watchRevision;
   const [watch, autostart, privacy] = await Promise.all([
     api("/api/watch").catch(() => null),
     api("/api/autostart").catch(() => null),
     api("/api/privacy").catch(() => null),
   ]);
+  if (screenRevision !== screenState.revision) return;
   // Keep the shared prefs from minimal.js current, so applyWatch and
   // applyPrivacy post what this screen actually shows.
   acceptWatchState(watch, revision);
@@ -455,19 +465,27 @@ async function syncScreenSettings() {
     const [rules, status, stats] = await Promise.all([
       api("/api/rules"), api("/api/status"), api("/api/stats"),
     ]);
+    if (screenRevision !== screenState.revision) return;
     screenState.rules = (rules && rules.roots) || {};
     screenState.defaultRoots = (status && status.default_roots) || [];
+    screenState.rootsReady = true;
     renderRoots();
     $("scr-version").textContent = (status && status.version) || "—";
     renderStats(stats);
     screenNote("");
   } catch (error) {
+    if (screenRevision !== screenState.revision) return;
     screenNote(t("minimal.note.stateUnavailable", { error: error.message }));
   }
   try {
     const data = await api("/api/exclusions");
+    if (screenRevision !== screenState.revision) return;
     $("scr-exclusions").value = (data.exclusions || []).join("\n");
-  } catch (error) { /* the editor stays empty */ }
+    screenState.exclusionsReady = true;
+    $("scr-exclusions").disabled = false;
+  } catch (error) {
+    if (screenRevision === screenState.revision) screenNote(t("minimal.note.stateUnavailable", { error: error.message }));
+  }
 }
 
 async function applyScreenPrivacy() {
@@ -486,9 +504,19 @@ async function applyScreenPrivacy() {
 /* Roots and exclusions wait for the floating Save buttons; everything else
    applies immediately, like on the quick panel. */
 async function savePending() {
+  if (screenState.saving
+      || (screenState.rootsDirty && !screenState.rootsReady)
+      || (screenState.exclusionsDirty && !screenState.exclusionsReady)) {
+    throw new Error(t("minimal.note.settingsUnavailable"));
+  }
+  if (!screenState.rootsDirty && !screenState.exclusionsDirty) return;
+  const revision = screenState.revision;
   const boxes = [...$("scr-roots").querySelectorAll("input[data-root]")];
-  if (boxes.length) {
-    const roots = {};
+  const editor = $("scr-exclusions");
+  const saveRoots = screenState.rootsDirty;
+  const saveExclusions = screenState.exclusionsDirty;
+  const roots = {};
+  if (saveRoots) {
     for (const box of boxes) {
       const rule = screenState.rules[box.dataset.root] || {};
       roots[box.dataset.root] = {
@@ -498,12 +526,36 @@ async function savePending() {
         max_file_mb: rule.max_file_mb || 0,
       };
     }
-    await postJSON("/api/rules", { roots });
   }
-  const patterns = $("scr-exclusions").value.split("\n")
-    .map((line) => line.trim()).filter(Boolean);
-  await postJSON("/api/exclusions", { exclusions: patterns });
+  const patterns = editor.value.split("\n").map((line) => line.trim()).filter(Boolean);
+  screenState.saving = true;
+  boxes.forEach((box) => { box.disabled = true; });
+  editor.disabled = true;
+  try {
+    if (saveRoots) {
+      await postJSON("/api/rules", { roots });
+      if (revision === screenState.revision) screenState.rootsDirty = false;
+    }
+    if (saveExclusions) {
+      await postJSON("/api/exclusions", { exclusions: patterns });
+      if (revision === screenState.revision) screenState.exclusionsDirty = false;
+    }
+  } finally {
+    screenState.saving = false;
+    if (revision === screenState.revision) {
+      boxes.forEach((box) => { box.disabled = !screenState.rootsReady; });
+      editor.disabled = !screenState.exclusionsReady;
+    }
+  }
 }
+
+$("scr-roots").addEventListener("change", () => {
+  if (screenState.rootsReady) screenState.rootsDirty = true;
+});
+
+$("scr-exclusions").addEventListener("input", () => {
+  if (screenState.exclusionsReady) screenState.exclusionsDirty = true;
+});
 
 $("scr-watch").addEventListener("change", (event) => {
   changeWatchSetting("watch", event.target.checked);
