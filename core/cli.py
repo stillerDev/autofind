@@ -1379,6 +1379,8 @@ def _cmd_privacy(args, config: IndexConfig, db_path: Path) -> int:
 
 
 def _cmd_stats(config: IndexConfig, db_path: Path, verbose: bool = False) -> int:
+    from collections import Counter
+
     from .ocr import engine_report
     from .store import Store
 
@@ -1388,13 +1390,23 @@ def _cmd_stats(config: IndexConfig, db_path: Path, verbose: bool = False) -> int
     embedder = get_embedder("auto", config.model_dir)
     visual = get_visual_embedder(config.model_dir)
     store = Store(db_path, embedder.name, embedder.dim, readonly=True, vector_backend=config.vector_backend)
-    verbose_rows = []
+    by_kind: Counter[str] = Counter()
+    by_ext: Counter[str] = Counter()
     try:
         stats = store.stats()
         symbols = store.symbol_count()
         pins = len(store.pinned_ids())
         if verbose:
-            verbose_rows = store.conn.execute("SELECT kind, name FROM files").fetchall()
+            # Count in SQL scan order, keeping Python suffix semantics and
+            # Counter's first-seen tie ordering without retaining every row.
+            cursor = store.conn.execute("SELECT kind, name FROM files")
+            try:
+                cursor.row_factory = None
+                for kind, name in cursor:
+                    by_kind[str(kind)] += 1
+                    by_ext[Path(name).suffix.lower() or "(none)"] += 1
+            finally:
+                cursor.close()
     finally:
         store.close()
     print(f"db             {db_path}")
@@ -1409,13 +1421,6 @@ def _cmd_stats(config: IndexConfig, db_path: Path, verbose: bool = False) -> int
     print(f"pinned         {pins}")
     print(f"size           {stats['db_bytes'] / 1024 / 1024:.1f} MB")
     if verbose:
-        from collections import Counter
-
-        rows = verbose_rows
-        by_kind = Counter(str(row["kind"]) for row in rows)
-        by_ext = Counter(
-            Path(row["name"]).suffix.lower() or "(none)" for row in rows
-        )
         print("kinds:")
         for kind, count in by_kind.most_common():
             print(f"  {kind:<16} {count}")
