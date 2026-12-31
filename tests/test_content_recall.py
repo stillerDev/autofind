@@ -149,3 +149,62 @@ def test_excludes_general_rank_phrase_without_words_and_docdates(stores):
             ) == ([], {})
     p = understand("content:voice size:>169b")
     assert search._supplement_exact_content(r, p, [], {}, "best", None, doc_dates=True) == ([], {})
+
+def test_overwide_scope_exits_before_text_access(stores, monkeypatch):
+    r, _w, _ids, _e = stores
+    query = understand("content:voice size:>169b")
+    statements = []
+    r.conn.set_trace_callback(statements.append)
+    monkeypatch.setattr(search, "CONTENT_RECALL_FILES", 1)
+    try:
+        assert search._supplement_exact_content(
+            r, query, [], {}, "best", None, doc_dates=False
+        ) == ([], {})
+    finally:
+        r.conn.set_trace_callback(None)
+    assert not any("file_texts" in sql.lower() for sql in statements)
+    assert not r.conn.in_transaction
+
+
+def test_overbudget_later_document_never_returns_partial_recall(stores, monkeypatch):
+    r, _w, _ids, _e = stores
+    query = understand("content:voice size:>169b")
+    # Aggregate budget preflight still rejects without decoding any row.
+    monkeypatch.setattr(search, "CONTENT_RECALL_CHARS", 25)
+    with patch.object(packed_content, "decode", wraps=packed_content.decode) as decode:
+        assert search._supplement_exact_content(
+            r, query, [], {}, "best", None, doc_dates=False
+        ) == ([], {})
+        assert decode.call_count == 0
+    assert not r.conn.in_transaction
+
+
+def test_oversized_individual_blob_never_decoded(stores, monkeypatch):
+    r, _w, _ids, _e = stores
+    query = understand("content:voice size:>169b")
+    monkeypatch.setattr(packed_content, "MAX_COMPRESSED", 1)
+    with patch.object(packed_content, "decode", side_effect=AssertionError("oversized blob decoded")):
+        assert search._supplement_exact_content(
+            r, query, [], {}, "best", None, doc_dates=False
+        ) == ([], {})
+    assert not r.conn.in_transaction
+
+def test_broad_backing_count_confirmed_against_canonical_view(stores, monkeypatch):
+    r, w, ids, _e = stores
+    query = understand("content:voice size:>169b")
+    # Simulate externally damaged directory references. An orphan backing
+    # row must not trigger the cap when the canonical view is within budget.
+    w.conn.execute("PRAGMA foreign_keys=OFF")
+    w.conn.execute(
+        "INSERT INTO file_rows(dir_id,name,size,mtime,sha256,kind,indexed_at) "
+        "VALUES(999999,'orphan.txt',170,1,x'01','text',0)"
+    )
+    w.commit()
+    assert w.conn.execute("SELECT COUNT(*) FROM file_rows WHERE size>169").fetchone()[0] == 6
+    assert w.conn.execute("SELECT COUNT(*) FROM files WHERE size>169").fetchone()[0] == 5
+    monkeypatch.setattr(search, "CONTENT_RECALL_FILES", 5)
+    extras, _ = search._supplement_exact_content(
+        r, query, [], {}, "best", None, doc_dates=False
+    )
+    assert {hit.file_id for hit in extras} == set(ids[:3])
+    assert not r.conn.in_transaction

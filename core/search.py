@@ -1456,6 +1456,23 @@ def _supplement_exact_content(
         try:
             if store.get_meta("sealed") not in (None, "0"):
                 return hits, facets
+            # Reject overwide numeric scopes using only indexed file metadata.
+            # The bounded count needs no order or file_texts JOIN. Keep the
+            # original exact byte-budget preflight for eligible scopes.
+            count_sql = ("SELECT COUNT(*) FROM (SELECT 1 FROM {} f WHERE "
+                         + " AND ".join(clauses) + " LIMIT ?)")
+            count_params = (*params, CONTENT_RECALL_FILES + 1)
+            try:
+                raw_count = store.conn.execute(count_sql.format("file_rows"), count_params).fetchone()[0]
+            except sqlite3.OperationalError:
+                raw_count = 0  # legacy schema: continue through the canonical path
+            # The backing table skips directory joins. Confirm a broad scope
+            # against the canonical view before aborting: even orphan rows in
+            # an externally edited index must not hide valid candidates.
+            if raw_count > CONTENT_RECALL_FILES:
+                count = store.conn.execute(count_sql.format("files"), count_params).fetchone()[0]
+                if count > CONTENT_RECALL_FILES:
+                    return hits, facets
             # Metadata count/length preflight before retrieving compressed bytes.
             rows = store.conn.execute(
                 "SELECT f.id, f.path, f.kind, f.size, f.mtime, "
