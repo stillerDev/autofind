@@ -153,7 +153,8 @@ def ocr_overlap(left: str, right: str) -> float:
         return 1.0
     if not a or not b:
         return 0.0
-    return len(a & b) / len(a | b)
+    common = len(a & b)
+    return common / (len(a) + len(b) - common)
 
 
 # --------------------------------------------------------------------- grouping
@@ -194,6 +195,10 @@ def group_hits(hits: Sequence, bursts: bool = True, hashes: dict[int, str] | Non
     # on this corpus profiled at 3.3k hits x ~550 anchors, 1.8M rsplit calls.
     anchors: dict[tuple, list] = {}
     seq = count()
+    # OCR comparisons can revisit the same anchor hundreds of times in a
+    # busy screenshot bucket. Cache only for this grouping call, and only
+    # when a hash candidate actually reaches the text-overlap check.
+    ocr_words: dict[str, set[str]] = {}
 
     for hit in hits:
         width = getattr(hit, "width", 0)
@@ -205,7 +210,7 @@ def group_hits(hits: Sequence, bursts: bool = True, hashes: dict[int, str] | Non
             and width >= BURST_MIN_SIDE and height >= BURST_MIN_SIDE
         )
         if burstable:
-            anchor = _match_burst(hit, anchors.get((folder(hit.path), width, height)))
+            anchor = _match_burst(hit, anchors.get((folder(hit.path), width, height)), ocr_words)
             if anchor is not None:
                 anchor.members.append(hit)
                 anchor.reason = "burst"
@@ -243,7 +248,19 @@ def group_hits(hits: Sequence, bursts: bool = True, hashes: dict[int, str] | Non
     return result
 
 
-def _match_burst(hit, bucket: Sequence[tuple] | None) -> Group | None:
+def _burst_words(text: str, cache: dict[str, set[str]]) -> set[str]:
+    words = cache.get(text)
+    if words is None:
+        words = set(text.lower().split())
+        # Typical snippets are 180 chars. Keep the per-query cache bounded
+        # even when this helper is called with arbitrary long custom inputs.
+        if len(cache) < 1024 and len(text) <= 512:
+            cache[text] = words
+    return words
+
+
+def _match_burst(hit, bucket: Sequence[tuple] | None,
+                 ocr_words: dict[str, set[str]] | None = None) -> Group | None:
     """First image group this screenshot is a repeat of, if any.
 
     The bucket is (folder, width, height) and sorted by mtime, so every entry
@@ -256,6 +273,7 @@ def _match_burst(hit, bucket: Sequence[tuple] | None) -> Group | None:
     phash = getattr(hit, "phash", 0)
     lo = bisect.bisect_left(bucket, (hit.mtime - BURST_WINDOW_SECONDS,))
     hi = bisect.bisect_right(bucket, (hit.mtime + BURST_WINDOW_SECONDS + 1,))
+    right: set[str] | None = None
     for _, _, group in bucket[lo:hi]:
         other = group.representative
         distance = hamming(phash, getattr(other, "phash", 0))
@@ -265,10 +283,28 @@ def _match_burst(hit, bucket: Sequence[tuple] | None) -> Group | None:
         # it also says the same thing; two blank windows look alike. With no
         # text on either side there is nothing to confirm the match, so demand
         # a much tighter hash — flat icons collide at 8-10 bits routinely.
-        overlap = ocr_overlap(other.snippet, hit.snippet)
+        if ocr_words is None:
+            overlap = ocr_overlap(other.snippet, hit.snippet)
+            both_blank = not other.snippet.strip() and not hit.snippet.strip()
+        else:
+            left = _burst_words(other.snippet, ocr_words)
+            if right is None:
+                right = ocr_words.get(hit.snippet)
+                if right is None:
+                    # An absorbed hit never becomes an anchor; avoid retaining
+                    # its words unless a later comparison actually needs them.
+                    right = set(hit.snippet.lower().split())
+            both_blank = not left and not right
+            if both_blank:
+                overlap = 1.0
+            elif not left or not right:
+                overlap = 0.0
+            else:
+                common = len(left & right)
+                overlap = common / (len(left) + len(right) - common)
         if overlap < BURST_MIN_OCR_OVERLAP:
             continue
-        if overlap >= 1.0 and not other.snippet.strip() and not hit.snippet.strip():
+        if overlap >= 1.0 and both_blank:
             if distance > BURST_MAX_DISTANCE_BLANK:
                 continue
         return group
