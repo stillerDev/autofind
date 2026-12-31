@@ -1805,7 +1805,7 @@ class Store:
             retained = packed[0] if (retain_identical_text and packed is not None
                                      and document and spans and not self.sealed) else None
             self._drop_chunks_of(file_id, retain_hash=retained)
-        _set_meta(self.conn, "bm25_content_revision", str(time.time_ns()))
+        self._advance_bm25_content_revision()
         if not document or not spans:
             self._set_text_reference(file_id, None, doc_date)
             self._invalidate_vectors()
@@ -1966,7 +1966,7 @@ class Store:
 
     def drop_file(self, file_id: int) -> None:
         self._drop_chunks_of(file_id)
-        _set_meta(self.conn, "bm25_content_revision", str(time.time_ns()))
+        self._advance_bm25_content_revision()
         self._drop_image_of(file_id)
         self.conn.execute("DELETE FROM files WHERE id = ?", (file_id,))
         self._invalidate_vectors()
@@ -2479,6 +2479,11 @@ class Store:
         if clock is not None and clock[4]:
             return None  # persisted seal changed mid-request
         cache_key = (str(self.path), clock) if clock is not None else (str(self.path), *self._stamps())
+        if clock is None and not sealed:
+            # Rapid commits can leave identical filesystem timestamps. The
+            # persisted content revision changes in the same transaction as
+            # supported chunk replacements/deletions, including reused ids.
+            cache_key = (*cache_key, _meta(self.conn, "bm25_content_revision"))
         # The sidecar works in BOTH modes: sealed (encrypted) and normal
         # (plaintext). The CLI used to pass ram_bm25=False and silently lose
         # the content channel on indexes without FTS; now the sidecar is
@@ -2749,6 +2754,16 @@ class Store:
             if time.monotonic() >= deadline:
                 return None
             time.sleep(0.02)
+
+    def _advance_bm25_content_revision(self) -> None:
+        # Keep the existing persisted timestamp-shaped marker, but never
+        # reuse it when the wall clock repeats or moves backwards.
+        self.conn.execute(
+            "INSERT INTO meta(key,value) VALUES('bm25_content_revision',?) "
+            "ON CONFLICT(key) DO UPDATE SET value="
+            "CAST(MAX(CAST(meta.value AS INTEGER)+1,CAST(excluded.value AS INTEGER)) AS TEXT)",
+            (str(time.time_ns()),),
+        )
 
     def _chunks_fingerprint(self, clock: tuple | None = None) -> tuple[int, ...]:
         """(tokenizer layout, chunk count, max chunk id, content revision).

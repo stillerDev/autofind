@@ -114,3 +114,56 @@ def test_response_token_does_not_wait_behind_ranker_write():
         a.join(2)
         b.join(2)
     assert store.bm25_response_token() is not None
+
+
+def test_legacy_warm_bm25_rejects_replaced_content_at_same_file_stamp(tmp_path,monkeypatch):
+    monkeypatch.setenv("AUTOFIND_GENERATION_CLOCK","0")
+    monkeypatch.setattr(store,"INRAM_BM25_MIN_CHUNKS",1)
+    monkeypatch.setattr(store.Store,"_stamps",lambda self:(1,1))
+    e=HashingEmbedder()
+    db=tmp_path/"fixture.db"
+    store.clear_bm25_cache()
+    def await_index(reader):
+        deadline=time.monotonic()+5
+        while time.monotonic()<deadline:
+            result=reader.inram_bm25(wait=0)
+            if result is not None:
+                return result
+            time.sleep(.01)
+        pytest.fail("fixture BM25 did not finish")
+    try:
+        with store.Store(db,e.name,e.dim) as writer:
+            fid=writer.upsert_file(str(tmp_path/"doc"),10,1,"fixture","text")
+            writer.replace_chunks(fid,"olderword")
+            writer.commit()
+            with store.Store(db,e.name,e.dim,readonly=True,ram_bm25=True) as reader:
+                old=await_index(reader)
+                assert old.search("olderword",3)
+                writer.replace_chunks(fid,"newerword")
+                writer.commit()
+                reader._ram_bm25=False
+                # A CLI-style reader must not return the old, cached ranker.
+                assert reader.inram_bm25() is not old
+                reader._ram_bm25=True
+                new=await_index(reader)
+                assert new is not old
+                assert not new.search("olderword",3)
+                assert new.search("newerword",3)
+    finally:
+        store.clear_bm25_cache()
+
+
+def test_content_revision_increases_when_wall_clock_repeats(tmp_path,monkeypatch):
+    monkeypatch.setenv("AUTOFIND_GENERATION_CLOCK","0")
+    monkeypatch.setattr(store.time,"time_ns",lambda:123456)
+    e=HashingEmbedder()
+    with store.Store(tmp_path/"fixture.db",e.name,e.dim,ram_bm25=False) as writer:
+        fid=writer.upsert_file(str(tmp_path/"doc"),10,1,"fixture","text")
+        writer.replace_chunks(fid,"olderword")
+        before=writer._chunks_fingerprint()
+        writer.replace_chunks(fid,"newerword")
+        after=writer._chunks_fingerprint()
+        assert before[:3]==after[:3]
+        assert after[3]>before[3]
+        writer.drop_file(fid)
+        assert writer._chunks_fingerprint()[3]>after[3]
