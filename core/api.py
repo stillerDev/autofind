@@ -588,6 +588,14 @@ def _csv_cell(value) -> str:
     return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
 
 
+def _intersect_since(window: Range | None, since_ts: float) -> Range:
+    """The calendar's lower bound narrows any explicit modified window."""
+    if window is None:
+        return Range(since_ts, None)
+    low = since_ts if window.low is None else max(window.low, since_ts)
+    return Range(low, window.high)
+
+
 def _int_param(query: dict, name: str, default: int, lo: int | None = None,
                hi: int | None = None) -> int:
     """One query value as int; bad input falls back instead of raising 500.
@@ -1776,7 +1784,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 since_ts = None
         if since_ts is not None:
-            parsed.modified = Range(since_ts, None)
+            parsed.modified = _intersect_since(parsed.modified, since_ts)
 
         embedder = get_embedder("auto", self.config.model_dir)
         store = STATE.read_stores.acquire(self._store)
@@ -1797,7 +1805,7 @@ class Handler(BaseHTTPRequestHandler):
                 if folder:
                     parsed.in_paths.append(folder)
                 if since_ts is not None:
-                    parsed.modified = Range(since_ts, None)
+                    parsed.modified = _intersect_since(parsed.modified, since_ts)
             page = search_page(
                 store, embedder, expanded, limit=page_limit, offset=offset, sort=sort,
                 parsed=parsed, load_usage=True, applied=applied,
