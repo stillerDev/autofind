@@ -762,26 +762,33 @@ class NameIndex:
                 chain((first_path,), path_matches) if first_path is not None else (),
             ))
 
-        name_hits: list[set[int]] = []
-        path_hits: list[set[int]] = []
+        # A query has at most six tokens in search(). Pack the two counts in
+        # one byte (low nibble = name hits, high nibble = path hits). Keep
+        # only the current token's sets and the exact intersection instead
+        # of retaining two Python sets per token for the whole corpus.
+        # The set operations remain identical, including their tie order.
+        if not 1 <= len(tokens) <= 6 or limit <= 0:
+            return []
+        counts = np.zeros(len(self), dtype=np.uint8)
         matched: set[int] | None = None
         for name_matches, path_matches in probes:
             in_name = self._literal_positions(name_matches, self.offsets)
             in_path = self._literal_positions(path_matches, self.path_lower_offsets)
-            name_hits.append(in_name)
-            path_hits.append(in_path)
             union = in_name | in_path
             matched = union if matched is None else matched & union
             if not matched:
                 return []
-        scored: list[tuple[int, float]] = []
-        for position in matched:
-            score = 200.0 if all(position in hits for hits in name_hits) else 170.0
-            score += sum(6.0 for hits in name_hits if position in hits)
-            score += sum(2.0 for hits in path_hits if position in hits)
-            scored.append((int(self.ids[position]), score))
-        scored.sort(key=lambda item: -item[1])
-        return scored[:limit]
+            counts[np.fromiter(in_name, dtype=np.intp, count=len(in_name))] += 1
+            counts[np.fromiter(in_path, dtype=np.intp, count=len(in_path))] += 16
+            del in_name, in_path, union
+        assert matched is not None
+        positions = np.fromiter(matched, dtype=np.intp, count=len(matched))
+        packed = counts[positions]
+        name_count = packed & 15
+        path_count = packed >> 4
+        scores = np.where(name_count == len(tokens), 200, 170) + 6 * name_count + 2 * path_count
+        order = np.argsort(-scores, kind="stable")[:limit]
+        return [(int(self.ids[positions[i]]), float(scores[i])) for i in order]
 
     def _literal(self, needle: str, limit: int) -> list[tuple[int, float]]:
         """Every name containing `needle`, ranked by the scorer's literal branch.
