@@ -329,6 +329,9 @@ $("compare-toggle").addEventListener("click", async () => {
       const status = await api("/api/compare/kensaku/start", { method: "POST" });
       if (!status.available || !status.running) throw new Error(status.reason || "start_failed");
       state.compareActive = true;
+      state.selected = -1;
+      closeHover();
+      closeDetails();
       document.querySelector(".app").classList.add("kensaku-compare");
       button.setAttribute("aria-pressed", "true");
       $("compare-hint").hidden = true;
@@ -377,7 +380,7 @@ function select(index, focusCard = false) {
 }
 
 function current() {
-  return state.selected >= 0 ? state.items[state.selected] : null;
+  return !state.compareActive && state.selected >= 0 ? state.items[state.selected] : null;
 }
 
 function normalise(data) {
@@ -1175,7 +1178,7 @@ document.addEventListener("keydown", (event) => {
   // Do not steal native activation/typing from settings, menu or toolbar
   // controls. In particular Enter and Space on a button must click it, not
   // open the previously selected file behind it.
-  if (searchSuspended() || event.target?.closest?.(
+  if (state.compareActive || searchSuspended() || event.target?.closest?.(
     "button, input, textarea, select, a[href], [contenteditable]:not([contenteditable=false])"
   )) return;
   const item = current();

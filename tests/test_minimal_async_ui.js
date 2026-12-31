@@ -198,3 +198,26 @@ test("Escape on search input yields to the visible details panel", () => {
   handler({key: "Escape", preventDefault() {assert.fail("must let document close details");}});
   assert.equal(ctx.state.query, "keep me");
 });
+
+test("comparison mode must not open or navigate the invisible previous file grid",()=>{
+  let handler;const actions=[];
+  const ctx=vm.createContext({
+    document:{addEventListener(_,cb){handler=cb;}},
+    state:{compareActive:true,selected:0,items:[{file_id:42}]},
+    $:()=>({hidden:true}),searchSuspended:()=>false,current:()=>({file_id:42}),
+    openFile:(id,reveal)=>actions.push(["file",id,reveal]),select:()=>actions.push(["select"]),
+    showDetails:()=>actions.push(["details"])
+  });
+  vm.runInContext(section('document.addEventListener("keydown", (event) => {',"/* The chips"),ctx);
+  for(const key of ["Enter"," ","f","p","ArrowDown","Home","End"]){
+    handler({target:{closest:()=>null},key,preventDefault:()=>actions.push(["prevent"])});
+  }
+  assert.deepEqual(actions,[]);
+});
+test("hidden normal-grid selection is not exposed as the current comparison item",()=>{
+  const ctx=vm.createContext({state:{compareActive:true,selected:0,items:[{file_id:42}]}});
+  vm.runInContext(section("function current()","function normalise("),ctx);
+  assert.equal(vm.runInContext("current()",ctx),null);
+  ctx.state.compareActive=false;
+  assert.equal(vm.runInContext("current().file_id",ctx),42);
+});
