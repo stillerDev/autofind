@@ -2083,6 +2083,7 @@ function wire() {
   $("bulk-pin").addEventListener("click", async () => {
     const ids = [...state.picked];
     if (!ids.length) return;
+    const submitted = new Set(ids);
     try {
       await api("/api/pin", {
         method: "POST",
@@ -2094,10 +2095,17 @@ function wire() {
         if (hit) hit.pinned = true;
       }
       document.querySelectorAll("[data-pin]").forEach((star) => {
-        if (state.picked.has(Number(star.dataset.pin))) star.classList.add("on");
+        if (submitted.has(Number(star.dataset.pin))) {
+          star.classList.add("on");
+          star.setAttribute("aria-pressed", "true");
+        }
       });
       toast(t("bulk.pinned", { n: ids.length }));
-      state.picked.clear();
+      // The user can change selection while the request is in flight.
+      // Clear only the items that were actually submitted.
+      for (const id of ids) state.picked.delete(id);
+      invalidatePersonal();
+      if ($("personal")) loadPersonal(true).then(paintPersonal);
       updateBulkBar();
       if (state.query) renderResults({ hits: state.hits }, false);
     } catch (error) {
