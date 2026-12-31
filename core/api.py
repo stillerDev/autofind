@@ -241,17 +241,18 @@ class IndexJob:
         self.thread: threading.Thread | None = None
 
     def snapshot(self) -> dict:
-        elapsed = (self.finished_at or time.time()) - self.started_at if self.started_at else 0.0
-        return {
-            "running": self.running,
-            "position": self.position,
-            "total": self.total,
-            "status": self.status,
-            "path": self.path,
-            "elapsed": round(elapsed, 1),
-            "result": self.result,
-            "error": self.error,
-        }
+        with self.lock:
+            elapsed = (self.finished_at or time.monotonic()) - self.started_at if self.started_at else 0.0
+            return {
+                "running": self.running,
+                "position": self.position,
+                "total": self.total,
+                "status": self.status,
+                "path": self.path,
+                "elapsed": round(elapsed, 1),
+                "result": self.result,
+                "error": self.error,
+            }
 
     def start(self, roots: list[str], config: IndexConfig, db_path: Path, prune: bool) -> bool:
         with self.lock:
@@ -262,7 +263,7 @@ class IndexJob:
             self.total = 0
             self.status = "starting"
             self.path = ""
-            self.started_at = time.time()
+            self.started_at = time.monotonic()
             self.finished_at = 0.0
             self.result = None
             self.error = None
@@ -287,10 +288,11 @@ class IndexJob:
             store = Store(db_path, embedder.name, embedder.dim)
 
             def progress(position: int, total: int, status: str, path: str) -> None:
-                self.position = position
-                self.total = total
-                self.status = status
-                self.path = path
+                with self.lock:
+                    self.position = position
+                    self.total = total
+                    self.status = status
+                    self.path = path
 
             stats = run_index(
                 roots, config, store, embedder, visual, prune=prune, progress=progress,
@@ -299,16 +301,19 @@ class IndexJob:
                 # `autofind index` from a terminal stays at full speed.
                 interactive=True, cancel_check=self.cancel_check,
             )
-            self.result = stats.as_dict()
+            with self.lock:
+                self.result = stats.as_dict()
             STATE.log.write(
                 f"index finished in {stats.seconds:.1f}s: "
                 f"{stats.indexed} indexed, {stats.skipped} skipped, {stats.pruned} pruned"
             )
         except IndexCancelled:
-            self.status = "cancelled"
+            with self.lock:
+                self.status = "cancelled"
             STATE.log.write("index stopped at the last committed checkpoint")
         except Exception as exc:
-            self.error = f"{type(exc).__name__}: {exc}"
+            with self.lock:
+                self.error = f"{type(exc).__name__}: {exc}"
             STATE.log.write(f"index failed: {self.error}", level="error")
         finally:
             try:
@@ -316,8 +321,11 @@ class IndexJob:
                     store.close()
             finally:
                 clear_search_cache()
-                self.running = False
-                self.finished_at = time.time()
+                with self.lock:
+                    # Do not release the active slot until every terminal
+                    # field belongs to this job, not its possible successor.
+                    self.finished_at = time.monotonic()
+                    self.running = False
 
 
 
