@@ -113,6 +113,73 @@ def test_cold_top_k_retains_stable_ties_and_multitoken_path_overrides(tmp_path):
         store.close()
 
 
+def test_cold_multitoken_prefilter_retains_path_boundary_unicode_and_ties(tmp_path):
+    from core.nameindex import _score, char_mask
+
+    store, _ = _store(tmp_path)
+    try:
+        for i, path in enumerate((
+            "C:/catalog/border/invoice.txt", "C:/catalog/border/invoice_project.txt",
+            "C:/elsewhere/invoice_project.txt", "C:/project/invoice.txt",
+            "C:/catalog/\u043f\u0440\u043e\u0435\u043a\u0442/\u043e\u0442\u0447\u0435\u0442_invoice.txt",
+            "C:/catalog/project/\u043e\u0442\u0447\u0435\u0442.txt", "C:/other/\u212aILO_report.txt",
+            "C:/kilo/\u212aILO_report.txt", "C:/CATALOG/BORDER/invoice.txt",
+        )):
+            store.upsert_file(path, 100, 1.0, str(i), "text")
+        store.commit()
+
+        def canonical(query):
+            needle = query.lower()
+            mask = char_mask(needle)
+            signed = mask - (1 << 64) if mask >= (1 << 63) else mask
+            best = {}
+            rows = store.conn.execute(
+                "SELECT id, name FROM file_rows WHERE (char_mask & ?) = ?", (signed, signed)
+            )
+            for fid, name in rows:
+                score = _score(needle, name.lower())
+                if score is not None:
+                    best[fid] = score
+            tokens = needle.split()
+            ascii_tokens = [token for token in tokens if token.isascii()]
+            sql = "SELECT id, name, path FROM files"
+            if ascii_tokens:
+                sql += " WHERE " + " AND ".join("instr(lower(path), ?) > 0" for _ in ascii_tokens)
+            for fid, name, path in store.conn.execute(sql, ascii_tokens):
+                name, path = name.lower(), path.lower()
+                if all(token in name or token in path for token in tokens):
+                    score = 200.0 if all(token in name for token in tokens) else 170.0
+                    score += 6.0 * sum(token in name for token in tokens)
+                    score += 2.0 * sum(token in path for token in tokens)
+                    best[fid] = max(score, best.get(fid, 0.0))
+            return sorted(best.items(), key=lambda item: item[1], reverse=True)
+
+        for query in ("invoice project", "catalog invoice", "border\\\\invoice txt",
+                      "invoice invoice", "project \u043e\u0442\u0447\u0435\u0442",
+                      "\u043f\u0440\u043e\u0435\u043a\u0442 \u043e\u0442\u0447\u0435\u0442", "kilo report",
+                      "catalog\x00 invoice", "missing invoice"):
+            assert search_rows(store, query, 50) == canonical(query)
+    finally:
+        store.close()
+
+
+def test_cold_multitoken_legacy_path_surface_fallback():
+    import sqlite3
+    from types import SimpleNamespace
+
+    from core.nameindex import char_mask
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("CREATE TABLE file_rows (id INTEGER, name TEXT, char_mask INTEGER)")
+        conn.execute("CREATE TABLE files (id INTEGER, name TEXT, path TEXT)")
+        conn.execute("INSERT INTO file_rows VALUES (1, 'invoice.txt', ?)", (char_mask("invoice.txt"),))
+        conn.execute("INSERT INTO files VALUES (1, 'invoice.txt', 'C:/project/invoice.txt')")
+        assert search_rows(SimpleNamespace(conn=conn), "invoice project") == [(1, 180.0)]
+    finally:
+        conn.close()
+
+
 def test_fuzzy_worker_is_joined_when_inline_channel_raises(tmp_path):
     import threading
     import time

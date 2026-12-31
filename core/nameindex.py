@@ -1478,17 +1478,49 @@ def search_rows(store, text: str, limit: int = 50) -> list[tuple[int, float]]:
         # use Python lower() for non-ASCII queries.
         sql = "SELECT id, name, path FROM files"
         ascii_tokens = [token for token in tokens if token.isascii()]
-        if ascii_tokens:
+        compact_dir_query = bool(ascii_tokens) and all(
+            "\\" not in token and "\x00" not in token for token in ascii_tokens
+        )
+        path_params = ascii_tokens
+        if compact_dir_query:
+            # The files view inserts a backslash between directory and
+            # basename. A token without it cannot cross that boundary;
+            # evaluate directory membership once per directory.
+            clause = (
+                "(dir_id IN (SELECT dir_id FROM dirs WHERE instr(lower(path), ?) > 0) "
+                "OR instr(lower(name), ?) > 0)"
+            )
+            sql += " WHERE " + " AND ".join([clause] * len(ascii_tokens))
+            path_params = [token for token in ascii_tokens for _ in range(2)]
+        elif ascii_tokens:
             sql += " WHERE " + " AND ".join("instr(lower(path), ?) > 0" for _ in ascii_tokens)
-        for row in store.conn.execute(sql, ascii_tokens):
+        try:
+            path_rows = store.conn.execute(sql, path_params)
+        except sqlite3.OperationalError as exc:
+            # Wrapped/legacy readers can expose the canonical files surface
+            # without its compact-directory implementation. Keep the old scan.
+            if not compact_dir_query or "no such " not in str(exc):
+                raise
+            sql = "SELECT id, name, path FROM files WHERE " + " AND ".join(
+                "instr(lower(path), ?) > 0" for _ in ascii_tokens
+            )
+            path_rows = store.conn.execute(sql, ascii_tokens)
+        for row in path_rows:
             file_id = int(row[0])
             name, path = str(row[1] or "").lower(), str(row[2] or "").lower()
-            if not all(token in name or token in path for token in tokens):
-                continue
-            score = 200.0 if all(token in name for token in tokens) else 170.0
-            score += 6.0 * sum(token in name for token in tokens)
-            score += 2.0 * sum(token in path for token in tokens)
-            best[file_id] = max(score, best.get(file_id, 0.0))
+            name_count = path_count = 0
+            for token in tokens:
+                in_name = token in name
+                in_path = token in path
+                if not (in_name or in_path):
+                    break
+                name_count += in_name
+                path_count += in_path
+            else:
+                score = 200.0 if name_count == len(tokens) else 170.0
+                score += 6.0 * name_count
+                score += 2.0 * path_count
+                best[file_id] = max(score, best.get(file_id, 0.0))
     if len(best) > limit * 8:
         import heapq
 
