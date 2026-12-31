@@ -50,7 +50,9 @@ def status_report(home: Path, db_path: str | Path, passphrase_env_set: bool) -> 
             with open(key, "rb") as handle:
                 head = handle.read(256)
             raw_header = head[len(vault.KEY_MAGIC_V2):].partition(b" ")[0]
-            payload["kdf"] = json.loads(raw_header.decode("utf-8")).get("kdf")
+            header = json.loads(raw_header.decode("utf-8"))
+            if isinstance(header, dict) and isinstance(header.get("kdf"), str):
+                payload["kdf"] = header["kdf"]
         except (OSError, ValueError, UnicodeDecodeError):
             pass
     return payload

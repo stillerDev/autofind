@@ -50,6 +50,15 @@ _UI_FORBIDDEN = 0x1
 # scrypt cost = 128 * n * r = 128 MiB here (not 256 MiB), a few seconds.
 SCRYPT_PARAMS = {"n": 2 ** 17, "r": 8, "p": 1}   # 128 MiB, a few seconds
 ARGON2_PARAMS = {"time_cost": 4, "memory_cost": 262144, "parallelism": 2}  # 256 MiB
+# Importable key files are not trusted inputs. Keep the existing creation
+# costs unchanged, while accepting reasonable historic KDF parameter values
+# inside explicit resource bounds.
+MAX_KEY_FILE_BYTES = 64 * 1024
+MAX_KDF_MEMORY_BYTES = 512 * 1024 * 1024
+MAX_ARGON2_TIME = 8
+MAX_ARGON2_PARALLELISM = 4
+MAX_SCRYPT_WORK = 8 * (2 ** 17) * 8
+WRAPPED_KEY_BYTES = len(MAGIC) + NONCE + KEY_LEN + 16  # AES-GCM authentication tag
 
 # The passphrase can arrive through the environment for headless runs (the
 # desktop window cannot ask at boot; the CLI can also prompt).
@@ -123,8 +132,38 @@ def argon2_available() -> bool:
         return False
 
 
+def _validate_kdf(salt: bytes, kdf: str, params: dict) -> None:
+    if len(salt) != 16 or not isinstance(params, dict):
+        raise VaultError("invalid vault KDF header")
+    expected = ARGON2_PARAMS if kdf == "argon2id" else SCRYPT_PARAMS if kdf == "scrypt" else None
+    if expected is None:
+        raise VaultError(f"unknown KDF {kdf!r} in the vault file")
+    if set(params) != set(expected) or any(type(value) is not int for value in params.values()):
+        raise VaultError("invalid vault KDF parameters")
+    if kdf == "argon2id":
+        time_cost, memory_cost, parallelism = (
+            params["time_cost"], params["memory_cost"], params["parallelism"],
+        )
+        if not (
+            1 <= time_cost <= MAX_ARGON2_TIME
+            and 1 <= parallelism <= MAX_ARGON2_PARALLELISM
+            and 8 * parallelism <= memory_cost <= MAX_KDF_MEMORY_BYTES // 1024
+        ):
+            raise VaultError("vault Argon2id parameters exceed supported resource limits")
+    else:
+        n, r, parallelism = params["n"], params["r"], params["p"]
+        if not (
+            n >= 2 and n & (n - 1) == 0
+            and 1 <= r <= 32 and 1 <= parallelism <= 8
+            and 128 * n * r <= MAX_KDF_MEMORY_BYTES
+            and n * r * parallelism <= MAX_SCRYPT_WORK
+        ):
+            raise VaultError("vault scrypt parameters exceed supported resource limits")
+
+
 def _derive(passphrase: str, salt: bytes, kdf: str, params: dict) -> bytes:
     """Stretch a passphrase into the 32-byte key that wraps the master key."""
+    _validate_kdf(salt, kdf, params)
     data = passphrase.encode("utf-8")
     if kdf == "argon2id":
         try:
@@ -136,18 +175,17 @@ def _derive(passphrase: str, salt: bytes, kdf: str, params: dict) -> bytes:
             ) from exc
         return hash_secret_raw(
             data, salt,
-            time_cost=int(params["time_cost"]),
-            memory_cost=int(params["memory_cost"]),
-            parallelism=int(params["parallelism"]),
+            time_cost=params["time_cost"],
+            memory_cost=params["memory_cost"],
+            parallelism=params["parallelism"],
             hash_len=KEY_LEN, type=Type.ID,
         )
-    if kdf == "scrypt":
-        return hashlib.scrypt(
-            data, salt=salt,
-            n=int(params["n"]), r=int(params["r"]), p=int(params["p"]),
-            maxmem=2 ** 31 - 1, dklen=KEY_LEN,
-        )
-    raise VaultError(f"unknown KDF {kdf!r} in the vault file")
+    return hashlib.scrypt(
+        data, salt=salt,
+        n=params["n"], r=params["r"], p=params["p"],
+        # OpenSSL requires a little overhead beyond the nominal memory cost.
+        maxmem=MAX_KDF_MEMORY_BYTES + 64 * 1024 * 1024, dklen=KEY_LEN,
+    )
 
 
 def _pick_kdf() -> str:
@@ -252,12 +290,27 @@ def enable(home) -> Vault:
     return vault
 
 
+def _read_key(path: Path) -> bytes:
+    try:
+        with path.open("rb") as stream:
+            body = stream.read(MAX_KEY_FILE_BYTES + 1)
+    except OSError as exc:
+        raise VaultError(f"cannot read {path.name}") from exc
+    if len(body) > MAX_KEY_FILE_BYTES:
+        raise VaultError("vault key file exceeds supported size")
+    return body
+
+
 def key_mode(home) -> str:
     """How the stored key is wrapped: "dpapi", "passphrase" or "" (absent)."""
     path = key_path(home)
-    if not path.exists():
+    try:
+        with path.open("rb") as stream:
+            head = stream.read(max(len(KEY_MAGIC), len(KEY_MAGIC_V2)))
+    except FileNotFoundError:
         return ""
-    head = path.read_bytes()[:6]
+    except OSError:
+        return "unknown"
     if head.startswith(KEY_MAGIC):
         return "dpapi"
     if head.startswith(KEY_MAGIC_V2):
@@ -319,17 +372,33 @@ def load(home, passphrase: str | None = None) -> Vault:
     path = key_path(home)
     if not path.exists():
         raise VaultError(f"no {KEY_FILE} in {home}: the key was deleted or paranoid mode was never enabled")
-    body = path.read_bytes()
+    body = _read_key(path)
     if body.startswith(KEY_MAGIC):
-        key = dpapi_unprotect(base64.b64decode(body[len(KEY_MAGIC):].strip()))
+        try:
+            wrapped = base64.b64decode(body[len(KEY_MAGIC):].strip(), validate=True)
+        except (ValueError, TypeError) as exc:
+            raise VaultError(f"{path} has a damaged DPAPI wrapper") from exc
+        if os.name != "nt":
+            raise VaultError("DPAPI vault keys require the original Windows account")
+        key = dpapi_unprotect(wrapped)
     elif body.startswith(KEY_MAGIC_V2):
         head, _, payload = body[len(KEY_MAGIC_V2):].strip().partition(b" ")
         try:
             header = json.loads(head.decode("utf-8"))
-            salt = base64.b64decode(header["salt"])
-            kdf, params = str(header["kdf"]), dict(header["params"])
+            if not isinstance(header, dict):
+                raise ValueError("header is not an object")
+            salt = base64.b64decode(header["salt"], validate=True)
+            kdf, params = header["kdf"], header["params"]
+            if not isinstance(kdf, str) or not isinstance(params, dict):
+                raise ValueError("invalid KDF header")
+            wrapped = base64.b64decode(payload, validate=True)
+            # open_bytes() accepts legacy plaintext content rows. Vault keys
+            # have no plaintext migration path: require the actual AES-GCM
+            # master-key wrapper before deriving or attempting decryption.
+            if len(wrapped) != WRAPPED_KEY_BYTES or not wrapped.startswith(MAGIC):
+                raise ValueError("invalid authenticated master-key wrapper")
         except (ValueError, KeyError, TypeError) as exc:
-            raise VaultError(f"{path} has a damaged passphrase header") from exc
+            raise VaultError(f"{path} has a damaged passphrase header or wrapper") from exc
         if passphrase is None:
             passphrase = os.environ.get(PASSPHRASE_ENV) or ""
         if not passphrase:
@@ -337,8 +406,13 @@ def load(home, passphrase: str | None = None) -> Vault:
                 "this vault opens with a passphrase; pass it on the command "
                 f"or set {PASSPHRASE_ENV}"
             )
-        wrapping = _derive(passphrase, salt, kdf, params)
-        key = Vault(wrapping).open_bytes(base64.b64decode(payload))
+        try:
+            wrapping = _derive(passphrase, salt, kdf, params)
+        except VaultError:
+            raise
+        except (ValueError, TypeError, RuntimeError, OverflowError) as exc:
+            raise VaultError("vault key derivation failed") from exc
+        key = Vault(wrapping).open_bytes(wrapped)
     else:
         raise VaultError(f"{path} is not an AutoFind vault key file")
     vault = Vault(key)
@@ -390,8 +464,8 @@ def current_for(home) -> Vault | None:
     """Return a loaded key only if the corresponding vault file still matches."""
     path = key_path(home)
     try:
-        fingerprint = (path.resolve(), hashlib.sha256(path.read_bytes()).digest())
-    except OSError:
+        fingerprint = (path.resolve(), hashlib.sha256(_read_key(path)).digest())
+    except (OSError, VaultError):
         return None
     if fingerprint == globals().get("_CURRENT_KEY_FILE"):
         return current()
