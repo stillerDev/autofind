@@ -23,11 +23,15 @@ def find_twin_image(db_path: Path, digest: str | bytes, phash: int, *, exact_onl
             row = conn.execute("SELECT path FROM images WHERE sha256 = ? ORDER BY id LIMIT 1", (digest,)).fetchone()
         else:
             row = conn.execute(
-                "SELECT path FROM images WHERE sha256 = ? OR phash = ? "
-                "ORDER BY CASE WHEN sha256 = ? THEN 0 ELSE 1 END, id LIMIT 1",
-                (digest, int(phash), digest),
+                # One snapshot: exact digest takes precedence, then the
+                # earliest perceptual match. Both are bounded index seeks;
+                # the OR + CASE sorter visited the entire collision group.
+                "SELECT COALESCE("
+                "(SELECT path FROM images WHERE sha256=? ORDER BY id LIMIT 1),"
+                "(SELECT path FROM images WHERE phash=? ORDER BY id LIMIT 1))",
+                (digest, int(phash)),
             ).fetchone()
-        return str(row[0]) if row else None
+        return str(row[0]) if row and row[0] is not None else None
     except Exception:
         return None
     finally:
