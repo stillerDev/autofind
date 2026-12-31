@@ -140,3 +140,28 @@ test("folder action recognizes mixed-case positive filter but ignores excluded f
   f.ctx.state.query='-IN:"C:\\Excluded"';
   assert.equal(vm.runInContext("folderFromQuery()",f.ctx),"");
 });
+
+
+test("clicking a tag chip preserves a literal quote or trailing backslash in the tag name",()=>{
+  for(const name of ['Client "review"','Folder\\']){
+    const f=tokenFixture("report");
+    const a=app.indexOf("function runToken(");
+    vm.runInContext(app.slice(a,app.indexOf("async function toggleGroup(",a)),f.ctx);
+    const b=app.indexOf('const tagRun = event.target.closest("[data-tag-run]")');
+    const c=app.indexOf("const savedRun",b);
+    vm.runInContext("function clickTag(event){"+app.slice(b,c)+"}",f.ctx);
+    f.ctx.event={target:{closest:()=>({dataset:{tagRun:name}})}};
+    vm.runInContext("clickTag(event)",f.ctx);
+    const tokens=vm.runInContext("filterTokens($().value)",f.ctx);
+    assert.equal(tokens.length,1);
+    assert.equal(tokens[0].kind,"tag");
+    assert.equal(tokens[0].value,name);
+    assert.equal(tokens[0].end,f.q.value.length);
+    const expected="report tag:"+vm.runInContext("quoteFilterValue(event.target.closest().dataset.tagRun)",f.ctx);
+    assert.equal(f.q.value,expected);
+    f.q.value+=" type:pdf";
+    const withNext=vm.runInContext("filterTokens($().value)",f.ctx);
+    assert.equal(withNext.length,2);
+    assert.equal(withNext[1].kind,"type");
+  }
+});

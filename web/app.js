@@ -1986,7 +1986,7 @@ function wire() {
     const group = event.target.closest("[data-group]");
     if (group) { toggleGroup(group); return; }
     const tagRun = event.target.closest("[data-tag-run]");
-    if (tagRun) { runToken(`tag:"${tagRun.dataset.tagRun}"`); return; }
+    if (tagRun) { runToken("tag:" + quoteFilterValue(tagRun.dataset.tagRun)); return; }
     const savedRun = event.target.closest("[data-saved-run]");
     if (savedRun) {
       $("q").value = savedRun.dataset.savedRun;
