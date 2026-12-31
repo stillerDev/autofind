@@ -1,4 +1,6 @@
+import random
 import sqlite3
+from fnmatch import fnmatchcase
 from types import SimpleNamespace
 
 from core import api, user_data_service
@@ -84,3 +86,20 @@ def test_recent_legacy_table_fallback_is_read_only():
     )
     assert [item["file_id"] for item in result["recent"]] == [1, 2]
     assert [item["seen_at"] for item in result["recent"]] == [10, 5]
+
+def test_screenshot_substring_classifier_equals_original_globs():
+    rng = random.Random(1901)
+    names = [
+        "SCREEN_SHOT.PNG", "ScreenShot.png", "snip.png", "\u0421\u041d\u0418\u041c\u041e\u041a.PNG", "\u0421\u043a\u0440\u0438\u043d.png",
+        "photo.png", "a\nSNIP\nb.png", "screen-shot.jpg", "screen__shot.png", "",
+    ]
+    alphabet = "ab_ \u03a9\u0410\u0130\u212a\ud800\n."
+    for _ in range(500):
+        left = "".join(rng.choices(alphabet, k=rng.randrange(12)))
+        right = "".join(rng.choices(alphabet, k=rng.randrange(12)))
+        middle = rng.choice(("", "SCREEN SHOT", "screenshot", "snip", "\u0421\u041a\u0420\u0418\u041d", "\u0441\u043d\u0438\u043c\u043e\u043a"))
+        names.append(left + middle + right)
+    for name in names:
+        expected = any(fnmatchcase(name.replace("_", " ").lower(), mask)
+                       for mask in api.SCREENSHOT_MASKS)
+        assert api._looks_like_screenshot(name) == expected

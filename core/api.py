@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import base64
 import csv
-import fnmatch
 import hashlib
 import hmac
 import io
@@ -199,14 +198,16 @@ KIND_MAP = {
 # follows the patterns Windows and macOS produce (and the Russian localised
 # ones). Matched case-insensitively on the basename, in Python - SQLite's
 # lower() and LIKE are ASCII-only, so 'Снимок' would never match 'снимок'.
-SCREENSHOT_MASKS = (
-    "*screenshot*", "*screen shot*", "*snip*", "*снимок*", "*скрин*",
-)
+SCREENSHOT_FRAGMENTS = ("screenshot", "screen shot", "snip", "\u0441\u043d\u0438\u043c\u043e\u043a", "\u0441\u043a\u0440\u0438\u043d")
+SCREENSHOT_MASKS = tuple(f"*{fragment}*" for fragment in SCREENSHOT_FRAGMENTS)
 
 
 def _looks_like_screenshot(name: str) -> bool:
     base = name.replace("_", " ").lower()
-    return any(fnmatch.fnmatchcase(base, mask) for mask in SCREENSHOT_MASKS)
+    # These are literal substring globs; avoid five fnmatch dispatches
+    # per image row when the recent-feed SQLite predicate scans a library.
+    return any(fragment in base for fragment in SCREENSHOT_FRAGMENTS)
+
 
 # A wallpaper is a picture, not a photo library: 12 MB covers a 4K JPEG and
 # stops a 200 MB TIFF from being pasted into the window and into the config dir.
