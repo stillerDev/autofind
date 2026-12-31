@@ -134,7 +134,7 @@ def collections(conn: sqlite3.Connection) -> list[dict]:
             "SELECT c.id, c.name, c.created, COUNT(cf.file_id) AS n "
             "FROM collections c LEFT JOIN collection_files cf "
             "ON cf.collection_id = c.id GROUP BY c.id "
-            "ORDER BY lower(c.name)"
+            "ORDER BY af_tag_lower(c.name), c.id"
         ).fetchall()
     except sqlite3.OperationalError as exc:
         reraises_unless_missing(exc)
@@ -156,8 +156,9 @@ def collection_by_name(conn: sqlite3.Connection, name: str) -> sqlite3.Row | Non
         return None
     try:
         return conn.execute(
-            "SELECT id, name, created FROM collections WHERE name = ? COLLATE NOCASE",
-            (clean,),
+            "SELECT id, name, created FROM collections WHERE af_tag_lower(name) = ? "
+            "ORDER BY (name = ?) DESC, id LIMIT 1",
+            (clean.lower(), clean),
         ).fetchone()
     except sqlite3.OperationalError as exc:
         reraises_unless_missing(exc)
@@ -172,8 +173,9 @@ def create_collection(conn: sqlite3.Connection, name: str) -> int:
     if existing is not None:
         return int(existing["id"])
     conn.execute(
-        "INSERT INTO collections(name, created) VALUES(?, ?)",
-        (clean, time.time()),
+        "INSERT INTO collections(name, created) SELECT ?, ? "
+        "WHERE NOT EXISTS (SELECT 1 FROM collections WHERE af_tag_lower(name) = ?)",
+        (clean, time.time(), clean.lower()),
     )
     row = collection_by_name(conn, clean)
     return int(row["id"]) if row else 0
@@ -219,7 +221,7 @@ def collection_ids_for_names(conn: sqlite3.Connection, names: Sequence[str],
         return set()
     marks = ",".join("?" * len(clean))
     restriction = ""
-    params: list[str | int] = list(clean)
+    params: list[str | int] = [name.lower() for name in clean]
     if file_ids is not None:
         if not file_ids:
             return set()
@@ -231,7 +233,7 @@ def collection_ids_for_names(conn: sqlite3.Connection, names: Sequence[str],
         rows = conn.execute(
             "SELECT DISTINCT cf.file_id FROM collection_files cf "
             "JOIN collections c ON c.id = cf.collection_id "
-            f"WHERE c.name COLLATE NOCASE IN ({marks}){restriction}",
+            f"WHERE af_tag_lower(c.name) IN ({marks}){restriction}",
             params,
         ).fetchall()
     except sqlite3.OperationalError as exc:

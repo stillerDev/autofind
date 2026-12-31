@@ -782,6 +782,28 @@ class TagCollectionTests(unittest.TestCase):
             self.assertEqual(names, {"Archive": 1, "Projects": 2})
             store.close()
 
+    def test_collection_names_match_unicode_case_and_legacy_variants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store, ids = self._store_with_files(tmp, ["a.txt", "b.txt"])
+            try:
+                upper, lower = "\u041f\u0420\u041e\u0415\u041a\u0422", "\u043f\u0440\u043e\u0435\u043a\u0442"
+                first = store.create_collection(upper)
+                self.assertEqual(store.create_collection(lower), first)
+                self.assertEqual(store.collection_by_name(lower)["id"], first)
+                store.add_to_collection(first, [ids[0]])
+                self.assertEqual(store.collection_ids_for_names([lower]), {ids[0]})
+                # A legacy index might already contain both spellings: do not
+                # erase either collection or hide any of its members.
+                legacy = store.conn.execute(
+                    "INSERT INTO collections(name,created) VALUES(?,0)", (lower,)
+                ).lastrowid
+                store.add_to_collection(int(legacy), [ids[1]])
+                self.assertEqual(store.collection_by_name(lower)["id"], legacy)
+                self.assertEqual(store.collection_ids_for_names([lower]), set(ids))
+                self.assertEqual(store.collection_ids_for_names([lower], {ids[0]}), {ids[0]})
+            finally:
+                store.close()
+
     def test_query_understands_tag_and_collection_filters(self):
         parsed = understand('отчёт tag:work tag:"важное" collection:"Проекты"')
         self.assertEqual(parsed.tags, ["work", "важное"])
