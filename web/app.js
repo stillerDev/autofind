@@ -1512,9 +1512,11 @@ function wire() {
     q.value = "";
     state.kind = "";
     state.folder = "";
+    $("folder").value = "";
     state.since = "";
     paintSince();
     paintKindChips();
+    closeSuggest();
     runSearch();
     q.focus();
   });
