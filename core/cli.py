@@ -834,21 +834,32 @@ def _server_search(config: IndexConfig, db_path: Path, args) -> dict | None:
     if not is_running(config.home):
         return None
     query = " ".join(args.query)
+    from http.client import HTTPConnection
     from urllib.parse import urlencode
-    from urllib.request import urlopen
 
     params = {"q": query, "limit": str(max(args.limit, 1)), "offset": str(args.offset)}
     if args.sort:
         params["sort"] = args.sort
     if args.kind:
         params["kind"] = args.kind
-    url = f"http://127.0.0.1:{port}/api/search?{urlencode(params)}"
+    path = f"/api/search?{urlencode(params)}"
+    # This is an app-owned loopback endpoint, not a general web request.
+    # Avoid loading proxy/redirect machinery or following a stale/miswired
+    # listener to another host; retain the local fallback and socket timeout.
+    conn = HTTPConnection("127.0.0.1", port, timeout=3)
     try:
-        with urlopen(url, timeout=3) as response:
+        conn.request("GET", path, headers={"Connection": "close"})
+        with conn.getresponse() as response:
+            if not 200 <= response.status < 300:
+                return None
             # A bad/miswired server must not be able to make the CLI buffer an
             # unbounded body into RAM; the local index remains the fallback.
             payload = json.loads(response.read(MAX_SERVER_RESPONSE_BYTES).decode("utf-8"))
     except Exception:
+        return None
+    finally:
+        conn.close()
+    if not isinstance(payload, dict):
         return None
     hits = payload.get("hits")
     if hits is None or (not hits and payload.get("ms", 0) and payload.get("total")):
