@@ -692,9 +692,13 @@ function setStatusPill(stats) {
   }
 }
 
+let statsRevision = 0;
+
 async function loadStats() {
+  const revision = ++statsRevision;
   try {
     const [stats, status] = await Promise.all([api("/api/stats"), api("/api/status")]);
+    if (revision !== statsRevision) return { stats, status };
     setStatusPill(stats);
     const put = (id, value) => { const node = $(id); if (node) node.textContent = value; };
     put("s-files", stats.files ?? 0);
@@ -708,7 +712,7 @@ async function loadStats() {
     put("s-sealed", stats.texts_sealed ?? 0);
     return { stats, status };
   } catch (error) {
-    $("status-text").textContent = t("status.down");
+    if (revision === statsRevision) $("status-text").textContent = t("status.down");
     return null;
   }
 }

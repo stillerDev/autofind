@@ -465,16 +465,20 @@ async function loadWatchState() {
   } catch (error) { /* keep the known state during a failed refresh */ }
 }
 
+let statsRevision = 0;
+
 async function loadStats() {
+  const revision = ++statsRevision;
   try {
     const data = await api("/api/stats");
+    if (revision !== statsRevision) return;
     $("status").textContent = t("minimal.status.files", {
       n: Number(data.files || 0).toLocaleString(dateLocale()),
     });
     lastChange = Number(data.last_change) || 0;
     renderLastUpdate();
   } catch (error) {
-    $("status").textContent = t("minimal.status.indexUnavailable");
+    if (revision === statsRevision) $("status").textContent = t("minimal.status.indexUnavailable");
   }
 }
 
