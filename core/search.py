@@ -637,19 +637,41 @@ def _basename_glob_mask(index, masks: Sequence[str]) -> np.ndarray:
     return found
 
 
+
+def _exclude_path_regexes(index, matched: np.ndarray, patterns: Sequence[str]) -> None:
+    """Canonical case-insensitive path exclusions, compiled once per query."""
+    compiled = []
+    for pattern in patterns:
+        if _regex_is_unsafe(pattern):
+            continue
+        try:
+            compiled.append(re.compile(pattern, re.IGNORECASE))
+        except re.error:
+            continue
+    if not compiled:
+        return
+    # Keep path text exactly as the row predicate sees it (Unicode regex
+    # IGNORECASE is not equivalent to matching lowercased UTF-8 bytes).
+    cached_paths = getattr(index, "_paths_view", None)
+    for position in np.flatnonzero(matched).tolist():
+        path = cached_paths[position] if cached_paths is not None else index.path(position)
+        if any(pattern.search(path) for pattern in compiled):
+            matched[position] = False
+
+
 def _simple_index_filters(parsed: ParsedQuery) -> bool:
     """Whether all row predicates are backed by the compact file arrays."""
     if not any((
         parsed.exts, parsed.not_exts, parsed.kinds, parsed.not_kinds, parsed.in_paths,
         parsed.modified, parsed.size, parsed.not_contents, parsed.not_content_phrases, parsed.not_paths,
-        parsed.names, parsed.not_names, parsed.not_in_paths, parsed.masks,
+        parsed.names, parsed.not_names, parsed.not_in_paths, parsed.masks, parsed.not_regexes,
         parsed.tags, parsed.collections, parsed.ocr_terms, parsed.email_from, parsed.email_subject,
     )):
         return False
     return not any((
         any(term.field != "name" for term in parsed.terms), not _simple_glob_masks(parsed.masks),
         parsed.contents, parsed.regexes,
-        parsed.not_regexes, parsed.symbols,
+        parsed.symbols,
     ))
 
 
@@ -753,7 +775,7 @@ def _listing(
             and not parsed.kinds and not parsed.not_kinds
             and parsed.size is None and not parsed.not_contents and not parsed.not_content_phrases
             and not parsed.not_paths and not parsed.not_in_paths
-            and not parsed.names and not parsed.not_names and not parsed.masks
+            and not parsed.names and not parsed.not_names and not parsed.masks and not parsed.not_regexes
             and (parsed.modified is not None or since is not None)
         )
         if only_date_bounds:
@@ -849,14 +871,17 @@ def _listing(
             # those exact predicates before reading stored document text.
             _exclude_path_substrings(index, matched, matched_positions, parsed.not_paths)
             matched_positions = np.nonzero(matched)[0]
-        if (parsed.not_contents or parsed.not_content_phrases) and len(matched_positions):
+        if parsed.not_regexes and len(matched_positions):
+            _exclude_path_regexes(index, matched, parsed.not_regexes)
+            matched_positions = np.nonzero(matched)[0]
+        if (parsed.not_contents or parsed.not_content_phrases or parsed.not_regexes) and len(matched_positions):
             # Stream exact full texts before building Hits. The packed cache
-            # supports literal negative contents only, so quoted phrase filters
-            # always use the canonical full-text predicate.
+            # supports literal negative contents only, so quoted phrases and
+            # regex exclusions always use the canonical full-text predicate.
             text_filter = _text_filter(parsed)
             if text_filter is not None:
                 matched_ids = index.ids[matched_positions]
-                content_mask = None if parsed.not_content_phrases else store.packed_negative_mask(
+                content_mask = None if (parsed.not_content_phrases or parsed.not_regexes) else store.packed_negative_mask(
                     matched_ids, parsed.not_contents
                 )
                 if content_mask is None:
