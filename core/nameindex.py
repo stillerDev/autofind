@@ -72,6 +72,11 @@ def scope_index_enabled() -> bool:
     return os.environ.get("AUTOFIND_SCOPE_INDEX", "0").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def bounded_name_memory_enabled() -> bool:
+    """Experimental profile: keep listing keys and fuzzy worksets bounded."""
+    return os.environ.get("AUTOFIND_BOUNDED_NAME_MEMORY", "0") == "1"
+
+
 ALPHA_VERSION = 3  # v3: blobs carry the trailing NUL that closes the last record
 
 
@@ -482,20 +487,64 @@ class NameIndex:
         on every request.  The tie-break matches ``_order_key("name")``.
         """
         if self._name_order is None:
-            names, paths = self.names, self.paths
-            self._name_order = array(
-                "I", sorted(range(len(self)), key=lambda i: (names[i].lower(), paths[i]))
-            )
+            if bounded_name_memory_enabled():
+                # UTF-8 (including surrogatepass) preserves Unicode
+                # code-point order. Compare transient byte keys directly:
+                # no ndarray slice object or permanently decoded copies.
+                lower, paths = memoryview(self.blob_array), memoryview(self.path_blob_array)
+                offsets, path_offsets = self.offsets, self.path_offsets
+                self._name_order = array(
+                    "I", sorted(range(len(self)), key=lambda i: (
+                        bytes(lower[offsets[i]:offsets[i + 1]]).rstrip(b"\x00"),
+                        bytes(paths[path_offsets[i]:path_offsets[i + 1]]).rstrip(b"\x00"),
+                    ))
+                )
+            else:
+                names, paths = self.names, self.paths
+                self._name_order = array(
+                    "I", sorted(range(len(self)), key=lambda i: (names[i].lower(), paths[i]))
+                )
         return self._name_order
 
     @property
     def newest_order(self) -> Sequence[int]:
         """Positions in the exact order used by newest-first listings."""
         if self._newest_order is None:
-            paths = self.paths
-            self._newest_order = array(
-                "I", sorted(range(len(self)), key=lambda i: (-self.mtimes[i], paths[i]))
-            )
+            if bounded_name_memory_enabled() and np.isfinite(self.mtimes).all():
+                # Stable time sort, then resolve only exact timestamp ties by
+                # the original case-sensitive Unicode path comparator.
+                positions = np.argsort(-self.mtimes, kind="stable")
+                times = self.mtimes[positions]
+                equal = times[1:] == times[:-1]
+                if equal.any():
+                    # Group consecutive equal edges into disjoint row ranges.
+                    changes = np.flatnonzero(np.diff(np.r_[False, equal, False]))
+                    paths, offsets = memoryview(self.path_blob_array), self.path_offsets
+
+                    def path_key(i: int) -> bytes:
+                        return bytes(paths[offsets[i]:offsets[i + 1]]).rstrip(b"\x00")
+
+                    # Many tiny tie groups (e.g. extracted archive entries)
+                    # favour a single sort over thousands of Python calls.
+                    if len(changes) > max(2, len(self) // 16):
+                        positions = np.asarray(sorted(
+                            range(len(self)), key=lambda i: (-self.mtimes[i], path_key(i))
+                        ), dtype=np.uint32)
+                    else:
+                        for lo, hi in zip(changes[::2], changes[1::2]):
+                            positions[lo:hi + 1] = sorted(
+                                positions[lo:hi + 1], key=lambda i: path_key(int(i))
+                            )
+                self._newest_order = array("I", positions.astype(np.uint32, copy=False).tobytes())
+            elif bounded_name_memory_enabled():
+                self._newest_order = array(
+                    "I", sorted(range(len(self)), key=lambda i: (-self.mtimes[i], self.path(i)))
+                )
+            else:
+                paths = self.paths
+                self._newest_order = array(
+                    "I", sorted(range(len(self)), key=lambda i: (-self.mtimes[i], paths[i]))
+                )
         return self._newest_order
 
     @property
@@ -776,6 +825,8 @@ class NameIndex:
         off those positions; the numbers are identical to `_score`'s.
         """
         encoded = needle.encode("ascii", "surrogatepass")
+        if bounded_name_memory_enabled() and len(encoded) > 1:
+            return self._stream_vectorised_scores(encoded, candidates)
         starts = self.offsets[candidates].astype(np.int32)
         ends = starts + self.name_len[candidates]
         cursor = starts.copy()
@@ -848,6 +899,51 @@ class NameIndex:
         score -= 0.4 * (self.name_chars[candidates[survivors]] - len(encoded))
         score = np.maximum(score, 1.0)
         return candidates[survivors], score
+
+    def _stream_vectorised_scores(
+        self, encoded: bytes, candidates: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Greedy ASCII scorer with O(candidates) scratch, not O(query*rows).
+
+        Each survivor's arithmetic follows the legacy step order. Dead rows
+        never revive, so their accumulated values are irrelevant. Keep the
+        same greedy positions, run bonus and word-boundary bonus.
+        """
+        starts = self.offsets[candidates].astype(np.int32)
+        ends = starts + self.name_len[candidates]
+        cursor = starts.copy()
+        alive = np.ones(len(candidates), dtype=bool)
+        score = np.zeros(len(candidates), dtype=np.float64)
+        run = np.ones(len(candidates), dtype=np.int64)
+        previous_match = starts.copy()
+        boundaries = np.frombuffer(BOUNDARY_CHARS, dtype=np.uint8)
+        for step, byte in enumerate(encoded):
+            column = byte - ALPHABET_FIRST
+            table = self.alpha_positions[
+                self.alpha_starts[column]:self.alpha_starts[column + 1]
+            ]
+            if not len(table):
+                return candidates[:0], np.empty(0, dtype=np.float64)
+            index = np.searchsorted(table, cursor, side="left")
+            over = index >= len(table)
+            found = table[np.minimum(index, len(table) - 1)]
+            alive &= ~over & (found < ends)
+            if not alive.any():
+                return candidates[:0], np.empty(0, dtype=np.float64)
+            if step:
+                run = np.where(found == previous_match + 1, run + 1, 1)
+            score += 6.0 + 2.0 * run
+            preceding = self.blob_array[np.maximum(found.astype(np.int64) - 1, 0)]
+            score += np.where(
+                (found == starts) | np.isin(preceding, boundaries), 8.0, 0.0
+            )
+            previous_match = found
+            cursor = np.where(alive, found + 1, cursor).astype(np.int32)
+        survivors = np.nonzero(alive)[0]
+        selected = candidates[survivors]
+        result = score[survivors]
+        result -= 0.4 * (self.name_chars[selected] - len(encoded))
+        return selected, np.maximum(result, 1.0)
 
     # ------------------------------------------------------------ path scopes
 
