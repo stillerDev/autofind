@@ -1511,11 +1511,27 @@ function wire() {
       || (/^[1-9]$/.test(event.key) ? event.key : "");
     if (!(event.ctrlKey && event.shiftKey && digit)) return;
     event.preventDefault();
+    const index = Number(digit) - 1;
+    const revision = state.savedShortcutRevision = (state.savedShortcutRevision || 0) + 1;
+    const input = $("q");
+    const visible = $("smart-list")?.querySelectorAll("[data-saved-run]") || [];
+    if (visible.length || state.personal) {
+      const query = visible[index]?.dataset.savedRun;
+      if (query) {
+        input.value = query;
+        runSearch();
+      }
+      return;
+    }
+    // Before the first metadata response, there may be no rendered rows yet.
+    // A fallback fetch must not overwrite a newer shortcut or typed query.
+    const original = input.value;
     try {
       const data = await api("/api/saved");
-      const item = (data.saved || [])[Number(digit) - 1];
+      if (revision !== state.savedShortcutRevision || input.value !== original) return;
+      const item = (data.saved || [])[index];
       if (!item) return;
-      $("q").value = item.query;
+      input.value = item.query;
       runSearch();
     } catch (error) {
       /* a missing saved search is not an error worth a toast */
