@@ -20,7 +20,10 @@ is retried by the watcher — a cap too high would retry forever.
 from __future__ import annotations
 
 import logging
+import multiprocessing
+import os
 import re
+import threading
 import zlib
 from pathlib import Path
 from types import ModuleType
@@ -91,9 +94,21 @@ def _render_page(page, zoom: float):
     pixmap = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
     from PIL import Image
 
-    image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
-    pixmap = None
-    return image
+    size = (pixmap.width, pixmap.height)
+    if os.environ.get("AUTOFIND_BOUNDED_PDF_OCR", "0") == "1":
+        # Public PyMuPDF buffer view avoids a full intermediate Python bytes
+        # object. Pillow's frombytes copies into its own frame synchronously;
+        # the view and pixmap need not outlive this call.
+        samples = None
+        try:
+            samples = pixmap.samples_mv
+            if isinstance(samples, memoryview):
+                return Image.frombytes("RGB", size, samples)
+        except (AttributeError, TypeError, BufferError, ValueError):
+            pass  # Older PyMuPDF/Pillow combinations retain the bytes path.
+        # Do not release samples_mv explicitly: PyMuPDF owns and releases
+        # this view with the pixmap. Pillow has already copied the pixels.
+    return Image.frombytes("RGB", size, pixmap.samples)
 
 
 def _ocr_scanned(document, max_bytes: int) -> tuple[str, bool]:
@@ -109,6 +124,11 @@ def _ocr_scanned(document, max_bytes: int) -> tuple[str, bool]:
     unavailable = False
     cap = _ocr_page_cap()
     rendered = 0
+    release_page = os.environ.get("AUTOFIND_BOUNDED_PDF_OCR", "0") == "1"
+    # The MuPDF store is process-global. Only retire its image cache inside
+    # a dedicated spawned extraction worker on that worker's main thread.
+    shrink_store = (release_page and multiprocessing.parent_process() is not None
+                    and threading.current_thread() is threading.main_thread())
     for page in document:
         if rendered >= cap or size >= max_bytes or unavailable:
             break
@@ -126,6 +146,17 @@ def _ocr_scanned(document, max_bytes: int) -> tuple[str, bool]:
             break
         except Exception:
             continue
+        finally:
+            # Drop this frame before the next page's pixmap and RGB buffer
+            # allocate. The OCR result retains text/boxes, not the image.
+            if release_page:
+                del image
+            if shrink_store:
+                try:
+                    import pymupdf
+                    pymupdf.TOOLS.store_shrink(100)
+                except Exception:
+                    pass  # Cache eviction is optional, never affects text.
         text = result.text.strip()
         if text:
             collected.append(text)
