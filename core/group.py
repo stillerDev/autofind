@@ -63,6 +63,26 @@ def stem(name: str) -> str:
     return base.rsplit(".", 1)[0] if "." in base else base
 
 
+def _possible_version_suffix(base: str) -> bool:
+    """Cheap conservative guard for already-lowercased ASCII stems."""
+    if not base:
+        return False
+    if not base.isascii():
+        return True  # Unicode case folding and Russian markers stay canonical.
+    if base[-1] in ")]" or base.endswith(("copy", "final", "draft", "wip", "new")):
+        return True
+    if not base[-1].isdigit():
+        return False
+    # ASCII numeric endings can only be v/ ver/version, an 8-digit
+    # timestamp or a separated date. Other numeric filenames are common
+    # and need no suffix regex search. A false positive is harmless.
+    return (
+        "v" in base
+        or (len(base) >= 8 and base[-8:].isdigit())
+        or (len(base) >= 10 and base[-6] in "-_." and base[-3] in "-_.")
+    )
+
+
 @lru_cache(maxsize=65536)
 def version_key(name: str) -> str:
     """Normalised stem: two names with the same key are versions of one file.
@@ -74,12 +94,16 @@ def version_key(name: str) -> str:
     """
     base = stem(name).strip().lower()
     cleaned = base
-    for _ in range(3):  # "final_v2 (1)" needs more than one pass
-        stripped = _VERSION_SUFFIXES.sub("", cleaned).strip()
-        if stripped == cleaned:
-            break
-        cleaned = stripped
-    cleaned = _GENERIC.sub(" ", cleaned)
+    if _possible_version_suffix(cleaned):
+        for _ in range(3):  # "final_v2 (1)" needs more than one pass
+            stripped = _VERSION_SUFFIXES.sub("", cleaned).strip()
+            if stripped == cleaned:
+                break
+            cleaned = stripped
+    # Generic version words also have no possible ASCII matches unless
+    # one of these substrings is present ("v" covers "version").
+    if not cleaned.isascii() or "v" in cleaned or "copy" in cleaned or "final" in cleaned:
+        cleaned = _GENERIC.sub(" ", cleaned)
     # str.split() collapses runs of whitespace and strips the ends, which is
     # exactly what the old `re.sub(r"[\s._-]+", " ", ...).strip()` did. It runs
     # in C and removed 52k regex calls from a full-corpus listing.
