@@ -597,12 +597,12 @@ def _simple_index_filters(parsed: ParsedQuery) -> bool:
     if not any((
         parsed.exts, parsed.not_exts, parsed.kinds, parsed.not_kinds, parsed.in_paths,
         parsed.modified, parsed.size, parsed.not_contents, parsed.not_content_phrases, parsed.not_paths,
-        parsed.not_names, parsed.not_in_paths,
+        parsed.names, parsed.not_names, parsed.not_in_paths,
     )):
         return False
     return not any((
-        parsed.terms, parsed.masks,
-        parsed.names, parsed.contents, parsed.regexes,
+        any(term.field != "name" for term in parsed.terms), parsed.masks,
+        parsed.contents, parsed.regexes,
         parsed.not_regexes, parsed.symbols,
         parsed.tags, parsed.collections, parsed.ocr_terms, parsed.email_from,
         parsed.email_subject,
@@ -676,7 +676,7 @@ def _listing(
     if (
         keep is not None and sort in ("name", "newest", "oldest", "largest")
         and _simple_index_filters(parsed)
-        and not (parsed.not_names and store.sealed)
+        and not ((parsed.names or parsed.not_names) and store.sealed)
     ):
         only_date_bounds = (
             sort == "newest"
@@ -685,7 +685,7 @@ def _listing(
             and not parsed.kinds and not parsed.not_kinds
             and parsed.size is None and not parsed.not_contents and not parsed.not_content_phrases
             and not parsed.not_paths and not parsed.not_in_paths
-            and not parsed.not_names
+            and not parsed.names and not parsed.not_names
             and (parsed.modified is not None or since is not None)
         )
         if only_date_bounds:
@@ -757,6 +757,8 @@ def _listing(
                 matched &= index.sizes <= parsed.size.high
         if since is not None:
             matched &= index.mtimes >= since
+        for fragment in parsed.names:
+            matched &= _basename_mask(index, fragment)
         for fragment in parsed.not_names:
             matched &= ~_basename_mask(index, fragment)
         matched_positions = np.nonzero(matched)[0]

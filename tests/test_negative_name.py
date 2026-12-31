@@ -73,6 +73,9 @@ def test_full_name_filter_pages(tmp_path):
             "text",
         )
         w.replace_chunks(fid, "invoice x")
+        if i % 2 == 0:
+            w.record_open(fid)
+            w.set_pin(fid, True)
     w.commit()
     w.close()
     r = Store(p, e.name, e.dim, readonly=True)
@@ -81,6 +84,12 @@ def test_full_name_filter_pages(tmp_path):
             "name:invoice",
             "-name:invoice",
             "name:invoice ext:txt",
+            "name:invoice name:final",
+            "name:invoice modified:>1d",
+            "name:invoice size:>103b",
+            "name:invoice -content:x",
+            "name:/",
+            'name:"invoice-final"',
             "name:invoice -name:final",
             "name:report",
             "name:missing",
@@ -89,7 +98,7 @@ def test_full_name_filter_pages(tmp_path):
             "-name:invoice -content:x",
         ]
         for q in queries:
-            for sort in ["name", "newest"]:
+            for sort in ["name", "newest", "oldest", "largest"]:
                 for offset in [0, 1, 4]:
                     for group in [False, True]:
                         with patch.object(search, "_simple_index_filters", return_value=False):
@@ -104,6 +113,33 @@ def test_full_name_filter_pages(tmp_path):
         r.close()
 
 
+def test_positive_name_fast_listing_keeps_exact_predicate_without_decoded_paths(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOFIND_BOUNDED_NAME_MEMORY", "1")
+    e = HashingEmbedder()
+    db = tmp_path / "index.db"
+    with Store(db, e.name, e.dim, ram_bm25=False) as w:
+        ids = []
+        for i in range(600):
+            parent = "invoice" if i % 2 else "report"
+            name = f"invoice-{i}.txt" if i % 3 == 0 else f"other-{i}.txt"
+            ids.append(w.upsert_file(str(tmp_path / parent / name), 100 + i, i, f"h{i}", "text"))
+        w.commit()
+        with Store(db, e.name, e.dim, readonly=True, ram_bm25=False) as r:
+            index = nameindex.load(r)
+            assert index._paths_view is None
+            page = search.search_page(r, e, "name:invoice", limit=600, group=False)
+            assert page.total == 200
+            assert {hit.file_id for hit in page.hits} == set(ids[::3])
+            assert index._paths_view is None
+            moved = w.relocate_stale("h1", str(tmp_path / "report" / "invoice-renamed.txt"))
+            assert moved == ids[1]
+            w.commit()
+            page = search.search_page(r, e, "name:invoice", limit=600, group=False)
+            assert page.total == 201
+            assert ids[1] in {hit.file_id for hit in page.hits}
+    nameindex.NAME_CACHE.clear()
+
+
 def test_sealed_name_predicate_fallback(tmp_path):
     e = HashingEmbedder()
     p = tmp_path / "index.db"
@@ -114,8 +150,9 @@ def test_sealed_name_predicate_fallback(tmp_path):
     r = Store(p, e.name, e.dim, readonly=True)
     try:
         with patch.object(search, "_basename_mask", side_effect=AssertionError("sealed fast path")):
-            page = search.search_page(r, e, "-name:z", group=False)
-            assert len(page.hits) == 1
+            for query in ("-name:z", "name:a", "name:missing"):
+                page = search.search_page(r, e, query, group=False)
+                assert len(page.hits) == (0 if query == "name:missing" else 1)
     finally:
         r.close()
         w.close()
