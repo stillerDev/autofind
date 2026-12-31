@@ -725,6 +725,12 @@ function pollJob() {
       $("index-btn").disabled = false;
       loadStats();
       loadRecent();
+      // A completed index can change both existing search results and
+      // pinned files. Do not leave the old snapshot until another keystroke.
+      if (job.result && !job.error) {
+        loadPersonal(true).then(paintPersonal);
+        if (state.query) runSearch({ append: false, skipHistory: true });
+      }
     }
   }).catch(() => {
     // A disconnected progress endpoint is not a stopped index job.
