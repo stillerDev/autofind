@@ -592,13 +592,17 @@ def _exclude_directory_scopes(index, matched: np.ndarray, prefixes: Sequence[str
                     matched[row] = False
 
 
+def _bounded_glob_masks(masks: Sequence[str]) -> bool:
+    return len(masks) <= 32 and all(len(mask) <= 4096 for mask in masks)
+
+
 def _simple_glob_masks(masks: Sequence[str]) -> bool:
     # Custom type tabs most often use suffix globs (*.pdf, *.tar.gz) and
     # substring globs (*screenshot*). Complex or ambiguous masks keep fnmatch.
-    if len(masks) > 32:
+    if not _bounded_glob_masks(masks):
         return False
     for mask in masks:
-        if not mask.startswith("*") or len(mask) > 4096 or mask != mask.lower():
+        if not mask.startswith("*") or mask != mask.lower():
             return False
         literal = mask[1:-1] if mask.endswith("*") else mask[1:]
         if not literal or any(ch in literal for ch in "*?[]/\\\x00"):
@@ -637,6 +641,31 @@ def _basename_glob_mask(index, masks: Sequence[str]) -> np.ndarray:
     return found
 
 
+def _match_glob_candidates(index, matched: np.ndarray, masks: Sequence[str]) -> None:
+    """Filter eligible packed rows using exact fnmatchcase semantics."""
+    from fnmatch import translate
+
+    positions = np.flatnonzero(matched)
+    # A mixed tab may contain broad literal globs and more expensive patterns.
+    # Prove matches with the packed byte predicates first, then evaluate the
+    # canonical Unicode glob only for rows not already admitted by the OR.
+    if len(positions) >= max(64, len(index) // 32):
+        simple = [mask for mask in masks if _simple_glob_masks((mask,))]
+        if simple:
+            admitted = _basename_glob_mask(index, simple)
+            masks = [mask for mask in masks if not _simple_glob_masks((mask,))]
+            if not masks:
+                matched &= admitted
+                return
+            positions = np.flatnonzero(matched & ~admitted)
+    predicates = tuple(re.compile(translate(mask)).match for mask in dict.fromkeys(masks))
+    cached_paths = getattr(index, "_paths_view", None)
+    for position in positions.tolist():
+        path = cached_paths[position] if cached_paths is not None else index.path(position)
+        base = basename(path.lower())
+        if not any(predicate(base) for predicate in predicates):
+            matched[position] = False
+
 
 def _exclude_path_regexes(index, matched: np.ndarray, patterns: Sequence[str]) -> None:
     """Canonical case-insensitive path exclusions, compiled once per query."""
@@ -669,7 +698,7 @@ def _simple_index_filters(parsed: ParsedQuery) -> bool:
     )):
         return False
     return not any((
-        any(term.field != "name" for term in parsed.terms), not _simple_glob_masks(parsed.masks),
+        any(term.field != "name" for term in parsed.terms), not _bounded_glob_masks(parsed.masks),
         parsed.contents, parsed.regexes,
         parsed.symbols,
     ))
@@ -851,16 +880,7 @@ def _listing(
         if since is not None:
             matched &= index.mtimes >= since
         if parsed.masks:
-            mask_positions = np.flatnonzero(matched)
-            if len(mask_positions) < max(64, len(index) // 32):
-                from fnmatch import fnmatchcase
-
-                for position in mask_positions.tolist():
-                    base = basename(index.path(position).lower())
-                    if not any(fnmatchcase(base, mask) for mask in parsed.masks):
-                        matched[position] = False
-            else:
-                matched &= _basename_glob_mask(index, parsed.masks)
+            _match_glob_candidates(index, matched, parsed.masks)
         for fragment in parsed.names:
             matched &= _basename_mask(index, fragment)
         for fragment in parsed.not_names:
