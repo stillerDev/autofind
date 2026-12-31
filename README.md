@@ -250,6 +250,8 @@ already contains a `key:value`, the intent compiler leaves it alone.
 | `mode:exhaustive` | every match across the whole index, free text included, unranked — the widest pool instead of the top-k |
 | `sort:newest` | `newest`, `oldest`, `largest`, `name`, `best` |
 
+The selected category in the search bar further narrows explicit type terms in the query. Multiple explicit type terms still act as alternatives.
+
 Plain phrasing is compiled into the same grammar, locally, with no model:
 
 | You type | It becomes |

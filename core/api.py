@@ -82,7 +82,7 @@ from .memguard import SoftLimit
 from .nameindex import NAME_CACHE
 from .personal import expand_aliases
 from .privacy import indexed_sensitive
-from .query import Range, understand
+from .query import ParsedQuery, Range, understand
 from .scanner import dedupe_roots
 from .search import search_page, visual_text_search
 from .server_lifetime import ManagedHTTPServer, ProfileRelease, ServerLifetime
@@ -586,6 +586,21 @@ def _csv_cell(value) -> str:
     """Prefix spreadsheet formula markers in text that came from disk names."""
     text = str(value)
     return "'" + text if text[:1] in ("=", "+", "-", "@", "\t", "\r") else text
+
+
+def _intersect_kind_choice(parsed: ParsedQuery, kinds: tuple[str, ...]) -> None:
+    """A selected UI category further narrows OR-ed explicit type terms."""
+    selected = set(kinds)
+    if not parsed.kinds:
+        parsed.kinds = selected
+        return
+    overlap = parsed.kinds & selected
+    if overlap:
+        parsed.kinds = overlap
+    else:
+        # Empty kinds means unconstrained to the retrieval paths. Preserve the
+        # nonempty explicit set and exclude all of it to represent a contradiction.
+        parsed.not_kinds |= parsed.kinds
 
 
 def _intersect_since(window: Range | None, since_ts: float) -> Range:
@@ -1772,7 +1787,7 @@ class Handler(BaseHTTPRequestHandler):
             kinds = ("image",)
             masks = list(SCREENSHOT_MASKS)
         if kinds:
-            parsed.kinds |= set(kinds)
+            _intersect_kind_choice(parsed, kinds)
         if masks:
             parsed.masks = list(masks)
         if folder:
@@ -1799,7 +1814,7 @@ class Handler(BaseHTTPRequestHandler):
             if applied:
                 parsed = understand(expanded)
                 if kinds:
-                    parsed.kinds |= set(kinds)
+                    _intersect_kind_choice(parsed, kinds)
                 if masks:
                     parsed.masks = list(masks)
                 if folder:
