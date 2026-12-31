@@ -1195,7 +1195,7 @@ def _cmd_doctor(args, config: IndexConfig, db_path: Path) -> int:
 
 
 def _cmd_ocr(args, config: IndexConfig) -> int:
-    from .ocr import coverage, ocr_image
+    from .ocr import OcrUnavailable, coverage, ocr_image
     from .ocr import engine as ocr_engine
     from .ocr import languages as ocr_languages
 
@@ -1215,7 +1215,7 @@ def _cmd_ocr(args, config: IndexConfig) -> int:
         return 0
 
     if args.action == "download":
-        target = args.target or "all"
+        target = (args.target or "all").lower()
         if target == "indra":
             # The accurate tier is its own pinned pack with its own downloader;
             # it is not a rapidocr script model.
@@ -1236,6 +1236,9 @@ def _cmd_ocr(args, config: IndexConfig) -> int:
             problem = indra.verify_pack()
             print(f"indra ready in {directory}" + (f" ({problem})" if problem else ""))
             return 0 if problem is None else 1
+        if target not in ("all", "*") and target not in ocr_languages.MODELS:
+            print(f"unknown OCR model: {target}. available: {', '.join(ocr_languages.MODELS)}", file=sys.stderr)
+            return 2
         models = list(ocr_languages.MODELS) if target in ("all", "*") else [target]
         if "indra" in models:
             models.remove("indra")  # not a rapidocr model; download it explicitly
@@ -1258,15 +1261,23 @@ def _cmd_ocr(args, config: IndexConfig) -> int:
     if not args.target:
         print("usage: autofind ocr read <image> [--lang korean]", file=sys.stderr)
         return 2
-    preferred = f"rapidocr:{args.lang}" if getattr(args, "lang", None) else None
+    lang = (getattr(args, "lang", None) or "").lower()
+    if lang and lang not in ocr_languages.MODELS:
+        print(f"unknown OCR model: {lang}. available: {', '.join(ocr_languages.MODELS)}", file=sys.stderr)
+        return 2
+    preferred = f"rapidocr:{lang}" if lang else None
     # Match the indexer's OCR settings so `autofind ocr read` reads a screenshot
     # exactly the way indexing did (CJK fallback and its model/keys included).
-    result = ocr_image(
-        args.target, config.ocr_languages, preferred,
-        cjk=config.ocr_cjk,
-        cjk_model=config.ocr_cjk_model,
-        cjk_keys=config.ocr_cjk_keys,
-    )
+    try:
+        result = ocr_image(
+            args.target, config.ocr_languages, preferred,
+            cjk=config.ocr_cjk,
+            cjk_model=config.ocr_cjk_model,
+            cjk_keys=config.ocr_cjk_keys,
+        )
+    except (OcrUnavailable, OSError) as exc:
+        print(f"OCR failed: {exc}", file=sys.stderr)
+        return 1
     if args.json:
         print(json.dumps({"engine": result.engine, "text": result.text}, ensure_ascii=False, indent=2))
     else:
