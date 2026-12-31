@@ -31,6 +31,7 @@ from collections.abc import Callable, Collection, Container, Iterable, Iterator,
 from contextlib import contextmanager
 from datetime import date
 from functools import lru_cache, wraps
+from itertools import pairwise
 from pathlib import Path
 from sys import getsizeof
 from typing import Any, cast
@@ -4230,7 +4231,12 @@ class Store:
             if scanned > MAX_REGEX_SCAN_BYTES:
                 break  # a pathological query must not inflate the whole corpus
             rows = None
+            skip_until = -1
+            ordered_starts = False
             for match in rx.finditer(text):
+                position = match.start()
+                if position < skip_until:
+                    continue
                 if rows is None:
                     rows = self.conn.execute(
                         "SELECT c.id, c.ord, c.start, c.len, f.id AS file_id, "
@@ -4243,7 +4249,9 @@ class Store:
                         break
                     starts = [int(row["start"]) for row in rows]
                     seen: set[int] = set()
-                position = match.start()
+                    ordered_starts = len(starts) == 1 or all(
+                        left <= right for left, right in pairwise(starts)
+                    )
                 index = bisect_right(starts, position) - 1
                 if index < 0:
                     index = 0
@@ -4267,6 +4275,16 @@ class Store:
                 })
                 if len(out) >= limit:
                     return out
+                if ordered_starts:
+                    # Later match starts are monotonic. Once this chunk is
+                    # emitted every match before the next start maps to it,
+                    # and the last chunk cannot nominate another result.
+                    # Retain the regex iterator itself (including lookaround
+                    # and zero-width semantics) and the legacy
+                    # bisect path if old/corrupt spans are not sorted.
+                    if index + 1 == len(rows):
+                        break
+                    skip_until = starts[index + 1]
         return out
 
     # ---------------------------------------------------------------- usage
