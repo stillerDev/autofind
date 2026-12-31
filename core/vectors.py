@@ -52,6 +52,8 @@ import struct
 import tempfile
 import threading
 import time
+from array import array
+from itertools import islice
 from pathlib import Path
 from typing import Any, cast
 
@@ -571,7 +573,8 @@ def pack_key(conn: sqlite3.Connection) -> tuple[int, int]:
 
 def build_pack(conn: sqlite3.Connection, db_path: str | Path, dim: int) -> Pack | None:
     """Write the pack from the `vectors` table. Returns None when there is nothing to pack."""
-    target = pack_path(db_path)
+    if os.environ.get("AUTOFIND_STREAM_VECTOR_PACK", "0") == "1":
+        return _build_stream_pack(conn, db_path, dim)
     try:
         rows = conn.execute(
             "SELECT id, vec FROM vectors WHERE owner_type='chunk' ORDER BY id"
@@ -613,6 +616,72 @@ def build_pack(conn: sqlite3.Connection, db_path: str | Path, dim: int) -> Pack 
     # the lane padding zeroed, matching what _search_sketch reads back.
     sketches[:, :packed.shape[1]] = packed
 
+
+    def write_payload(out) -> None:
+        out.write(HEADER.pack(MAGIC, PACK_VERSION, dim, unique_count, unique_count, count))
+        unique_ids.tofile(out)
+        unique_matrix.tofile(out)
+        sketches.tofile(out)
+        inverse.tofile(out)
+        ids.tofile(out)  # orig_ids, original row order
+
+    return _publish_pack(db_path, dim, write_payload)
+
+
+def _build_stream_pack(conn: sqlite3.Connection, db_path: str | Path, dim: int) -> Pack | None:
+    """Build the existing v4 pack without full raw, dense and sorted matrices.
+
+    Exact float32 row bytes are dictionary keys, not a lossy hash. Insertion
+    order is first occurrence order, which is exactly the legacy sort/unique
+    reorder. A bounded tile writes the same padded sign sketch. This keeps at
+    most one dense row per unique pattern and O(rows) typed maps in memory.
+    """
+    ids, unique_ids, inverse = array("q"), array("q"), array("I")
+    unique: dict[bytes, int] = {}
+    zero = np.zeros(dim, dtype=np.float32).tobytes()
+    try:
+        for row in conn.execute(
+            "SELECT id, vec FROM vectors WHERE owner_type='chunk' ORDER BY id"
+        ):
+            chunk_id = int(row["id"])
+            vector = dequantize_vector(row["vec"], dim)
+            raw = vector.tobytes() if vector.shape[0] == dim else zero
+            position = unique.get(raw)
+            if position is None:
+                position = len(unique)
+                unique[raw] = position
+                unique_ids.append(chunk_id)
+            inverse.append(position)
+            ids.append(chunk_id)
+    except sqlite3.Error:
+        return None  # never publish a partial row stream
+    count, unique_count = len(ids), len(unique)
+    if not count:
+        return None
+    sketch_row = ((dim + 63) // 64) * 8
+
+    def write_payload(out) -> None:
+        out.write(HEADER.pack(MAGIC, PACK_VERSION, dim, unique_count, unique_count, count))
+        unique_ids.tofile(out)
+        out.writelines(unique)
+        # Write sketches in tiles bounded by row size rather than a second
+        # whole-corpus sign matrix + packbits allocation.
+        tile_rows = max(1, min(2048, 1024 * 1024 // max(1, dim * 4)))
+        rows = iter(unique)
+        while tile := list(islice(rows, tile_rows)):
+            matrix = np.frombuffer(b"".join(tile), dtype=np.float32).reshape(len(tile), dim)
+            packed = np.packbits(matrix > 0, axis=1)
+            sketches = np.zeros((len(tile), sketch_row), dtype=np.uint8)
+            sketches[:, :packed.shape[1]] = packed
+            sketches.tofile(out)
+        inverse.tofile(out)
+        ids.tofile(out)
+
+    return _publish_pack(db_path, dim, write_payload)
+
+
+def _publish_pack(db_path: str | Path, dim: int, write_payload) -> Pack | None:
+    target = pack_path(db_path)
     # A unique temp name per build: a pack we kept serving from an earlier
     # failed replace is still mapped, and Windows will not let us open a mapped
     # file for writing. Same directory, because the final step is a rename.
@@ -622,12 +691,7 @@ def build_pack(conn: sqlite3.Connection, db_path: str | Path, dim: int) -> Pack 
     temporary = Path(temporary_name)
     try:
         with os.fdopen(handle, "wb") as out:
-            out.write(HEADER.pack(MAGIC, PACK_VERSION, dim, unique_count, unique_count, count))
-            unique_ids.tofile(out)
-            unique_matrix.tofile(out)
-            sketches.tofile(out)
-            inverse.tofile(out)
-            ids.tofile(out)  # orig_ids, original row order
+            write_payload(out)
 
         for attempt in range(3):
             try:
