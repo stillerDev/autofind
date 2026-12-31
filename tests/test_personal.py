@@ -336,6 +336,26 @@ class SavedSearchTests(PersonalBase):
 
 
 class AliasTests(PersonalBase):
+    def test_alias_does_not_change_nested_or_quoted_filter_values(self):
+        store = self.store(False)
+        try:
+            teach(store, "cv", "resume")
+            for query in (
+                r'in:"C:\Docs\cv files"',
+                r'path:C:\Docs\cv',
+                'type:pdf,cv',
+                're:"draft cv"',
+                '-content:"draft cv"',
+            ):
+                with self.subTest(query=query):
+                    self.assertEqual(expand_aliases(store, query), (query, []))
+            query = r'cv in:"C:\Docs\cv files"'
+            text, applied = expand_aliases(store, query)
+            self.assertEqual(text, r'resume in:"C:\Docs\cv files"')
+            self.assertEqual([item.alias for item in applied], ["cv"])
+        finally:
+            store.close()
+
     def test_expansion_is_whole_word_and_case_insensitive(self):
         store = self.store(readonly=False)
         try:

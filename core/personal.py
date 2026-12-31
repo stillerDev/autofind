@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from .query import tokenize
 from .store import Store
 
 # A dictionary with a hundred entries is a dictionary nobody reads. Expansion is
@@ -64,15 +65,25 @@ def expand_aliases(store: Store, text: str) -> tuple[str, list[Applied]]:
         pattern = re.compile(rf"(?<![\w:-]){re.escape(alias)}(?![\w-])", re.IGNORECASE)
         if not pattern.search(out):
             continue
-        # A path expansion (C:\work\cv) or one containing \1 is a replacement
-        # *string*, not a regex template — pass it as a callable so backslashes
-        # and group references are emitted literally.
-        # Bind the expansion now: `sub` calls back synchronously today, but a
-        # closure over the loop variable breaks the moment it stops doing so.
-        def replacement(_match: re.Match[str], value: str = expand) -> str:
-            return value
+        # Protect the full raw span of key:value and regex tokens, not just
+        # their first word. Quoted paths, comma-separated types, and escaped
+        # regexes can otherwise be silently changed by an unrelated alias.
+        protected = [token.span for token in tokenize(out) if token.kind in {"key", "regex"}]
+        changed = False
+
+        def replacement(
+            match: re.Match[str], value: str = expand,
+            spans: list[tuple[int, int]] = protected,
+        ) -> str:
+            nonlocal changed
+            if any(start < match.end() and match.start() < end for start, end in spans):
+                return match.group()
+            changed = True
+            return value  # callable emits backslashes literally
 
         out = pattern.sub(replacement, out)
+        if not changed:
+            continue
         applied.append(Applied(alias, expand))
         if len(out) > MAX_EXPANDED_CHARS:
             break

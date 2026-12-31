@@ -378,6 +378,7 @@ class Token:
     key: str = ""
     negated: bool = False
     quoted: bool = False
+    span: tuple[int, int] = field(default=(0, 0), compare=False, repr=False)
 
 
 def _is_escape(text: str, index: int) -> bool:
@@ -394,6 +395,7 @@ def tokenize(raw: str) -> list[Token]:
         if i >= length:
             break
 
+        token_start = i
         negated = raw[i] == "-" and i + 1 < length and not raw[i + 1].isspace()
         if negated:
             i += 1
@@ -408,7 +410,8 @@ def tokenize(raw: str) -> list[Token]:
                 i += 1
             i += 1  # closing quote, if present
             text = "".join(chunk)
-            tokens.append(Token("negated_phrase" if negated else "phrase", text, negated=negated))
+            tokens.append(Token("negated_phrase" if negated else "phrase", text, negated=negated,
+                                span=(token_start, min(i, length))))
             continue
 
         start = i
@@ -436,14 +439,16 @@ def tokenize(raw: str) -> list[Token]:
             else:
                 value, quoted = raw[colon + 1:i].strip("()"), False
             if key.lower() == "re":
-                tokens.append(Token("regex", value, negated=negated))
+                tokens.append(Token("regex", value, negated=negated, span=(token_start, min(i, length))))
             else:
-                tokens.append(Token("key", value, key=key, negated=negated, quoted=quoted))
+                tokens.append(Token("key", value, key=key, negated=negated, quoted=quoted,
+                                    span=(token_start, min(i, length))))
             continue
 
         word = raw[start:i].strip("()")
         if word:
-            tokens.append(Token("negated_word" if negated else "word", word, negated=negated))
+            tokens.append(Token("negated_word" if negated else "word", word, negated=negated,
+                                span=(token_start, i)))
     return tokens
 
 
