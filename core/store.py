@@ -1660,6 +1660,28 @@ class Store:
                 (size, mtime, int(file_id), sha256, size, mtime),
             )
 
+    def refresh_nonimage_if_digest(
+        self, path: str, size: int, mtime: float, kind: str, sha256: bytes,
+    ) -> bool:
+        """Atomically prove the prepared digest and refresh non-image metadata."""
+        if kind == "image" or not isinstance(sha256, bytes) or len(sha256) != 32:
+            return False
+        self._begin_write()
+        directory, name = _split_path(path)
+        # Match the same indexed directory/name identity as get_file. A
+        # missing or changed row is untouched and the worker must retry.
+        cursor = self.conn.execute(
+            "UPDATE file_rows SET size=?,mtime=?,kind=?,indexed_at=? "
+            "WHERE dir_id=(SELECT dir_id FROM dirs WHERE path=?) AND name=? AND sha256=?",
+            (size, mtime, kind, time.time(), directory, name, sha256),
+        )
+        # SQLite's optional count_changes pragma returns one result row;
+        # finish it before consulting rowcount. Normal Store connections
+        # have no result set and retain the single-statement fast path.
+        if cursor.description is not None:
+            cursor.fetchall()
+        return cursor.rowcount == 1
+
     def relocate_stale(self, sha256: str, new_path: str) -> int | None:
         """Move a stale row with the same bytes to ``new_path``, keeping its id.
 

@@ -88,13 +88,22 @@ def _store_prepared(
         # The worker saw this exact path already indexed (touched, bytes
         # unchanged) and skipped the expensive image work. Refresh the row and
         # leave the rest of the payload absent — it has no width/height/text.
-        existing = store.get_file(entry.path)
-        if (force or existing is None or existing["sha256"] != prepared["digest"]
-                or (entry.kind == "image" and not store.image_payload_available(entry.path))):
+        if force:
             raise PreparedReuseInvalid("indexed digest changed since extraction was scheduled")
-        store.refresh_indexed_metadata(
-            int(existing["id"]), entry.size, entry.mtime, entry.kind, prepared["digest"]
-        )
+        digest = prepared["digest"]
+        if entry.kind != "image" and isinstance(digest, bytes) and len(digest) == 32:
+            if not store.refresh_nonimage_if_digest(entry.path, entry.size, entry.mtime, entry.kind, digest):
+                raise PreparedReuseInvalid("indexed digest changed since extraction was scheduled")
+        else:
+            # Image reuse additionally proves that its payload and stamps
+            # still match. Keep the existing legacy/image validation path.
+            existing = store.get_file(entry.path)
+            if (existing is None or existing["sha256"] != digest
+                    or (entry.kind == "image" and not store.image_payload_available(entry.path))):
+                raise PreparedReuseInvalid("indexed digest changed since extraction was scheduled")
+            store.refresh_indexed_metadata(
+                int(existing["id"]), entry.size, entry.mtime, entry.kind, digest,
+            )
         stats.skipped += 1
         return "same-content"
     if status == "seen-image":
