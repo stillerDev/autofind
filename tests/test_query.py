@@ -20,6 +20,12 @@ class LexerTests(unittest.TestCase):
         query = parse(r're:"\d+"')
         self.assertEqual(query.regexes, [r"\d+"])
 
+    def test_explicit_chips_keep_exact_original_source_including_quotes_and_negation(self):
+        raw = r'in:"C:\Two Spaces" -name:"draft copy" -node_modules re:"\d+" -"old draft"'
+        expected = [r'in:"C:\Two Spaces"', '-name:"draft copy"', "-node_modules",
+                    r're:"\d+"', '-"old draft"']
+        self.assertEqual([chip.source for chip in parse(raw).chips], expected)
+
     def test_phrase_is_one_term(self):
         query = parse('"exact phrase"')
         self.assertEqual(len(query.terms), 1)

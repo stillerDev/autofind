@@ -514,6 +514,7 @@ def parse_size(value: str) -> Range | None:
 def parse(raw: str, now: float | None = None) -> ParsedQuery:
     query = ParsedQuery(raw=raw)
     for token in tokenize(raw):
+        previous_chips = len(query.chips)
         if token.kind == "word":
             query.terms.append(Term(token.text))
         elif token.kind == "phrase":
@@ -535,6 +536,11 @@ def parse(raw: str, now: float | None = None) -> ParsedQuery:
                 query.chips.append(Chip("filter", token.text, f're:"{token.text}"', token.text))
         elif token.kind == "key":
             _apply_key(query, token, now)
+        # Keep semantic raw text for intent de-duplication, but source must
+        # point to the exact original spelling, quotes, and negation.
+        start, end = token.span
+        for chip in query.chips[previous_chips:]:
+            chip.source = raw[start:end]
     return query
 
 

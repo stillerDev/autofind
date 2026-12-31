@@ -247,10 +247,16 @@ function clearChip(source, kind) {
       protectedSpans.some((segment) => segment.start < offset + match.length && offset < segment.end)
         ? match : "").trim();
   } else {
-    const token = filterTokens(input.value).find((item) => item.raw === source);
-    input.value = (token
-      ? input.value.slice(0, token.start) + " " + input.value.slice(token.end)
-      : input.value.replace(source, " ")).trim();
+    const token = querySegments(input.value).find((item) => item.raw === source);
+    if (token) {
+      input.value = (input.value.slice(0, token.start) + " " + input.value.slice(token.end)).trim();
+    } else if (/^(?:-|")|^[^\s":]+:/.test(source)) {
+      // The input changed since this explicit filter was displayed. Do not
+      // fall back to replacing unrelated text inside a larger literal.
+      return;
+    } else {
+      input.value = input.value.replace(source, " ").trim();
+    }
   }
   clearTimeout(state.timer);
   runSearch();

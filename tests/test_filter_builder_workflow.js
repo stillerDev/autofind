@@ -72,3 +72,27 @@ test("removing a stale alias chip cannot alter a similar longer word or protecte
   vm.runInContext('clearChip("cv","alias")',f.ctx);
   assert.equal(f.q.value,'cvs in:"C:\\cv files"');
 });
+
+test("removing a stale explicit chip never strips filter-shaped text inside a literal phrase",()=>{
+  const f=tokenFixture('"literal type:pdf text" report');
+  vm.runInContext('clearChip("type:pdf","type")',f.ctx);
+  assert.equal(f.q.value,'"literal type:pdf text" report');
+});
+test("removing negated and regex chips keeps their non-negated counterparts intact",()=>{
+  const f=tokenFixture('old -old re:"draft text" "draft text"');
+  vm.runInContext('clearChip("-old","exclude");clearChip(\'re:"draft text"\',"filter")',f.ctx);
+  assert.equal(f.q.value.replace(/\s+/g," "),'old "draft text"');
+});
+
+test("a backend chip with semantic raw and exact quoted source renders only once",()=>{
+  const f=tokenFixture('in:"C:\\Two Spaces"');
+  const host={};
+  f.ctx.state={query:f.q.value,chips:[{kind:"place",raw:"in:C:\\Two Spaces",source:f.q.value}]};
+  f.ctx.$=id=>id==="query-chips"?host:null;
+  f.ctx.esc=String;f.ctx.ui=String;
+  f.ctx.updateUndoButtons=()=>{};f.ctx.updateWithinCount=()=>{};
+  const start=source.indexOf("function renderQueryChips(");
+  vm.runInContext(source.slice(start,source.indexOf("function applyWithin(",start)),f.ctx);
+  vm.runInContext("renderQueryChips()",f.ctx);
+  assert.equal(host._chips.length,1);
+});

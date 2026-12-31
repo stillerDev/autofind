@@ -28,7 +28,7 @@ function renderQueryChips() {
   const host = $("query-chips");
   if (!host) return;
   const chips = [...(state.chips || [])];
-  const seen = new Set(chips.map((chip) => chip.raw));
+  const seen = new Set(chips.flatMap((chip) => [chip.raw, chip.source]));
   for (const token of filterTokens(state.query)) {
     if (!seen.has(token.raw)) {
       chips.push({
