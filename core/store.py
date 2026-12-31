@@ -3753,8 +3753,9 @@ class Store:
 
         `ocr:invoice` is the answer to "the screenshot where the word invoice
         appears" — a question the name and the pixels' caption answer together.
-        Case-insensitive LIKE over the OCR column: images are the smallest
-        table here, and the terms are short.
+        The same Unicode-lowered literal AND predicates apply to plain and
+        sealed OCR text. Stream rows; a rare term should not retain all OCR
+        documents in memory merely to test it.
         """
         clean = [str(term or "").strip().lower()[:120] for term in terms]
         clean = [term for term in clean if term]
@@ -3763,12 +3764,16 @@ class Store:
         rows = self.conn.execute(
             "SELECT i.file_id, i.ocr_text FROM images i "
             "WHERE i.file_id IS NOT NULL AND i.ocr_text IS NOT NULL"
-        ).fetchall()
+        )
         scope: set[int] = set()
-        for row in rows:
-            text = (self._unseal_text(row[1]) or "").lower()
-            if all(term in text for term in clean):
-                scope.add(int(row[0]))
+        try:
+            for row in rows:
+                text = (self._unseal_text(row[1]) or "").lower()
+                if all(term in text for term in clean):
+                    scope.add(int(row[0]))
+        finally:
+            # A locked vault or malformed row must release the read cursor.
+            rows.close()
         return scope
 
     def email_scope(self, from_values: Sequence[str], subject_values: Sequence[str]) -> set[int]:
