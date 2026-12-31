@@ -3,9 +3,11 @@
 import os
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 
 from core import store_file_vectors, vault
 from core.embed import HashingEmbedder
@@ -171,3 +173,73 @@ def test_changed_generation_during_load_not_published(tmp_path, monkeypatch):
         with patch.object(reader, "_file_vector_revision_key", side_effect=[key, None]):
             assert len(reader.packed_index()[0]) == 1
         assert store_file_vectors.CACHE["key"] is None
+
+
+@pytest.mark.parametrize("with_cache",[False,True])
+def test_legacy_vector_cache_same_mtime_commit_fresh(tmp_path,monkeypatch,with_cache):
+    monkeypatch.setenv("AUTOFIND_GENERATION_CLOCK","0")
+    monkeypatch.setenv("AUTOFIND_VECTOR_REVISION","0")
+    e=HashingEmbedder()
+    db=tmp_path/"fixture.db"
+    cache=VectorCache() if with_cache else None
+    with Store(db,e.name,e.dim) as writer:
+        a=_insert(writer,e,tmp_path/"a",True)
+        b=_insert(writer,e,tmp_path/"b",False)
+        writer.commit()
+        q=np.ones(e.dim,dtype=np.float32)
+        with Store(db,e.name,e.dim,readonly=True,cache=cache) as reader:
+            assert reader.knn(q,2)[0][0]==a
+            paths=[db,Path(str(db)+"-wal")]
+            stamps=[path.stat() for path in paths]
+            writer.conn.execute("UPDATE file_vectors SET bits=? WHERE file_id=?",(_bits(e,False),a))
+            writer.conn.execute("UPDATE file_vectors SET bits=? WHERE file_id=?",(_bits(e,True),b))
+            writer.commit()
+            for path,stat in zip(paths,stamps):
+                os.utime(path,ns=(stat.st_atime_ns,stat.st_mtime_ns))
+                assert path.stat().st_mtime_ns==stat.st_mtime_ns
+            assert reader.knn(q,2)[0][0]==b
+            assert reader.packed_index()[1] is reader.packed_index()[1]
+    store_file_vectors.clear()
+
+
+def test_legacy_writable_vector_reads_follow_uncommitted_and_rollback(tmp_path,monkeypatch):
+    monkeypatch.setenv("AUTOFIND_GENERATION_CLOCK","0")
+    monkeypatch.setenv("AUTOFIND_VECTOR_REVISION","0")
+    e=HashingEmbedder()
+    db=tmp_path/"fixture.db"
+    store_file_vectors.clear()
+    with Store(db,e.name,e.dim,cache=VectorCache()) as writer:
+        a=_insert(writer,e,tmp_path/"a",True)
+        b=_insert(writer,e,tmp_path/"b",False)
+        writer.commit()
+        q=np.ones(e.dim,dtype=np.float32)
+        assert writer.knn(q,2)[0][0]==a
+        writer.conn.execute("UPDATE file_vectors SET bits=? WHERE file_id=?",(_bits(e,False),a))
+        writer.conn.execute("UPDATE file_vectors SET bits=? WHERE file_id=?",(_bits(e,True),b))
+        assert writer.knn(q,2)[0][0]==b
+        writer.conn.rollback()
+        assert writer.knn(q,2)[0][0]==a
+        assert store_file_vectors.CACHE["key"] is None
+
+
+def test_legacy_reader_cache_never_shares_unrelated_connection_versions(tmp_path,monkeypatch):
+    monkeypatch.setenv("AUTOFIND_GENERATION_CLOCK","0")
+    monkeypatch.setenv("AUTOFIND_VECTOR_REVISION","0")
+    e=HashingEmbedder()
+    db=tmp_path/"fixture.db"
+    with Store(db,e.name,e.dim) as writer:
+        a=_insert(writer,e,tmp_path/"a",True)
+        writer.commit()
+        with Store(db,e.name,e.dim,readonly=True) as old:
+            original=old.packed_index()[1].copy()
+            old_version=old.conn.execute("PRAGMA data_version").fetchone()[0]
+        paths=[db,Path(str(db)+"-wal")]
+        stamps=[path.stat() for path in paths]
+        writer.conn.execute("UPDATE file_vectors SET bits=? WHERE file_id=?",(_bits(e,False),a))
+        writer.commit()
+        for path,stat in zip(paths,stamps):
+            os.utime(path,ns=(stat.st_atime_ns,stat.st_mtime_ns))
+        with Store(db,e.name,e.dim,readonly=True) as new:
+            assert new.conn.execute("PRAGMA data_version").fetchone()[0]==old_version
+            assert not np.array_equal(new.packed_index()[1],original)
+    store_file_vectors.clear()

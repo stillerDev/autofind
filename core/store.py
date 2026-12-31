@@ -1211,7 +1211,7 @@ class Store:
         self._pending_fts_rows: list[tuple[int, str]] = []
         self._file_key: tuple[int, int] | None = None
         self._response_cache_nonce: str | None = None
-        self._duplicate_stamp_nonce = object()
+        self._read_cache_nonce = object()
         self._checkout = None  # the pack this Store currently holds from PACKS
         self.dim = dim
         self._fts_delete = True  # contentless FTS supports DELETE FROM
@@ -3515,9 +3515,26 @@ class Store:
         """True when `knn` returns file ids instead of chunk ids."""
         return self._vec_backend == "filebin"
 
+    def _legacy_file_vector_token(self) -> tuple | None:
+        """Connection-local committed fallback when no vector clock exists."""
+        if not self.readonly or self.conn.in_transaction:
+            return None
+        try:
+            file_id = packed_content.identity(self.path)
+            if file_id is None or not file_id[-1] or file_id != self._packed_file_identity:
+                return None
+            version = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            if packed_content.identity(self.path) != file_id:
+                return None
+            return ("filevec-reader", file_id, self._read_cache_nonce, self.dim, version, self._vec_gen)
+        except (sqlite3.Error, OSError, TypeError, IndexError):
+            return None
+
     def _load_vectors(self) -> tuple[np.ndarray, np.ndarray]:
-        key = (str(self.path), *self._stamps(), self._vec_gen)
-        ids, bits, loaded = file_vector_store.load_file_vectors(self.conn, key, self.dim)
+        key = self._legacy_file_vector_token()
+        ids, bits, loaded = file_vector_store.load_file_vectors(
+            self.conn, key, self.dim, verify=self._legacy_file_vector_token,
+        )
         if loaded:
             self._vec_key = key
         return ids, bits
@@ -4234,7 +4251,7 @@ class Store:
                 return None
             if clock is not None:
                 return ("clock", clock)
-            return (file_id, self._duplicate_stamp_nonce, after)
+            return (file_id, self._read_cache_nonce, after)
         except (sqlite3.Error, OSError, TypeError, IndexError):
             return None
 
@@ -4288,49 +4305,18 @@ class Store:
             self.close()
 
 
-def _file_stamps(path: Path) -> tuple[int, int]:
-    stamps = []
-    for candidate in (path, Path(str(path) + "-wal")):
-        try:
-            stamps.append(candidate.stat().st_mtime_ns)
-        except OSError:
-            stamps.append(0)
-    return (stamps[0], stamps[1])
-
-
 class VectorCache:
-    """Process-wide cache of the chunk vector matrix.
+    """Compatibility facade over the shared packed-file vector cache.
 
-    The UI opens a short-lived Store per request. Without this cache every
-    request re-reads 200k blobs and rebuilds a 300 MB matrix, which measured at
-    ~2.6 s per query. One read-only matrix, shared by all threads, invalidated
-    when the database file (or its WAL) changes.
+    One immutable matrix is owned by store_file_vectors. Avoid a second
+    timestamp-only cache tier, which could serve stale bits after a commit
+    even when the underlying loader checks a SQLite generation.
     """
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._key: tuple | None = None
-        self._ids: np.ndarray | None = None
-        self._matrix: np.ndarray | None = None
-
     def get(self, store: Store) -> tuple[np.ndarray, np.ndarray]:
-        key = (str(store.path), _file_stamps(store.path))
-        with self._lock:
-            if key == self._key and self._ids is not None and self._matrix is not None:
-                return self._ids, self._matrix
-
-        ids, matrix = store._load_vectors()
-        matrix.setflags(write=False)
-        ids.setflags(write=False)
-        with self._lock:
-            self._key, self._ids, self._matrix = key, ids, matrix
-        return ids, matrix
+        return store._load_vectors()
 
     def clear(self) -> None:
-        with self._lock:
-            self._key = None
-            self._ids = None
-            self._matrix = None
         file_vector_store.clear()
 
 

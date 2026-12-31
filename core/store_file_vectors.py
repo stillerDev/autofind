@@ -98,13 +98,13 @@ def clear() -> None:
 
 def load_file_vectors(
     conn: sqlite3.Connection,
-    key: tuple,
+    key: tuple | None,
     dim: int,
     verify: Callable[[], tuple | None] | None = None,
 ) -> tuple[Any, Any, bool]:
     """Return shared packed rows and whether this call populated the cache."""
     with LOCK:
-        if CACHE["key"] == key and CACHE["bits"] is not None:
+        if key is not None and CACHE["key"] == key and CACHE["bits"] is not None:
             return CACHE["ids"], CACHE["bits"], False
         cursor = conn.cursor()
         try:
@@ -150,7 +150,7 @@ def load_file_vectors(
         # A concurrent commit may have changed the generation while rows were
         # read. Return the snapshot for this request, but never mislabel it as
         # the previous cache generation. A subsequent query reloads safely.
-        if verify is None or verify() == key:
+        if key is not None and (verify is None or verify() == key):
             CACHE.update(key=key, ids=ids, bits=bits)
             return ids, bits, True
         return ids, bits, False
