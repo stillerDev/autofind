@@ -139,6 +139,8 @@ async function runSearch(options = {}) {
   $("save-btn").classList.toggle("show", Boolean(state.query));
   if (state.compareActive) {
     state.pageKey = null;
+    state.selected = -1;
+    state.selectedId = null;
     const seq = ++state.searchSeq;
     if (!state.query) {
       renderCompareShell();
@@ -156,6 +158,8 @@ async function runSearch(options = {}) {
     state.total = 0;
     state.nextOffset = null;
     state.pageKey = null;
+    state.selected = -1;
+    state.selectedId = null;
     clearPicks();
     state.withinText = "";
     renderIdle();
@@ -192,6 +196,8 @@ async function runSearch(options = {}) {
     state.chips = data.chips || [];
     state.facets = data.facets || {};
     if (!append) {
+      state.selected = -1;
+      state.selectedId = null;
       rememberQuery(rawQuery || state.query);
       clearPicks();
       state.withinText = "";
@@ -414,6 +420,10 @@ function renderResults(data, append) {
     more.addEventListener("click", () => runSearch({ append: true }));
     host.appendChild(more);
   }
+  // A local within-results filter changes card indices. Preserve the actual
+  // selected file, not its former index, and clear it if filtered away.
+  const selectedIndex = view.findIndex((hit) => hit.file_id === state.selectedId);
+  selectCard(selectedIndex, false);
   paintFacets();
   paintOcrBoxes();
   hydrateDocThumbs();

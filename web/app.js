@@ -386,6 +386,7 @@ const state = {
   timer: 0,
   searchSeq: 0,
   selected: -1,
+  selectedId: null,
   picked: new Set(),
   kind: "",
   folder: "",
@@ -1387,6 +1388,7 @@ function wire() {
   q.addEventListener("input", () => { if (!state.compareActive) paintSuggest(); scheduleSearch(); });
   q.addEventListener("focus", () => { if (q.value && !state.compareActive) paintSuggest(); });
   q.addEventListener("keydown", (event) => {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     if (event.key === "ArrowDown") { event.preventDefault(); moveSuggest(1); }
     else if (event.key === "ArrowUp") { event.preventDefault(); moveSuggest(-1); }
     else if (event.key === "Enter") {
@@ -2028,17 +2030,22 @@ function wire() {
 
 /* keyboard navigation over the results */
 
-function selectCard(index) {
-  state.selected = index;
+function selectCard(index, scroll = true) {
+  const view = visibleHits();
+  const hit = view[index];
+  state.selected = hit ? index : -1;
+  state.selectedId = hit ? hit.file_id : null;
   document.querySelectorAll(".gcard.selected").forEach((node) => node.classList.remove("selected"));
-  const node = document.querySelector(`.gcard[data-index="${index}"]`);
+  if (!hit) return;
+  const node = document.querySelector('.gcard[data-index="' + index + '"]');
   if (node) {
     node.classList.add("selected");
-    node.scrollIntoView({ block: "nearest" });
+    if (scroll) node.scrollIntoView({ block: "nearest" });
   }
 }
 
 function selectedHit() {
+  if (state.compareActive) return null;
   return visibleHits()[state.selected] || null;
 }
 
@@ -2085,8 +2092,9 @@ async function toggleGroup(button) {
 }
 
 document.addEventListener("keydown", (event) => {
-  const inField = Boolean(event.target instanceof Element
-    && event.target.closest("input, textarea, select"));
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+  const interactive = Boolean(event.target instanceof Element
+    && event.target.closest("button, input, textarea, select, a[href], [contenteditable]:not([contenteditable=false])"));
   // Escape closes the topmost layer: boot, onboard, modals, drawers, popovers.
   if (event.key === "Escape") {
     if ($("boot")) { skipBoot(); return; }
@@ -2100,12 +2108,19 @@ document.addEventListener("keydown", (event) => {
     if (!$("help-overlay").hidden) { $("help-overlay").hidden = true; return; }
     return;
   }
-  if (inField) return;
+  if (interactive) return;
+  if (["boot", "onboard", "annotate", "help-overlay"].some((id) => $(id)?.hidden === false)
+    || ["preview", "modal", "settings", "wall-editor", "dups-drawer"].some((id) => $(id)?.classList.contains("open"))) return;
   const chord = chordOfEvent(event);
   const action = actionForChord(chord);
   if (["next", "prev", "open", "reveal", "preview", "select"].includes(action)) {
+    if (state.compareActive) return;
     const delta = action === "next" ? 1 : action === "prev" ? -1 : 0;
-    if (delta) selectCard(state.selected < 0 ? 0 : Math.min(state.selected + delta, state.hits.length - 1));
+    if (delta) {
+      const last = visibleHits().length - 1;
+      if (last >= 0) selectCard(state.selected < 0 ? 0 : Math.max(0, Math.min(state.selected + delta, last)));
+      else selectCard(-1);
+    }
     if (action === "open" && selectedHit()) openFile(selectedHit().file_id, false);
     if (action === "reveal" && selectedHit()) openFile(selectedHit().file_id, true);
     if (action === "preview" && selectedHit()) openPreview(selectedHit().file_id);
