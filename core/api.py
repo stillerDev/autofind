@@ -403,6 +403,15 @@ def _response_cache_key(query_key: str, stamp: tuple | None) -> str | None:
     return None if stamp is None else repr(stamp) + "\x1f" + query_key
 
 
+def _cache_may_contain_query(query_key: str) -> bool:
+    """Caller holds search_lock; no generation probe on a certain miss."""
+    suffix = "\x1f" + query_key
+    # Both cache count and total bytes are already bounded. A suffix match
+    # is only a possibility, never authority to serve a response: the exact
+    # current-generation key is still checked below.
+    return any(key.endswith(suffix) for key in STATE.search_cache)
+
+
 def prune_search_cache(cache: dict[str, bytes] | None = None) -> None:
     """Evict oldest entries until count and serialized-byte budgets both fit.
 
@@ -1812,7 +1821,7 @@ class Handler(BaseHTTPRequestHandler):
         warmup = (query.get("warmup") or [""])[0] in ("1", "true", "True")
         record_history = bool(text and len(text) > 2 and not warmup and not comparison)
         with STATE.search_lock:
-            has_cached = bool(STATE.search_cache)
+            has_cached = _cache_may_contain_query(query_key)
             cache_revision = STATE.search_revision
         if has_cached:
             # Borrow the same pool used by actual search. No extra permanent
