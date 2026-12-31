@@ -2085,6 +2085,46 @@ class Store:
             for items in duplicates[:limit]
         ]
 
+    @contextmanager
+    def _duplicate_document_rows(self, scan_limit: int) -> Iterator[tuple[int, Iterable[sqlite3.Row]]]:
+        query = (
+            "FROM files f JOIN file_texts t ON t.hash=f.text_hash "
+            "WHERE f.kind != 'image' ORDER BY f.mtime DESC, f.id LIMIT ?"
+        )
+        if os.environ.get("AUTOFIND_STREAM_DUPLICATE_DOCS", "0") != "1":
+            rows = self.conn.execute(
+                "SELECT f.id,f.path,f.size,f.mtime,t.hash,t.raw_len,t.block_size,t.offsets,t.data "
+                + query, (scan_limit,),
+            ).fetchall()
+            yield len(rows), rows
+            return
+        # First sort only metadata, then fetch one compressed text BLOB at a
+        # time under the same read snapshot. Avoid both the SQLite sorter and
+        # Python fetchall retaining every document's full compressed content.
+        snapshot = not self.conn.in_transaction
+        if snapshot:
+            self.conn.execute("BEGIN")
+        try:
+            metadata = self.conn.execute(
+                "SELECT f.id,f.path,f.size,f.mtime,t.rowid " + query, (scan_limit,),
+            ).fetchall()
+
+            def stream() -> Iterator[sqlite3.Row]:
+                for item in metadata:
+                    row = self.conn.execute(
+                        "SELECT ? AS id,? AS path,? AS size,? AS mtime,"
+                        "t.hash,t.raw_len,t.block_size,t.offsets,t.data "
+                        "FROM file_texts t WHERE t.rowid=?", tuple(item),
+                    ).fetchone()
+                    if row is None:
+                        raise RuntimeError("document text vanished inside snapshot")
+                    yield row
+
+            yield len(metadata), stream()
+        finally:
+            if snapshot:
+                self.conn.rollback()
+
     def duplicate_documents(
         self,
         limit: int = 30,
@@ -2106,36 +2146,26 @@ class Store:
         `progress(done, total)` callback fires about 25 times so a caller can
         stream a percentage to the UI while the fingerprints are computed.
         """
-        rows = self.conn.execute(
-            "SELECT f.id, f.path, f.size, f.mtime, t.hash, t.raw_len, t.block_size, "
-            "t.offsets, t.data FROM files f "
-            "JOIN file_texts t ON t.hash = f.text_hash "
-            "WHERE f.kind != 'image' "
-            "ORDER BY f.mtime DESC, f.id LIMIT ?",
-            (scan_limit,),
-        ).fetchall()
-        total = len(rows)
         meta: dict[int, dict] = {}
         hashes: dict[int, int] = {}
-        step = max(1, total // 25)
-        if progress is not None:
-            progress(0, total)
-        for done, row in enumerate(rows, 1):
-            file_id = int(row["id"])
-            meta[file_id] = {
-                "file_id": file_id,
-                "path": str(row["path"]),
-                "size": int(row["size"] or 0),
-                "mtime": float(row["mtime"] or 0.0),
-            }
-            # The fingerprint reads only the head of a document, so only the
-            # first block (16 384 chars) is inflated — one block per file, not
-            # the whole corpus.
-            value = _simhash(_row_slice(row, 0, 8000))
-            if value:
-                hashes[file_id] = value
-            if progress is not None and (done % step == 0 or done == total):
-                progress(done, total)
+        with self._duplicate_document_rows(scan_limit) as (total, rows):
+            step = max(1, total // 25)
+            if progress is not None:
+                progress(0, total)
+            for done, row in enumerate(rows, 1):
+                file_id = int(row["id"])
+                meta[file_id] = {
+                    "file_id": file_id,
+                    "path": str(row["path"]),
+                    "size": int(row["size"] or 0),
+                    "mtime": float(row["mtime"] or 0.0),
+                }
+                # Only the head of each document participates in SimHash.
+                value = _simhash(_row_slice(row, 0, 8000))
+                if value:
+                    hashes[file_id] = value
+                if progress is not None and (done % step == 0 or done == total):
+                    progress(done, total)
         if len(hashes) < 2:
             return []
 
