@@ -1126,6 +1126,21 @@ $("gear").addEventListener("click", (event) => {
   openMenu($("menu").hidden);
 });
 
+async function showIndexFolder() {
+  const host = $("status");
+  try {
+    const data = await api("/api/status");
+    const db = typeof data.db === "string" ? data.db : "";
+    const split = Math.max(db.lastIndexOf("/"), db.lastIndexOf("\\"));
+    if (split < 0) throw new Error("Missing index directory");
+    const root = split === 0 || (split === 2 && db[1] === ":");
+    const path = db.slice(0, split + (root ? 1 : 0));
+    host.textContent = t("minimal.status.indexFolder", { path });
+  } catch (error) {
+    host.textContent = t("minimal.status.indexUnavailable");
+  }
+}
+
 $("menu").addEventListener("click", (event) => {
   const button = event.target.closest("[data-action]");
   if (!button) return;
@@ -1136,7 +1151,7 @@ $("menu").addEventListener("click", (event) => {
     if (!button.disabled && !button.hidden) $("compare-toggle").click();
   }
   else if (action === "folder") {
-    $("status").textContent = t("minimal.status.indexFolder");
+    showIndexFolder();
   } else if (action === "settings") {
     openSettings(true);
   } else if (action === "classic") {
