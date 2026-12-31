@@ -2128,11 +2128,15 @@ class Handler(BaseHTTPRequestHandler):
         self._json(report)
 
     def _onboarding_done(self) -> None:
-        mark_onboarding_done(self.config.home)
+        if not mark_onboarding_done(self.config.home):
+            self._error("Could not save onboarding status", 500)
+            return
         self._json({"done": True})
 
     def _onboarding_reset(self) -> None:
-        reset_onboarding(self.config.home)
+        if not reset_onboarding(self.config.home):
+            self._error("Could not reset onboarding status", 500)
+            return
         self._json({"done": False})
 
     def _autostart(self, payload: dict) -> None:

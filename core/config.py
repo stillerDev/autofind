@@ -107,21 +107,36 @@ def onboarding_done(home: Path) -> bool:
     return bool(isinstance(data, dict) and data.get("done"))
 
 
-def mark_onboarding_done(home: Path) -> None:
+def mark_onboarding_done(home: Path) -> bool:
+    """Persist the completion flag; a native dismissal may still proceed."""
+    temporary: Path | None = None
     try:
         home.mkdir(parents=True, exist_ok=True)
-        (home / ONBOARDING_FILE).write_text(
-            json.dumps({"done": True}, indent=2), encoding="utf-8"
-        )
+        target = home / ONBOARDING_FILE
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=home, prefix=target.name + ".",
+            suffix=".part", delete=False,
+        ) as staged:
+            temporary = Path(staged.name)
+            json.dump({"done": True}, staged, indent=2)
+        temporary.replace(target)
+        return True
     except OSError:
-        pass
+        return False
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
-def reset_onboarding(home: Path) -> None:
+def reset_onboarding(home: Path) -> bool:
     try:
-        (home / ONBOARDING_FILE).unlink()
+        (home / ONBOARDING_FILE).unlink(missing_ok=True)
+        return True
     except OSError:
-        pass
+        return False
 
 
 @dataclass(slots=True)

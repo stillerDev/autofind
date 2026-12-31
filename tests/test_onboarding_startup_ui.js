@@ -6,16 +6,16 @@ const vm=require("node:vm");
 const source=fs.readFileSync(path.join(__dirname,"..","web","minimal-screens.js"),"utf8");
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
 function fixture(localDone=false,postJSON=()=>Promise.resolve({})){
-  const screens=[],saved=[];
+  const screens=[],saved=[],status={textContent:""};
   let resolveStatus;
   const pending=new Promise(resolve=>resolveStatus=resolve);
   const ctx=vm.createContext({
-    localStorage:{getItem:()=>localDone?"1":null,removeItem(){saved.push("removed");}},
+    $:()=>status,t:key=>key,localStorage:{getItem:()=>localDone?"1":null,removeItem(){saved.push("removed");}},
     remember:(_key,value)=>saved.push(value),showScreen:name=>screens.push(name),postJSON,api:()=>pending
   });
   vm.runInContext(source.slice(source.indexOf("function finishOnboarding("),source.indexOf("function syncThemeControls(")),ctx);
   vm.runInContext(source.slice(source.indexOf("let onboarded = false;")),ctx);
-  return {ctx,screens,saved,resolveStatus,finish:()=>vm.runInContext("finishOnboarding()",ctx)};
+  return {ctx,screens,saved,status,resolveStatus,finish:()=>vm.runInContext("finishOnboarding()",ctx)};
 }
 test("a delayed initial onboarding status cannot reopen setup after the user finishes",async()=>{
   const f=fixture();
@@ -37,5 +37,6 @@ test("onboarding completion attaches an asynchronous failure handler",async()=>{
   const f=fixture(false,()=>({catch(fn){guarded=true;fn(Error("offline"));}}));
   f.finish();
   assert.equal(guarded,true);
+  assert.equal(f.status.textContent,"minimal.status.error");
   assert.deepEqual(f.saved,["1"]);
 });

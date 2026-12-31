@@ -1302,7 +1302,9 @@ async function finishOnboarding() {
   if (!ONBOARD.active) return;
   ONBOARD.active = false;
   clearInterval(ONBOARD.timer);
-  api("/api/onboarding/done", { method: "POST", body: "{}" }).catch(() => {});
+  api("/api/onboarding/done", { method: "POST", body: "{}" }).catch((error) => {
+    toast(t("toast.failed", { error: error.message }));
+  });
   const grow = greetingBridge("onboarding_finish");
   if (grow) Promise.resolve(grow()).catch(() => {});
 

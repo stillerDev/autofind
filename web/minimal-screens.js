@@ -30,7 +30,10 @@ function finishOnboarding() {
   try { remember("autofind.minimal.onboarded", "1"); } catch (error) { /* storage disabled */ }
   onboarded = true;
   onboardingFinishedHere = true;
-  postJSON("/api/onboarding/done", {}).catch(() => { /* local flag still holds */ });
+  postJSON("/api/onboarding/done", {}).catch((error) => {
+    // The local dismissal still holds, but the next launch may need setup.
+    $("status").textContent = t("minimal.status.error", { error: error.message });
+  });
 }
 
 function syncThemeControls() {
