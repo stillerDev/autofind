@@ -482,10 +482,8 @@ def _image_vec_write(conn: sqlite3.Connection, image_id: int, vector: np.ndarray
         f"CREATE VIRTUAL TABLE IF NOT EXISTS {table} USING vec0("
         f"image_id INTEGER PRIMARY KEY, embedding FLOAT[{dim}] distance_metric=cosine)"
     )
-    conn.execute(
-        f"INSERT OR REPLACE INTO {table}(image_id, embedding) VALUES (?, ?)",
-        (int(image_id), vecstore.serialize(vector)),
-    )
+    vecstore.upsert_vec_rows(conn, table, "image_id",
+                             [(int(image_id), vecstore.serialize(vector))])
 
 
 def _mirror_image_vectors(conn: sqlite3.Connection) -> None:
@@ -506,9 +504,9 @@ def _mirror_image_vectors(conn: sqlite3.Connection) -> None:
             "SELECT owner_id, vec FROM vectors WHERE owner_type='image' AND dim = ?",
             (dim,),
         ).fetchall()
-        conn.executemany(
-            f"INSERT OR REPLACE INTO {table}(image_id, embedding) VALUES (?, ?)",
-            [(int(row[0]), vecstore.dequantize_vector(row[1], dim).tobytes()) for row in rows],
+        vecstore.upsert_vec_rows(
+            conn, table, "image_id",
+            ((int(row[0]), vecstore.dequantize_vector(row[1], dim).tobytes()) for row in rows),
         )
 
 

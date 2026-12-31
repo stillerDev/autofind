@@ -137,13 +137,26 @@ def create(conn: sqlite3.Connection, dim: int) -> None:
     )
 
 
+def upsert_vec_rows(
+    conn: sqlite3.Connection, table: str, id_column: str,
+    rows: Iterable[tuple[int, bytes]],
+) -> None:
+    """Replace/insert vec0 vectors inside the caller-owned write transaction.
+
+    sqlite-vec 0.1.9 does not honor INSERT OR REPLACE on an existing virtual
+    table primary key. UPDATE is supported and reports whether a row existed.
+    Table and column names are internal constants (or numeric dimensions).
+    """
+    update = f"UPDATE {table} SET embedding = ? WHERE {id_column} = ?"
+    insert = f"INSERT INTO {table}({id_column}, embedding) VALUES (?, ?)"
+    for row_id, payload in rows:
+        if conn.execute(update, (payload, row_id)).rowcount == 0:
+            conn.execute(insert, (row_id, payload))
+
+
 def insert_chunks(conn: sqlite3.Connection, rows: list[tuple[int, np.ndarray]]) -> None:
-    if not rows:
-        return
-    conn.executemany(
-        f"INSERT OR REPLACE INTO {VEC_TABLE}(chunk_id, embedding) VALUES (?, ?)",
-        [(chunk_id, serialize(vector)) for chunk_id, vector in rows],
-    )
+    upsert_vec_rows(conn, VEC_TABLE, "chunk_id",
+                    ((chunk_id, serialize(vector)) for chunk_id, vector in rows))
 
 
 def delete_chunks(conn: sqlite3.Connection, chunk_ids: list[int]) -> None:
@@ -230,12 +243,12 @@ def migrate_from_blobs(conn: sqlite3.Connection, dim: int, batch: int = 4096) ->
         rows = cursor.fetchmany(batch)
         if not rows:
             break
-        conn.executemany(
-            f"INSERT OR REPLACE INTO {VEC_TABLE}(chunk_id, embedding) VALUES (?, ?)",
-            [(int(row["id"]), dequantize_vector(row["vec"], dim).tobytes()) for row in rows],
+        upsert_vec_rows(
+            conn, VEC_TABLE, "chunk_id",
+            ((int(row["id"]), dequantize_vector(row["vec"], dim).tobytes()) for row in rows),
         )
         moved += len(rows)
-    conn.commit()
+    # The writable Store commits after the complete mirror preparation succeeds.
     return moved
 
 
