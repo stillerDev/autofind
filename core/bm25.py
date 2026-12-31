@@ -134,24 +134,22 @@ class InRamBM25:
         # `rows` may be a generator over the chunk table: consuming it lazily
         # keeps one document's text alive at a time instead of all 322 MB of
         # them, which is ~470 MB of peak RSS on the 298k-chunk index.
-        ids: list[int] = []
-        lengths: list[int] = []
-        # One posting is (position, tf). A list of Python tuples costs ~64 bytes
-        # per posting — 1.2 GB at 19M postings — so the postings accumulate in
-        # `array` buffers (4 bytes each, 4x the final size) and are copied into
-        # the flat arrays once. Same time, a quarter of the memory.
+        ids, lengths = array("q"), array("f")
+        # One posting is (position, tf). Typed buffers avoid a Python object
+        # per posting; retain the established per-term accumulation but copy
+        # each term directly into the final CSR when the vocabulary is sorted.
         pos_by_term: dict[str, array] = {}
         tf_by_term: dict[str, array] = {}
+        total = 0
         for position, (chunk_id, text) in enumerate(rows):
             ids.append(chunk_id)
-            # The same bigram transform the FTS index applies, so a CJK query
-            # that works through SQLite also works through this index instead
-            # of being one opaque token per run.
+            # Same bigram transform and tokenization as the original builder.
             tokens = tokenize(cjk_bigrams(text))
             lengths.append(len(tokens))
             counts: dict[str, int] = {}
             for token in tokens:
                 counts[token] = counts.get(token, 0) + 1
+            total += len(counts)
             for term, tf in counts.items():
                 positions = pos_by_term.get(term)
                 if positions is None:
@@ -159,34 +157,32 @@ class InRamBM25:
                     tf_by_term[term] = array("H")
                 positions.append(position)
                 tf_by_term[term].append(tf)
-        id_array = np.asarray(ids, dtype=np.int64)
-        doc_len = np.asarray(lengths, dtype=np.float32)
+        id_array = np.frombuffer(ids, dtype=np.int64)
+        doc_len = np.frombuffer(lengths, dtype=np.float32)
         avgdl = float(doc_len.mean()) if len(doc_len) else 1.0
-        # The vocabulary is one UTF-8 blob plus an offset table, not an array
-        # of Python strings: an object array costs ~60 MB of string objects at
-        # 900k terms, the blob ~18 MB, and UTF-8 byte order IS codepoint order,
-        # so bisect over the blob ranks terms exactly like sorted() did.
+        # Preserve the exact sorted UTF-8 vocabulary and native CSR widths.
+        # Preallocate and populate one term at a time instead of retaining a
+        # NumPy view for every term followed by a full concatenate copy. Drop
+        # consumed posting arrays so they do not coexist with the final CSR.
         sorted_terms = sorted(pos_by_term)
-        vocab_parts = []
+        vocab = bytearray()
         vocab_offsets = np.zeros(len(sorted_terms) + 1, dtype=np.int64)
-        for index, term in enumerate(sorted_terms):
-            encoded = term.encode("utf-8")
-            vocab_parts.append(encoded)
-            vocab_offsets[index + 1] = vocab_offsets[index] + len(encoded)
-        vocab_blob = b"".join(vocab_parts)
         indptr = np.zeros(len(sorted_terms) + 1, dtype=np.int64)
-        pos_parts: list[np.ndarray] = []
-        tfs_parts: list[np.ndarray] = []
+        flat_pos = np.empty(total, dtype=np.int32)
+        flat_tfs = np.empty(total, dtype=np.uint16)
+        at = 0
         for index, term in enumerate(sorted_terms):
+            vocab.extend(term.encode("utf-8"))
+            vocab_offsets[index + 1] = len(vocab)
             positions = pos_by_term.pop(term)
             tfs = tf_by_term.pop(term)
-            indptr[index + 1] = indptr[index] + len(positions)
-            # `frombuffer` views the array buffer; `concatenate` copies it into
-            # the single flat array, so the per-term buffers can be dropped.
-            pos_parts.append(np.frombuffer(positions, dtype=np.int32))
-            tfs_parts.append(np.frombuffer(tfs, dtype=np.uint16))
-        flat_pos = np.concatenate(pos_parts) if pos_parts else np.empty(0, dtype=np.int32)
-        flat_tfs = np.concatenate(tfs_parts) if tfs_parts else np.empty(0, dtype=np.uint16)
+            end = at + len(positions)
+            flat_pos[at:end] = np.frombuffer(positions, dtype=np.int32)
+            flat_tfs[at:end] = np.frombuffer(tfs, dtype=np.uint16)
+            at = end
+            indptr[index + 1] = at
+            del positions, tfs
+        vocab_blob = bytes(vocab)
         return cls(_narrow(id_array), doc_len, avgdl, vocab_blob, _narrow(vocab_offsets), _narrow(indptr), flat_pos, flat_tfs,
                    time.perf_counter() - started)
 

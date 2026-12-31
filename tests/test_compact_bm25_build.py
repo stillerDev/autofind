@@ -77,3 +77,43 @@ def test_compact_mmap_and_sealed_sidecar_parity(tmp_path, monkeypatch):
     finally:
         reader.close()
         del index
+
+
+def test_default_direct_csr_flatten_against_independent_postings(monkeypatch):
+    from collections import Counter, defaultdict
+
+    monkeypatch.setenv("AUTOFIND_COMPACT_BM25_BUILD", "0")
+    rows = [
+        (2**33 + i, f"common key{i:05}n7 shift_carry \u6c49\u5b57 " + "common " * (i % 7))
+        for i in range(3000)
+    ]
+    rows.extend([(-2**33, "empty?"), (2**33 + 3001, "")])
+    posts = defaultdict(list)
+    lengths = []
+    for pos, (_, text) in enumerate(rows):
+        tokens = bm25.tokenize(bm25.cjk_bigrams(text))
+        lengths.append(len(tokens))
+        for term, tf in Counter(tokens).items():
+            posts[term].append((pos, tf))
+    vocabulary = bytearray()
+    offsets = [0]
+    pointers = [0]
+    positions = []
+    frequencies = []
+    for term, hits in sorted(posts.items()):
+        vocabulary.extend(term.encode())
+        offsets.append(len(vocabulary))
+        for pos, tf in hits:
+            positions.append(pos)
+            frequencies.append(tf)
+        pointers.append(len(positions))
+    index = bm25.InRamBM25.build(iter(rows))
+    assert index.ids.tobytes() == np.asarray([fid for fid, _ in rows], dtype=np.int64).tobytes()
+    doc_lengths = np.asarray(lengths, dtype=np.float32)
+    assert index.doc_len.tobytes() == doc_lengths.tobytes()
+    assert index.avgdl == float(doc_lengths.mean())
+    assert index.vocab_blob == bytes(vocabulary)
+    assert index.vocab_offsets.tobytes() == np.asarray(offsets, dtype=np.int32).tobytes()
+    assert index.indptr.tobytes() == np.asarray(pointers, dtype=np.int32).tobytes()
+    assert index.flat_pos.tobytes() == np.asarray(positions, dtype=np.int32).tobytes()
+    assert index.flat_tfs.tobytes() == np.asarray(frequencies, dtype=np.uint16).tobytes()
