@@ -2510,20 +2510,45 @@ function wireDnD() {
 
 /* The server owns index exclusions: GET/POST /api/exclusions are already in
    core/api.py, so the editor writes real rules instead of a local imitation. */
+let exclusionsRevision = 0;
+let exclusionsReady = false;
+let exclusionsSaving = false;
+
+function syncExclusionsEditor() {
+  const disabled = !exclusionsReady || exclusionsSaving;
+  for (const id of ["exclusions-editor", "exclusions-save"]) {
+    const node = $(id);
+    if (node) node.disabled = disabled;
+  }
+}
+
 async function loadExclusions() {
+  if (exclusionsSaving) return;
+  const revision = ++exclusionsRevision;
+  exclusionsReady = false;
+  syncExclusionsEditor();
   try {
     const data = await api("/api/exclusions");
-    state.exclusions = Array.isArray(data.exclusions) ? data.exclusions : [];
+    if (revision !== exclusionsRevision) return;
+    if (!Array.isArray(data.exclusions)) throw new Error(t("minimal.note.settingsUnavailable"));
+    state.exclusions = data.exclusions;
+    const area = $("exclusions-editor");
+    if (area) area.value = state.exclusions.join("\n");
+    exclusionsReady = true;
   } catch (error) {
-    state.exclusions = [];
+    if (revision === exclusionsRevision) toast(error.message);
+  } finally {
+    if (revision === exclusionsRevision) syncExclusionsEditor();
   }
-  const area = $("exclusions-editor");
-  if (area) area.value = state.exclusions.join("\n");
 }
 
 async function saveExclusions() {
-  const patterns = ($("exclusions-editor")?.value || "")
+  if (!exclusionsReady || exclusionsSaving) return;
+  const area = $("exclusions-editor");
+  const patterns = (area?.value || "")
     .split("\n").map((line) => line.trim()).filter(Boolean);
+  exclusionsSaving = true;
+  syncExclusionsEditor();
   try {
     const data = await api("/api/exclusions", {
       method: "POST",
@@ -2531,11 +2556,13 @@ async function saveExclusions() {
       body: JSON.stringify({ exclusions: patterns }),
     });
     state.exclusions = Array.isArray(data.exclusions) ? data.exclusions : patterns;
-    const area = $("exclusions-editor");
     if (area) area.value = state.exclusions.join("\n");
     toast(ui("exclusions.saved"));
   } catch (error) {
     toast(error.message);
+  } finally {
+    exclusionsSaving = false;
+    syncExclusionsEditor();
   }
 }
 
