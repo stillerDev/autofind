@@ -54,12 +54,21 @@ function paintRecent(host) {
   host.hidden = false;
 }
 
+let personalRevision = 0;
+
+function invalidatePersonal() {
+  personalRevision += 1;
+  state.personal = null;
+}
+
 async function loadPersonal(force) {
   if (state.personal && !force) return state.personal;
+  const revision = ++personalRevision;
   try {
-    state.personal = await api("/api/personal");
+    const data = await api("/api/personal");
+    if (revision === personalRevision) state.personal = data;
   } catch (error) {
-    state.personal = null;
+    // A transient fetch error must not discard the last confirmed items.
   }
   return state.personal;
 }
@@ -424,7 +433,7 @@ async function togglePin(id, wanted) {
       await loadPersonal(true);
       paintPersonal();
     } else {
-      state.personal = null;
+      invalidatePersonal();
     }
     toast(data.pinned ? t("pin.added") : t("pin.removed"));
   } catch (error) {
