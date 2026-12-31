@@ -145,6 +145,23 @@ def same_pixels(first: str, second: str) -> bool:
         with Image.open(first) as left, Image.open(second) as right:
             if left.size != right.size or left.mode != right.mode:
                 return False
+            if (os.environ.get("AUTOFIND_TILED_IMAGE_DEDUPE", "0") == "1"
+                    and left.width * left.height > 1_000_000
+                    and left.mode in {"RGB", "RGBA", "L", "LA", "P", "CMYK", "1"}):
+                # Pixelwise mode conversion and RGBA subtraction are local:
+                # bound three temporary frames to a tile rather than keeping
+                # three 72 MiB buffers alive for an 18 MP screenshot.
+                left.load()
+                right.load()
+                rows = max(1, 262144 // max(left.width, 1))
+                for top in range(0, left.height, rows):
+                    box = (0, top, left.width, min(top + rows, left.height))
+                    delta = ImageChops.difference(
+                        left.crop(box).convert("RGBA"), right.crop(box).convert("RGBA")
+                    )
+                    if delta.getbbox(alpha_only=False) is not None:
+                        return False
+                return True
             return ImageChops.difference(left.convert("RGBA"), right.convert("RGBA")).getbbox(alpha_only=False) is None
     except Exception:
         return False
