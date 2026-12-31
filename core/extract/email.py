@@ -11,13 +11,16 @@ import email
 import email.policy
 import html
 import mailbox
+import os
 import re
 from email.message import EmailMessage, Message
+from email.parser import BytesFeedParser
 from pathlib import Path
 from typing import cast
 
 MAX_MESSAGES = 200
 MAX_BODY_BYTES = 500_000
+_MBOX_READ_BYTES = 65536
 
 _TAG = re.compile(r"<[^>]+>")
 _STYLE = re.compile(r"(?is)<(script|style)\b.*?</\1>")
@@ -110,22 +113,47 @@ def extract_eml(path: str | Path, max_bytes: int = MAX_BODY_BYTES) -> str:
     return _message_text(message)[: int(max_bytes)]
 
 
+def _mbox_text_stream(box: mailbox.mbox, key: int | str) -> str:
+    """Feed the same bytes as get_bytes(), without a full raw mail copy."""
+    parser = BytesFeedParser(policy=email.policy.default)
+    linesep = os.linesep.encode("ascii")
+    carry = b""
+    # CPython mbox keys are integers; typeshed annotates them as str.
+    with box.get_file(cast(str, key)) as handle:
+        while chunk := handle.read(_MBOX_READ_BYTES):
+            data = carry + chunk
+            carry = b""
+            # mailbox.get_bytes normalizes the host newline. Keep a trailing
+            # CR until the next chunk so a split Windows CRLF is normalized
+            # identically, but preserve standalone CR and POSIX CRLF.
+            if linesep == b"\r\n" and data.endswith(b"\r"):
+                data, carry = data[:-1], data[-1:]
+            parser.feed(data.replace(linesep, b"\n"))
+        if carry:
+            parser.feed(carry)
+    return _message_text(parser.close())
+
+
 def extract_mbox(path: str | Path, max_bytes: int = MAX_BODY_BYTES) -> str:
     blocks: list[str] = []
     total = 0
     box = mailbox.mbox(str(path))
+    stream = os.environ.get("AUTOFIND_STREAM_MBOX_PARSE", "0") == "1"
     try:
-        for index, key in enumerate(box.keys()):
+        for index, key in enumerate(box.iterkeys() if stream else box.keys()):
             if index >= MAX_MESSAGES or total >= max_bytes:
                 break
             try:
                 # Re-parse with the modern policy: the mailbox's own message
                 # class cannot decode a non-ASCII subject or a quoted-printable
                 # body, and a mail that arrives as question marks is not text.
-                message = email.message_from_bytes(
-                    box.get_bytes(key) or b"", policy=email.policy.default
-                )
-                text = _message_text(message)
+                if stream:
+                    text = _mbox_text_stream(box, key)
+                else:
+                    message = email.message_from_bytes(
+                        box.get_bytes(key) or b"", policy=email.policy.default
+                    )
+                    text = _message_text(message)
             except Exception:
                 continue
             if not text:
