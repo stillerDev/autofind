@@ -694,7 +694,12 @@ function pollJob() {
       loadStats();
       loadRecent();
     }
-  }).catch(() => {});
+  }).catch(() => {
+    // A disconnected progress endpoint is not a stopped index job.
+    $("progress-label").textContent = t("status.down");
+    $("job-stage").textContent = t("status.down");
+    setTimeout(pollJob, JOB_POLL_MS * 3);
+  });
 }
 
 function paintJob(job) {
@@ -731,8 +736,9 @@ function indexNow() {
     pollJob();
   }).catch((error) => {
     toast(error.message);
-    $("index-btn").disabled = false;
-    api("/api/progress").then((job) => { if (job.running) pollJob(); });
+    // A failed start response can still mean the server accepted the job.
+    // Keep the button disabled until the progress endpoint confirms its state.
+    pollJob();
   });
 }
 
@@ -1253,7 +1259,10 @@ function pollOnboardingJob() {
     }
   }).catch(() => {
     const button = $("ob-index");
-    if (button) button.disabled = false;
+    if (button) button.disabled = true;
+    const label = $("ob-index-state");
+    if (label) label.textContent = t("status.down");
+    setTimeout(pollOnboardingJob, JOB_POLL_MS * 3);
   });
 }
 
