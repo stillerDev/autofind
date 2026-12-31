@@ -1102,8 +1102,13 @@ def _migrate_v12(conn: sqlite3.Connection) -> None:
             conn.execute(create)
             conn.execute(f"INSERT OR IGNORE INTO {table} SELECT {columns} FROM {target}")
             conn.execute(f"DROP TABLE {target}")
-    conn.execute("DROP INDEX IF EXISTS idx_files_text_hash")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_files_text_hash ON file_rows(text_hash)")
+    if legacy is not None and legacy[0] == "table":
+        # Preserve the existing legacy upgrade behavior. New v12 layouts use
+        # the partial index already declared by SCHEMA, without a migration.
+        conn.execute("DROP INDEX IF EXISTS idx_files_text_hash")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_files_text_hash ON file_rows(text_hash)")
+    else:
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_files_text_hash ON file_rows(text_hash) WHERE text_hash IS NOT NULL")
     # The v10 orphan sweep is part of this upgrade too: a database can sit at
     # v11 with sweep work still owed, and the hash conversion must not carry
     # unreferenced texts across.

@@ -25,7 +25,9 @@ CREATE TABLE IF NOT EXISTS file_rows (
     text_hash  BLOB,
     UNIQUE(dir_id, name)
 );
-CREATE INDEX IF NOT EXISTS idx_files_text_hash ON file_rows(text_hash);
+-- Name-only/media files have no text hash; omit their NULL keys. Existing
+-- full indexes are deliberately left in place by IF NOT EXISTS.
+CREATE INDEX IF NOT EXISTS idx_files_text_hash ON file_rows(text_hash) WHERE text_hash IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_files_mtime ON file_rows(mtime);
 CREATE INDEX IF NOT EXISTS idx_files_size ON file_rows(size);
 -- The `files` view and its INSTEAD OF triggers are created by
