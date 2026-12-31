@@ -865,7 +865,7 @@ syncMenuStyle();
    searches over from Kensaku, pick the folders to index, then the existing
    launcher asks how the window should open. */
 
-const setupState = { rules: {}, defaultRoots: [] };
+const setupState = { rules: {}, defaultRoots: [], ready: false, revision: 0 };
 
 function setupNote(message) {
   $("setup-state").textContent = message;
@@ -883,15 +883,28 @@ function renderSetupRoots() {
   }).join("") || `<p class="settings-note">${esc(t("setup.rootsEmpty"))}</p>`;
 }
 
+function setSetupRootsReady(ready) {
+  setupState.ready = ready;
+  $("setup-add").disabled = !ready;
+  $("setup-start").disabled = !ready;
+  for (const box of $("setup-roots").querySelectorAll("input[data-root]")) box.disabled = !ready;
+}
+
 async function syncSetup() {
+  const revision = ++setupState.revision;
+  // Do not accept changes that a pending rules load would overwrite, or
+  // submit old root choices when the server could not load its rules.
+  setSetupRootsReady(false);
   try {
     const [rules, status] = await Promise.all([api("/api/rules"), api("/api/status")]);
+    if (revision !== setupState.revision) return;
     setupState.rules = (rules && rules.roots) || {};
     setupState.defaultRoots = (status && status.default_roots) || [];
     renderSetupRoots();
+    setSetupRootsReady(true);
     setupNote("");
   } catch (error) {
-    setupNote(t("setup.error", { error: error.message }));
+    if (revision === setupState.revision) setupNote(t("setup.error", { error: error.message }));
   }
 }
 
@@ -936,6 +949,7 @@ $("setup-import").addEventListener("click", async () => {
 });
 
 function addSetupFolder() {
+  if (!setupState.ready) return;
   const input = $("setup-path");
   const path = input.value.trim();
   if (!path) return;
@@ -959,6 +973,7 @@ window.addEventListener("keydown", (event) => {
 }, true);
 
 $("setup-start").addEventListener("click", async () => {
+  if (!setupState.ready) return;
   const rules = setupRootsFromBoxes();
   const selectedRoots = Object.keys(rules).filter((path) => rules[path].enabled !== false);
   if (!selectedRoots.length) {

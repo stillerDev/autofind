@@ -44,7 +44,7 @@ test("adding a folder preserves unchecked selections in setup",()=>{
   vm.runInContext(source.slice(a,source.indexOf('$("setup-scan").addEventListener',a)),ctx);
   const b=source.indexOf("function addSetupFolder(");
   vm.runInContext(source.slice(b,source.indexOf('$("setup-add").addEventListener',b)),ctx);
-  vm.runInContext('setupState.defaultRoots=["default-a"]; addSetupFolder()',ctx);
+  vm.runInContext('setupState.ready=true; setupState.defaultRoots=["default-a"]; addSetupFolder()',ctx);
   assert.match(rootList.innerHTML,/data-root="default-a">/);
   assert.match(rootList.innerHTML,/data-root="custom" checked/);
 });
@@ -52,7 +52,7 @@ test("setup Start forwards checked roots after saving rules",async()=>{
   let click,started;
   const ctx=vm.createContext({
     $:()=>({addEventListener:(_type,fn)=>{click=fn;}}),
-    postJSON:async()=>{},setupRootsFromBoxes:()=>({"default-a":{enabled:false},custom:{enabled:true}}),
+    setupState:{ready:true},postJSON:async()=>{},setupRootsFromBoxes:()=>({"default-a":{enabled:false},custom:{enabled:true}}),
     setupNote(){},t:k=>k,startIndex:(...args)=>{started=args;}
   });
   const a=source.indexOf('$("setup-start").addEventListener');
