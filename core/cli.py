@@ -1711,21 +1711,30 @@ def _cmd_config(args, config: IndexConfig) -> int:
 
     `prefs.json` had no readers: the command printed success while nothing
     changed. Settings now go to settings.json (read by IndexConfig) and the
-    window flag goes to window.json (read by the native shell).
+    window flag goes to window.txt (read by the native shell). The fallback
+    window.json belongs to the Python window and is not modified.
     """
     from .config import read_settings, save_settings
 
     settings = read_settings(config.home)
 
-    def window_start_minimized(value: bool | None = None) -> bool | None:
-        path = config.home / "window.json"
+    def window_start_minimized(value: bool | None = None) -> bool:
+        path = config.home / "window.txt"
+        defaults = ["0", "0", "920", "720", "0", "0", "0"]
         try:
-            parts = path.read_text(encoding="utf-8").strip().split()
-        except OSError:
-            parts = []
-        parts += ["0"] * (7 - len(parts))
+            parts = path.read_text(encoding="utf-8").split()
+            if len(parts) < 5:
+                parts = defaults
+            else:
+                # Match the native shell's geometry validation before filling
+                # legacy five-field records with the two optional flags.
+                for field in parts[:4]:
+                    int(field)
+                parts += ["0"] * (7 - len(parts))
+        except (OSError, ValueError):
+            parts = defaults
         if value is None:
-            return parts[5] in ("1", "true", "True")
+            return parts[5].lower() in ("1", "true", "yes", "on")
         parts[5] = "1" if value else "0"
         config.ensure_home()
         path.write_text(" ".join(parts[:7]), encoding="utf-8")
@@ -1761,13 +1770,14 @@ def _cmd_config(args, config: IndexConfig) -> int:
             print("excluded_dirs expects plain directory names, not paths", file=sys.stderr)
             return 2
         value: object = names
-    elif raw.lower() in ("on", "true", "1"):
-        value = True
-    elif raw.lower() in ("off", "false", "0"):
-        value = False
     elif args.key == "start_minimized":
-        print("start_minimized expects on/off", file=sys.stderr)
-        return 2
+        if raw.lower() in ("on", "true", "1"):
+            value = True
+        elif raw.lower() in ("off", "false", "0"):
+            value = False
+        else:
+            print("start_minimized expects on/off", file=sys.stderr)
+            return 2
     else:
         try:
             value = int(raw)
@@ -1777,12 +1787,16 @@ def _cmd_config(args, config: IndexConfig) -> int:
         if value < 0:
             print(f"{args.key} cannot be negative", file=sys.stderr)
             return 2
-    config.ensure_home()
-    if args.key == "start_minimized":
-        window_start_minimized(bool(value))
-    else:
-        settings[args.key] = value
-        save_settings(config.home, settings)
+    try:
+        config.ensure_home()
+        if args.key == "start_minimized":
+            window_start_minimized(bool(value))
+        else:
+            settings[args.key] = value
+            save_settings(config.home, settings)
+    except OSError as exc:
+        print(f"cannot save setting {args.key}: {exc}", file=sys.stderr)
+        return 2
     print(f"{args.key} = {value!r}")
     return 0
 

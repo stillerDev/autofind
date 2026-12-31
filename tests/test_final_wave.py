@@ -107,17 +107,17 @@ class CliFeaturesTests(unittest.TestCase):
         import io
         import os as _os
         from contextlib import redirect_stdout
+        from unittest.mock import patch
 
         from core.cli import main
         # config.home follows AUTOFIND_HOME, so the test redirects it instead
         # of writing into the real user directory.
-        _os.environ["AUTOFIND_HOME"] = str(Path(self.tmp.name) / "home")
         buf = io.StringIO()
-        with redirect_stdout(buf):
+        with patch.dict(_os.environ, {"AUTOFIND_HOME": str(Path(self.tmp.name) / "home")}), redirect_stdout(buf):
             main(["--db", str(self.db), "config", "start_minimized", "on"])
         # The command writes the files the app actually reads: start_minimized
-        # goes to window.json (native shell), other settings to settings.json.
-        window = (Path(self.tmp.name) / "home" / "window.json").read_text(encoding="utf-8")
+        # goes to window.txt (native shell), other settings to settings.json.
+        window = (Path(self.tmp.name) / "home" / "window.txt").read_text(encoding="utf-8")
         self.assertEqual(window.split()[5], "1")
 
     def test_verify_reports_and_backup_wal_moves(self):
