@@ -3,7 +3,9 @@
 from pathlib import Path
 from unittest.mock import patch
 
-from core import nameindex
+import numpy as np
+
+from core import nameindex, search
 from core.bm25 import InRamBM25
 from core.embed import HashingEmbedder
 from core.search import build_match_query, hybrid_search, scoped_file_ids, search_page
@@ -169,3 +171,80 @@ def test_sealed_without_key_does_not_read_or_publish_name_sidecar(tmp_path, monk
     finally:
         nameindex.NAME_CACHE.clear()
         vault.install(None)
+
+def test_negative_scope_boundary_matches_canonical_path_strings():
+    paths = [
+        "C:/Docs", "C:/Docs/a.txt", "C:/DocsOld/a.txt", "C:/DocsOther",
+        "C:/other/C:/Docs/inner.txt", "C:\\Docs\\a.txt",
+        "C:/DOCS/\u0130stanbul.txt", "C:/Docs\x00", "C:/Docs\x00junk",
+        "C:/Docs\x00junk/a.txt", "C:/\u039f\u03a3/a.txt",
+        "relative/file.txt", "relative-old/file.txt", "relative",
+    ] * 48
+    rows = [
+        {"id": i, "path": path, "name": path.rsplit("/", 1)[-1],
+         "char_mask": 0, "kind": "text", "size": 1, "mtime": 1}
+        for i, path in enumerate(paths, 1)
+    ]
+    index = nameindex.NameIndex.from_rows(rows)
+    cases = [
+        ["C:/Docs"], ["C:/DOCS/"], ["C:\\Docs\\"], ["C:/Docs/a.txt"],
+        ["C:/Docs", "relative"], ["C:/Docs\x00junk"], ["C:/Docs\x00"],
+        ["C:/\u03bf\u03c2"], ["C:/DocsOld", "relative"], ["/", "\\", ""],
+        ["missing"], ["x" * 5000], ["C:/Docs"] * 9,
+    ]
+    for prefixes in cases:
+        for selected in (np.arange(len(paths)), np.arange(10), np.arange(0, len(paths), 3)):
+            matched = np.zeros(len(paths), dtype=bool)
+            matched[selected] = True
+            expected = matched.copy()
+            for row in selected:
+                path = index.path(row).lower()
+                for prefix in prefixes:
+                    prefix = prefix.lower().rstrip("\\/")
+                    if prefix and (path == prefix or (
+                        path.startswith(prefix) and path[len(prefix)] in "\\/"
+                    )):
+                        expected[row] = False
+            search._exclude_directory_scopes(index, matched, prefixes)
+            assert np.array_equal(matched, expected), prefixes
+    assert index._paths_view is None
+
+
+def test_negative_scope_compact_page_parity_and_invalidation(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOFIND_BOUNDED_NAME_MEMORY", "1")
+    e = HashingEmbedder()
+    db = tmp_path / "index.db"
+    excluded = tmp_path / "archive"
+    sibling = tmp_path / "archive-old"
+    included = tmp_path / "work"
+    with Store(db, e.name, e.dim, ram_bm25=False) as w:
+        ids = []
+        for i in range(900):
+            directory = (excluded, sibling, included)[i % 3]
+            kind = "text" if i % 4 else "code"
+            ids.append(w.upsert_file(str(directory / f"report{i}.txt"),
+                                     100 + i % 9, 1700000000 + i % 31, f"h{i}", kind))
+        w.commit()
+        with Store(db, e.name, e.dim, readonly=True, ram_bm25=False) as r:
+            queries = [
+                f'-in:"{excluded}"', f'-in:"{str(excluded).upper()}"',
+                f'-in:"{excluded}" -in:"{included}"',
+                f'in:"{sibling}" -in:"{excluded}"',
+                f'-in:"{excluded}" modified:>2020-01-01',
+                f'-in:"{excluded}" size:>103b type:text -path:report1',
+                '-in:"/"',
+            ]
+            for q in queries:
+                for sort in ("name", "newest", "oldest", "largest"):
+                    for group, offset in ((True, 0), (True, 550), (False, 50)):
+                        kwargs = {"group": group, "offset": offset, "limit": 17, "sort": sort}
+                        with patch.object(search, "_simple_index_filters", return_value=False):
+                            expected = search.search_page(r, e, q, **kwargs)
+                        assert search.search_page(r, e, q, **kwargs) == expected
+            first = search.search_page(r, e, f'-in:"{excluded}"', limit=900, group=False)
+            assert first.total == 600 and ids[0] not in {h.file_id for h in first.hits}
+            assert w.relocate_stale("h0", str(included / "moved.txt")) == ids[0]
+            w.commit()
+            second = search.search_page(r, e, f'-in:"{excluded}"', limit=900, group=False)
+            assert second.total == 601 and ids[0] in {h.file_id for h in second.hits}
+    nameindex.NAME_CACHE.clear()

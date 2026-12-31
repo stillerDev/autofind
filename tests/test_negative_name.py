@@ -123,23 +123,23 @@ def test_sealed_name_predicate_fallback(tmp_path):
 def test_packed_path_exclusion_matches_lowered_string_oracle():
     paths = [
         "C:/invoice/final.txt", "C:/folder/invoice.txt",
-        "C:\\\\folder\\\\Invoice-final.txt", "C:/folder/\\u039f\\u03a3.txt",
-        "C:/folder/\\u0130stanbul.txt", "C:/bad\\x00dir/other.txt",
-        "C:/folder/invoice\\x00test.log", "C:/a/b/a.txt",
-        "C:/folder/abcabc.txt", "C:/folder/\\u0442\\u0435\\u0441\\u0442.dat",
-        "C:/surrogate/\\ud800test.txt", "C:/ends\\x00",
+        "C:\\folder\\Invoice-final.txt", "C:/folder/\u039f\u03a3.txt",
+        "C:/folder/\u0130stanbul.txt", "C:/bad\x00dir/other.txt",
+        "C:/folder/invoice\x00test.log", "C:/a/b/a.txt",
+        "C:/folder/abcabc.txt", "C:/folder/\u0442\u0435\u0441\u0442.dat",
+        "C:/surrogate/\ud800test.txt", "C:/ends\x00",
     ] * 32
-    names = [p.rsplit("/", 1)[-1].rsplit("\\\\", 1)[-1] for p in paths]
+    names = [p.rsplit("/", 1)[-1].rsplit("\\", 1)[-1] for p in paths]
     ni = nameindex.NameIndex(
         np.arange(len(paths)), np.zeros(len(paths), dtype=np.int64),
         names, [n.lower() for n in names], paths, ["text"] * len(paths),
         np.ones(len(paths), dtype=np.int64), np.ones(len(paths)),
     )
     fragments = [
-        ["invoice"], ["INVOICE"], ["\\u03bf\\u03c2"], ["i\\u0307st"],
-        ["\\u0422\\u0415\\u0421\\u0422"], ["a"], [""], ["/"], ["\\\\"],
-        ["\\0"], ["invoice\\0"], ["abc", "test"], ["test", "invoice", "test"],
-        ["\\ud800"], ["missing"], ["x" * 5000], ["miss"] * 9,
+        ["invoice"], ["INVOICE"], ["\u03bf\u03c2"], ["i\u0307st"],
+        ["\u0422\u0415\u0421\u0422"], ["a"], [""], ["/"], ["\\"],
+        ["\0"], ["invoice\0"], ["abc", "test"], ["test", "invoice", "test"],
+        ["\ud800"], ["missing"], ["x" * 5000], ["miss"] * 9,
     ]
     for selected in (np.arange(len(paths)), np.arange(12), np.arange(0, len(paths), 3)):
         for terms in fragments:

@@ -548,18 +548,61 @@ def _exclude_path_substrings(index, matched: np.ndarray, positions: np.ndarray,
             matched[np.searchsorted(offsets, starts, side="right") - 1] = False
 
 
+def _exclude_directory_scopes(index, matched: np.ndarray, prefixes: Sequence[str]) -> None:
+    """Exclude exact directory prefixes, preserving separator and case semantics."""
+    from itertools import islice
+
+    normalized = tuple(dict.fromkeys(prefix.lower().rstrip("\\/") for prefix in prefixes))
+    normalized = tuple(prefix for prefix in normalized if prefix)
+    if not normalized:
+        return
+    if (int(matched.sum()) < max(64, len(index) // 32)
+            or len(normalized) > 8 or sum(map(len, normalized)) > 4096
+            or any("\0" in prefix for prefix in normalized)):
+        # Avoid whole-corpus scans for tiny scopes and bound work for very
+        # long or malformed needles using the canonical string predicate.
+        cached_paths = getattr(index, "_paths_view", None)
+        for row in np.flatnonzero(matched).tolist():
+            path = (cached_paths[row] if cached_paths is not None else index.path(row)).lower()
+            if any(path == prefix or (path.startswith(prefix) and path[len(prefix)] in "\\/")
+                   for prefix in normalized):
+                matched[row] = False
+        return
+    blob = memoryview(index.path_lower_array)
+    offsets = index.path_lower_offsets
+    for prefix in normalized:
+        encoded = prefix.encode("utf-8", "surrogatepass")
+        matches = re.compile(re.escape(encoded) + rb"[^\x00]*\x00").finditer(blob)
+        while True:
+            starts = np.fromiter((m.start() for m in islice(matches, 4096)), dtype=np.int64)
+            if not len(starts):
+                break
+            rows = np.searchsorted(offsets, starts, side="right") - 1
+            rows = rows[starts == offsets[rows]]
+            if not len(rows):
+                continue
+            ends = offsets[rows] + len(encoded)
+            next_bytes = index.path_lower_array[ends]
+            normal = (ends == offsets[rows + 1] - 1) | (next_bytes == 47) | (next_bytes == 92)
+            matched[rows[normal]] = False
+            # The canonical path accessor strips trailing NULs. An exact
+            # malformed path may have multiple NULs before its delimiter.
+            for row in rows[(~normal) & (next_bytes == 0)].tolist():
+                if index.path(row).lower() == prefix:
+                    matched[row] = False
+
+
 def _simple_index_filters(parsed: ParsedQuery) -> bool:
     """Whether all row predicates are backed by the compact file arrays."""
     if not any((
         parsed.exts, parsed.not_exts, parsed.kinds, parsed.not_kinds, parsed.in_paths,
         parsed.modified, parsed.size, parsed.not_contents, parsed.not_content_phrases, parsed.not_paths,
-        parsed.not_names,
+        parsed.not_names, parsed.not_in_paths,
     )):
         return False
     return not any((
         parsed.terms, parsed.masks,
         parsed.names, parsed.contents, parsed.regexes,
-        parsed.not_in_paths,
         parsed.not_regexes, parsed.symbols,
         parsed.tags, parsed.collections, parsed.ocr_terms, parsed.email_from,
         parsed.email_subject,
@@ -641,7 +684,7 @@ def _listing(
             and not parsed.exts and not parsed.not_exts
             and not parsed.kinds and not parsed.not_kinds
             and parsed.size is None and not parsed.not_contents and not parsed.not_content_phrases
-            and not parsed.not_paths
+            and not parsed.not_paths and not parsed.not_in_paths
             and not parsed.not_names
             and (parsed.modified is not None or since is not None)
         )
@@ -687,6 +730,8 @@ def _listing(
             scope_mask = np.zeros(len(index), dtype=bool)
             scope_mask[scope_positions] = True
             matched &= scope_mask
+        if parsed.not_in_paths:
+            _exclude_directory_scopes(index, matched, parsed.not_in_paths)
         if parsed.kinds:
             allowed = [
                 code for code, kind in enumerate(index.kind_vocab)
