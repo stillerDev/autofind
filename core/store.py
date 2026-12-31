@@ -2042,10 +2042,34 @@ class Store:
         rows = self._pending_fts_rows
         # Do not consume the retained pending list. On SQL failure the savepoint
         # rolls back postings, and the same descriptors can be attempted again.
-        sql_rows = rows if all(isinstance(part, str) for _, part in rows) else (
-            (rowid, part if isinstance(part, str) else cjk_bigrams(part[0][part[1]:part[2]]))
-            for rowid, part in rows
-        )
+        def sql_iter() -> Iterator[tuple[int, str]]:
+            # Repeated non-ASCII passages (especially CJK bigrams) need the
+            # same deterministic transform. Cache a bounded number only during
+            # this flush; stop probing unique documents after 256 misses.
+            cache: dict[str, str] | None = {}
+            attempts = 0
+            saw_hit = False
+            for rowid, part in rows:
+                if isinstance(part, str):
+                    yield rowid, part
+                    continue
+                raw = part[0][part[1]:part[2]]
+                if cache is not None and not raw.isascii() and len(raw) <= 4096:
+                    attempts += 1
+                    transformed = cache.get(raw)
+                    if transformed is None:
+                        transformed = cjk_bigrams(raw)
+                        if len(cache) < 128:
+                            cache[raw] = transformed
+                    else:
+                        saw_hit = True
+                    if attempts >= 256 and not saw_hit:
+                        cache = None
+                else:
+                    transformed = cjk_bigrams(raw)
+                yield rowid, transformed
+
+        sql_rows = rows if all(isinstance(part, str) for _, part in rows) else sql_iter()
         self.conn.execute("SAVEPOINT autofind_pending_fts")
         try:
             self.conn.executemany(
