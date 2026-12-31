@@ -457,7 +457,8 @@ function syncWatchDot() {
 }
 
 async function loadWatchState() {
-  const revision = watchRevision;
+  const revision = beginWatchRead();
+  if (revision === null) return;
   try {
     const watch = await api("/api/watch");
     acceptWatchState(watch, revision);
@@ -738,9 +739,9 @@ async function changeAutostart(wanted, onError) {
 syncAutostartControls();
 
 async function loadSettings() {
-  const revision = watchRevision;
+  const revision = beginWatchRead();
   const [watch, , privacy] = await Promise.all([
-    api("/api/watch").catch(() => null),
+    revision === null ? null : api("/api/watch").catch(() => null),
     refreshAutostart(),
     api("/api/privacy").catch(() => null),
   ]);
@@ -762,10 +763,16 @@ async function loadSettings() {
 }
 
 let watchBusy = false;
+let watchKnown = false;
 let watchRevision = 0;
+
+function beginWatchRead() {
+  return watchBusy ? null : ++watchRevision;
+}
 
 function acceptWatchState(watch, revision) {
   if (!watch || watchBusy || revision !== watchRevision) return;
+  watchKnown = true;
   prefs.watch = Boolean(watch.running);
   if (typeof watch.idle_only === "boolean" && watch.running) prefs.idle = watch.idle_only;
   if (watch.roots && watch.roots.length) prefs.roots = watch.roots;
@@ -780,14 +787,14 @@ function syncWatchControls() {
     const node = $(id);
     if (node) {
       node.checked = value;
-      node.disabled = watchBusy;
+      node.disabled = watchBusy || !watchKnown;
     }
   }
   syncWatchDot();
 }
 
 function changeWatchSetting(field, wanted) {
-  if (watchBusy) {
+  if (watchBusy || !watchKnown) {
     syncWatchControls();
     return;
   }
@@ -824,6 +831,8 @@ async function applyWatch(previous) {
     syncWatchControls();
   }
 }
+
+syncWatchControls();
 
 async function applyPrivacy() {
   try {

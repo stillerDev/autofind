@@ -18,7 +18,7 @@ function fixture(){
     $:get,prefs:{},custom:{},document:{documentElement:{dataset:{theme:"dark"}}},watchRevision:0,
     api:url=>{if(url!=="/api/autostart")return Promise.resolve({});const p=deferred();gets.push(p);return p.promise;},
     postJSON:(_url,payload)=>{const p=deferred();posts.push({payload,p});return p.promise;},
-    acceptWatchState(){},syncToggle:(id,value)=>get(id).checked=value,
+    beginWatchRead:()=>0,acceptWatchState(){},syncToggle:(id,value)=>get(id).checked=value,
     screenNote(){},setupNote(){},esc:String,t:key=>key,
     hideScreens(){},closeHover(){},closeDetails(){},syncThemeControls(){},syncMenuStyle(){},syncSetup(){},refreshToggleHotkey(){}
   });

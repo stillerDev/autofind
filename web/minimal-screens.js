@@ -473,9 +473,9 @@ async function syncScreenSettings() {
   screenState.rootsDirty = screenState.exclusionsDirty = false;
   $("scr-roots").querySelectorAll("input[data-root]").forEach((box) => { box.disabled = true; });
   $("scr-exclusions").disabled = true;
-  const revision = watchRevision;
+  const revision = beginWatchRead();
   const [watch, , privacy] = await Promise.all([
-    api("/api/watch").catch(() => null),
+    revision === null ? null : api("/api/watch").catch(() => null),
     refreshAutostart(),
     api("/api/privacy").catch(() => null),
   ]);
