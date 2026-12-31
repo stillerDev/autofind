@@ -17,6 +17,10 @@ import re
 # ASCII and CJK sentence stops: the same boundary rule has to split Chinese and
 # Japanese prose (。！？；：) as well as English/Russian (.!?…;:).
 SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?…;:。！？；：])\s+|\n{2,}")
+# Consume one leading candidate so the regex engine can skip non-delimiter
+# characters in C instead of testing a zero-width lookbehind at every offset.
+# We restore the original punctuation boundary when constructing each span.
+_SENTENCE_RUN = re.compile(r"[.!?…;:。！？；：\n](?:(?<!\n)\s+|(?<=\n)\n+)")
 
 # Both entry points used to repeat the same two literals and could drift apart.
 CHUNK_CHARS = 1200
@@ -88,8 +92,11 @@ def _sentence_spans(text: str) -> list[tuple[int, int]]:
     """Sentences as spans, trimmed the way `str.strip()` trimmed them before."""
     spans: list[tuple[int, int]] = []
     position = 0
-    for match in SENTENCE_BOUNDARY.finditer(text):
-        _append_trimmed(spans, text, position, match.start())
+    for match in _SENTENCE_RUN.finditer(text):
+        start = match.start()
+        if text[start] != "\n":
+            start += 1
+        _append_trimmed(spans, text, position, start)
         position = match.end()
     _append_trimmed(spans, text, position, len(text))
     return spans
