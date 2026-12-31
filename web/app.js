@@ -2295,6 +2295,17 @@ async function loadNoteInto(fileId) {
   const area = $("note-input");
   const initial = area?.value;
   try {
+    // Reopening a preview can overlap a note Save from its previous view.
+    // Wait for that file's queued writes before reading back persisted text.
+    const writes = state.noteWrites;
+    let pending = writes?.get(Number(fileId));
+    while (pending) {
+      await pending.catch(() => {});
+      if (seq !== state.previewSeq || Number(fileId) !== state.previewId) return;
+      const next = writes.get(Number(fileId));
+      if (next === pending) break;
+      pending = next;
+    }
     const data = await api(`/api/notes?ids=${fileId}`);
     if (seq !== state.previewSeq || Number(fileId) !== state.previewId) return;
     const map = data.notes || {};

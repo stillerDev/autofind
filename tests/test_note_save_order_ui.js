@@ -6,8 +6,9 @@ const source=fs.readFileSync(path.join(__dirname,"..","web","app.js"),"utf8");
 function fixture(){
   const area={value:"first"},requests=[],notes={},toasts=[];
   const ctx=vm.createContext({
-    state:{previewSeq:1,previewId:1},$:()=>area,ui:String,toast:n=>toasts.push(n),
+    state:{previewSeq:1,previewId:1},$:id=>id==="note-input"?area:{querySelector:()=>({})},ui:String,toast:n=>toasts.push(n),
     api(_,opts){
+      if(!opts)return Promise.resolve({notes:{...notes}});
       const body=JSON.parse(opts.body);
       let resolve,reject;
       const p=new Promise((ok,fail)=>{resolve=ok;reject=fail;});
@@ -15,7 +16,7 @@ function fixture(){
       return p;
     }
   });
-  const a=source.indexOf("async function saveNote(");
+  const a=source.indexOf("async function loadNoteInto(");
   vm.runInContext(source.slice(a,source.indexOf("/* --------------------------------",a)),ctx);
   return {ctx,area,requests,notes,toasts};
 }
@@ -50,4 +51,26 @@ test("failed note write does not block the next captured draft; different files 
   assert.deepEqual(started,[1,2]);
   assert.equal(f.notes[1],"second");
   assert.equal(f.notes[2],"other file");
+});
+
+test("reopening a file while its note save is pending loads the confirmed latest text",async()=>{
+  const f=fixture(),save=vm.runInContext("saveNote(1)",f.ctx);
+  f.ctx.state.previewSeq++;
+  f.area.value="";
+  const reload=vm.runInContext("loadNoteInto(1)",f.ctx);
+  // Let any old immediate GET paint before the pending server write.
+  await Promise.resolve();
+  f.requests[0].resolve();
+  await Promise.all([save,reload]);
+  assert.equal(f.area.value,"first");
+});
+test("a reopened note still loads persisted content when its prior save fails",async()=>{
+  const f=fixture();f.notes[1]="previous";
+  const save=vm.runInContext("saveNote(1)",f.ctx);
+  f.ctx.state.previewSeq++;
+  f.area.value="";
+  const reload=vm.runInContext("loadNoteInto(1)",f.ctx);
+  f.requests[0].reject(new Error("not saved"));
+  await Promise.all([save,reload]);
+  assert.equal(f.area.value,"previous");
 });
