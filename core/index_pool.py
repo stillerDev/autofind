@@ -273,7 +273,7 @@ def _open_pool(
         return ProcessPoolExecutor(
             max_workers=count, mp_context=context,
             initializer=_worker_init,
-            initargs=(config, low_priority, embedder_preference),
+            initargs=(config, low_priority, embedder_preference, True),
         )
     except Exception as exc:
         if stats is not None:

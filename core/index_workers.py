@@ -33,7 +33,8 @@ def lower_priority() -> None:
 
 
 def worker_init(
-    config: IndexConfig, low_priority: bool = False, embedder_preference: str = "auto"
+    config: IndexConfig, low_priority: bool = False, embedder_preference: str = "auto",
+    persistent_image_reader: bool = False,
 ) -> None:
     global _WORKER_CONFIG, _WORKER_EMBEDDER
     global _WORKER_EMBEDDER_MODEL_DIR, _WORKER_EMBEDDER_PREFERENCE
@@ -47,6 +48,10 @@ def worker_init(
     _WORKER_EMBEDDER_PREFERENCE = embedder_preference
     _WORKER_EMBEDDER_MODEL_DIR = model_dir
     reset_fallbacks()
+    if persistent_image_reader:
+        from .index_image_dedupe import configure_worker_twin_reader
+
+        configure_worker_twin_reader(config.db_path)
     # Runs in the child, so this lowers the extractor and nothing else.
     if low_priority:
         lower_priority()

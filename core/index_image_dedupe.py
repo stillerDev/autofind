@@ -2,27 +2,112 @@
 
 from __future__ import annotations
 
+import os
+import sqlite3
+import threading
+from contextlib import suppress
 from pathlib import Path
+
+
+class _WorkerTwinReader:
+    """One read-only connection in a short-lived process-pool worker."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.thread_id = threading.get_ident()
+        self.conn: sqlite3.Connection | None = None
+        self.identity: tuple[int, int] | None = None
+
+    def close(self) -> None:
+        if self.conn is not None:
+            with suppress(sqlite3.Error):
+                self.conn.close()
+        self.conn = None
+        self.identity = None
+
+    def _identity(self) -> tuple[int, int] | None:
+        try:
+            stamp = self.path.stat()
+            return (int(stamp.st_dev), int(stamp.st_ino)) if stamp.st_ino else None
+        except OSError:
+            return None
+
+    def get(self, path: Path) -> sqlite3.Connection | None:
+        if threading.get_ident() != self.thread_id or Path(path) != self.path:
+            return None
+        identity = self._identity()
+        if identity is None or identity != self.identity:
+            self.close()
+        if identity is None:
+            return None
+        if self.conn is None:
+            try:
+                self.conn = _open_reader(path)
+                # A narrow lookup reads a handful of index pages. Do not retain
+                # SQLite's default multi-megabyte cache in each image worker.
+                self.conn.execute("PRAGMA cache_size=-128").close()
+                if self._identity() != identity:
+                    self.close()
+                    return None
+                self.identity = identity
+            except (OSError, sqlite3.Error):
+                self.close()
+                return None
+        return self.conn
+
+    def current(self) -> bool:
+        return self.identity is not None and self._identity() == self.identity
+
+
+_WORKER_READER: _WorkerTwinReader | None = None
+
+
+def configure_worker_twin_reader(path: Path) -> None:
+    """Called exclusively by the process-pool initializer; never the GUI or thread pool."""
+    global _WORKER_READER
+    if _WORKER_READER is not None:
+        _WORKER_READER.close()
+        _WORKER_READER = None
+    # The low-memory/diagnostic profile can keep one-shot readers.
+    if os.environ.get("AUTOFIND_DISABLE_TWIN_REUSE") == "1":
+        return
+    from multiprocessing.util import Finalize
+
+    _WORKER_READER = _WorkerTwinReader(path)
+    Finalize(None, _WORKER_READER.close, exitpriority=10)
+
+
+def _open_reader(db_path: Path) -> sqlite3.Connection:
+    uri = f"file:{Path(db_path).as_posix()}?mode=ro"
+    return sqlite3.connect(uri, uri=True, timeout=2, isolation_level=None)
 
 
 def find_twin_image(db_path: Path, digest: str | bytes, phash: int, *, exact_only: bool = False) -> str | None:
     """Find an image matching the digest first, then the perceptual hash.
 
-    Workers open their own short-lived read-only connection; they never share
-    or write through the parent process's Store connection.
+    The worker never shares or writes through the parent Store. Process-pool
+    workers may reuse one bounded read-only connection; all other callers use
+    a short-lived connection. Every cursor closes before returning, so there
+    is no retained read transaction or stale committed snapshot.
     """
-    import sqlite3
-
+    reader = _WORKER_READER
     try:
-        uri = f"file:{Path(db_path).as_posix()}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=2)
+        conn = reader.get(db_path) if reader is not None else None
+    except Exception:
+        conn = None
+    owned = conn is None
+    try:
+        if conn is None:
+            conn = _open_reader(db_path)
     except Exception:
         return None
+    cursor = None
+    failed = False
     try:
         if exact_only:
-            row = conn.execute("SELECT path FROM images WHERE sha256 = ? ORDER BY id LIMIT 1", (digest,)).fetchone()
+            cursor = conn.execute("SELECT path FROM images WHERE sha256 = ? ORDER BY id LIMIT 1", (digest,))
         else:
-            row = conn.execute(
+            cursor = conn.execute(
                 # One snapshot: exact digest takes precedence, then the
                 # earliest perceptual match. Both are bounded index seeks;
                 # the OR + CASE sorter visited the entire collision group.
@@ -30,12 +115,26 @@ def find_twin_image(db_path: Path, digest: str | bytes, phash: int, *, exact_onl
                 "(SELECT path FROM images WHERE sha256=? ORDER BY id LIMIT 1),"
                 "(SELECT path FROM images WHERE phash=? ORDER BY id LIMIT 1))",
                 (digest, int(phash)),
-            ).fetchone()
+            )
+        row = cursor.fetchone()
+        # A restore/replacement racing this lookup must never return a match
+        # from a detached file. Treat it as a miss and retire the connection.
+        if not owned and reader is not None and not reader.current():
+            failed = True
+            return None
         return str(row[0]) if row and row[0] is not None else None
     except Exception:
+        failed = True
         return None
     finally:
-        conn.close()
+        if cursor is not None:
+            with suppress(sqlite3.Error):
+                cursor.close()
+        if owned:
+            with suppress(sqlite3.Error):
+                conn.close()
+        elif failed and reader is not None:
+            reader.close()
 
 
 def same_pixels(first: str, second: str) -> bool:
