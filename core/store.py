@@ -1749,6 +1749,7 @@ class Store:
         fresh: bool = False,
         *, doc_date: str | object | None = _DOC_DATE_UNKNOWN,
         reference_prepared: bool = False,
+        retain_identical_text: bool = False,
     ) -> int:
         """Write one document: its text once, its chunk spans, its vector.
 
@@ -1763,6 +1764,8 @@ class Store:
         omitting doc_date leaves it unknown for compatibility backfill.
         `reference_prepared` is only for the paired fresh insert within the
         same savepoint, where the packed digest and date receipt were set.
+        `retain_identical_text` is only for ordinary prepared updates; force
+        reindex and sealed indexes preserve their existing rewrite behavior.
         """
         if isinstance(spans, np.ndarray):
             # Older callers pass the vector matrix as the third positional
@@ -1785,7 +1788,15 @@ class Store:
         if spans is None:
             spans = chunk_spans(document)
         if not fresh:
-            self._drop_chunks_of(file_id)
+            # Raw bytes can change (e.g. CRLF/LF) while normalized content
+            # still hashes to the same packed document. Keep that existing
+            # blob across the atomic replacement; chunks, vectors, receipts
+            # and metadata are rebuilt normally. The normal INSERT below
+            # also repairs a missing blob. Explicit/legacy and sealed writes
+            # retain their original repack/re-encryption semantics.
+            retained = packed[0] if (retain_identical_text and packed is not None
+                                     and document and spans and not self.sealed) else None
+            self._drop_chunks_of(file_id, retain_hash=retained)
         _set_meta(self.conn, "bm25_content_revision", str(time.time_ns()))
         if not document or not spans:
             self._set_text_reference(file_id, None, doc_date)
@@ -1852,7 +1863,7 @@ class Store:
         self._invalidate_vectors()
         return len(chunk_ids)
 
-    def _drop_chunks_of(self, file_id: int) -> None:
+    def _drop_chunks_of(self, file_id: int, *, retain_hash: bytes | None = None) -> None:
         file_id = int(file_id)
         row = self.conn.execute(
             "SELECT text_hash FROM files WHERE id = ?", (file_id,)
@@ -1903,7 +1914,7 @@ class Store:
                 )
             self.conn.execute("DELETE FROM chunks WHERE file_id = ?", (file_id,))
         self.conn.execute("DELETE FROM file_vectors WHERE file_id = ?", (file_id,))
-        if old_hash:
+        if old_hash and old_hash != retain_hash:
             still = self.conn.execute(
                 "SELECT 1 FROM files WHERE text_hash = ? AND id <> ? LIMIT 1",
                 (old_hash, file_id),

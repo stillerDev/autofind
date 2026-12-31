@@ -165,6 +165,7 @@ def _store_prepared(
     stats.chunks += store.replace_chunks(
         file_id, chunks, spans, vector, packed, fresh=actually_fresh,
         reference_prepared=actually_fresh and reference is not None,
+        retain_identical_text=not force and entry.kind == "text",
         **date_kwargs,
     )
     if not actually_fresh and "doc_date" not in prepared:
