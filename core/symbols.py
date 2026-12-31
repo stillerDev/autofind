@@ -103,6 +103,25 @@ LANGUAGES: dict[str, list[tuple[str, re.Pattern[str]]]] = {
     "sql": SQL,
 }
 
+# Necessary lexical prefixes of the built-in anchored definitions. Skip
+# regex work on ordinary source lines, while keeping matching/ordering exactly
+# as before. If a caller extends a language's pattern table, disable its guard.
+_PREFIX_GUARDS: dict[str, tuple[str, ...]] = {
+    "python": ("class", "def", "async"),
+    "go": ("type", "func"),
+    "ruby": ("class", "module", "def"),
+    "rust": ("pub", "struct", "enum", "unsafe", "trait", "const", "async",
+             "extern", "fn", "type", "impl", "macro_rules!"),
+    "php": ("abstract", "final", "class", "interface", "trait", "enum",
+            "public", "private", "protected", "static", "function"),
+    "sql": ("c", "C"),  # create, with the original case-insensitive regex
+    "js": ("export", "default", "abstract", "class", "interface", "const",
+           "enum", "type", "async", "function", "let", "var"),
+}
+_ORIGINAL_PATTERNS = {name: tuple(patterns) for name, patterns in LANGUAGES.items()}
+_JVM_CLASS_WORD = re.compile(r"class|interface|enum|record|object")
+
+
 EXTENSIONS: dict[str, str] = {
     ".py": "python", ".pyi": "python",
     ".js": "js", ".mjs": "js", ".cjs": "js", ".jsx": "js",
@@ -182,6 +201,10 @@ def extract(text: str, language: str, limit: int = MAX_SYMBOLS) -> list[Symbol]:
     if not patterns or not text:
         return []
     found: list[Symbol] = []
+    guarded = tuple(patterns) == _ORIGINAL_PATTERNS.get(language)
+    prefixes = _PREFIX_GUARDS.get(language) if guarded else None
+    shell_guard = guarded and language == "shell"
+    jvm_guard = guarded and language == "jvm"
     lines: Iterable[str] = (
         text.splitlines() if len(text) < _SOURCE_STREAM_THRESHOLD
         else _bounded_source_lines(text)
@@ -189,6 +212,16 @@ def extract(text: str, language: str, limit: int = MAX_SYMBOLS) -> list[Symbol]:
     for number, line in enumerate(lines, start=1):
         stripped = line.strip()
         if not stripped or stripped.startswith(("#", "//", "*", "/*")):
+            continue
+        if prefixes is not None and not stripped.startswith(prefixes):
+            # JS methods are the sole prefix-free pattern in these families:
+            # they require two leading whitespace characters, '(' and '{'.
+            if (language != "js" or len(line) < 2 or not line[:2].isspace()
+                    or "(" not in stripped or "{" not in stripped):
+                continue
+        if shell_guard and ("()" not in stripped or "{" not in stripped):
+            continue
+        if jvm_guard and "(" not in stripped and _JVM_CLASS_WORD.search(stripped) is None:
             continue
         for kind, pattern in patterns:
             match = pattern.match(line)
