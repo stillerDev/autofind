@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+import base64
+import random
+from email import message_from_bytes, policy
+from email.message import EmailMessage
+
+import pytest
+
+from core.extract import email as extract
+
+
+@pytest.mark.parametrize("encoding", [None, "utf-8", "utf-8-sig", "ASCII", "cp1251", "latin-1"])
+def test_plain_prefix_validates_full_encoding_ladder(encoding, monkeypatch):
+    monkeypatch.setattr(extract, "_MBOX_READ_BYTES", 7)
+    payloads = [
+        b" \t\r\n" * 50,
+        b" " * 41 + b"start" + b" " * 95 + b"finish\n\t ",
+        b"\xef\xbb\xbf" + (" \u041f\u0440\u0438\u0432\u0435\u0442 \u6c49\u5b57 \U0001f600\u00a0" * 20).encode(),
+        b"ascii " * 101 + b"\xe2\x82",  # invalid final UTF-8 code point
+        b"\xc3\xa9" * 41 + b"\xff\x98",  # UTF-8 and CP1251 both fail at tail
+        b"\t" * 20 + b"hello\tworld" + b"\r\n" * 90,
+    ]
+    rng = random.Random(2027)
+    for _ in range(100):
+        payloads.append(rng.randbytes(rng.randrange(1, 150)))
+    for raw in payloads:
+        expected = extract._decode_bytes(raw, encoding).strip()
+        for limit in (1, 7, 11, 33, 1000):
+            assert extract._decode_plain_prefix(raw, encoding, limit) == expected[:limit]
+
+
+def _plain_part(raw: bytes, charset: str = "utf-8"):
+    header = (
+        f"MIME-Version: 1.0\r\nContent-Type: text/plain; charset={charset}\r\n"
+        "Content-Transfer-Encoding: base64\r\n\r\n"
+    ).encode("ascii")
+    return message_from_bytes(header + base64.encodebytes(raw), policy=policy.default)
+
+
+def test_plain_prefix_body_join_preserves_whitespace_and_mime_order(monkeypatch):
+    root = EmailMessage(policy=policy.default)
+    root.make_mixed()
+    root.add_attachment(b"attachment\n", maintype="text", subtype="plain", filename="log.txt")
+    root.attach(_plain_part(b" " * 300))  # whitespace-only must not end the body early
+    root.attach(_plain_part(b"  alpha " + b" " * 200 + b"end"))
+    tail = EmailMessage(policy=policy.default)
+    tail.set_content("must not appear before cap", subtype="html")
+    root.attach(tail)
+    # The retained prefix must keep whitespace that would be internal in the
+    # full body (stripping the shortened prefix would change the result).
+    monkeypatch.setattr(extract, "_PLAIN_PREFIX_MIN_BYTES", 10**9)
+    expected = extract._body(root, 70)
+    monkeypatch.setattr(extract, "_PLAIN_PREFIX_MIN_BYTES", 1)
+    assert extract._body(root, 70) == expected
+    assert expected.endswith(" ")
+    assert expected.startswith("attachment\n\n\nalpha")
+
+
+def test_plain_prefix_unknown_and_stateful_charsets_use_legacy(monkeypatch):
+    monkeypatch.setattr(extract, "_PLAIN_PREFIX_MIN_BYTES", 1)
+    for charset, raw in (
+        ("utf-16", (" \u041e\u0442\u0447\u0435\u0442 " * 100).encode("utf-16")),
+        ("nonexistent-charset", b" hello " * 100),
+        ("koi8-r", (" \u041e\u0442\u0447\u0435\u0442 " * 100).encode("koi8-r")),
+    ):
+        assert extract._decode_plain_prefix(raw, charset, 100) is None
+        msg = _plain_part(raw, charset)
+        assert extract._body(msg, 100) == extract._decode_bytes(raw, charset).strip()[:100]
+
+
+def test_plain_prefix_actual_large_eml_and_short_control(tmp_path, monkeypatch):
+    raw = b" report " * 400_000 + b"\xc3\xa9\xff\x98\n"
+    path = tmp_path / "large.eml"
+    msg = _plain_part(raw)
+    msg["Subject"] = "Synthetic archive"
+    path.write_bytes(msg.as_bytes(policy=policy.SMTP))
+    with monkeypatch.context() as legacy:
+        legacy.setattr(extract, "_PLAIN_PREFIX_MIN_BYTES", 2**63)
+        expected = extract.extract_eml(path)
+    assert extract.extract_eml(path) == expected
+    small = _plain_part(b" a small message \t")
+    monkeypatch.setattr(extract, "_decode_plain_prefix", lambda *_: pytest.fail("small body took bounded path"))
+    assert extract._body(small, extract.MAX_BODY_BYTES) == "a small message"

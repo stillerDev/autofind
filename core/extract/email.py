@@ -7,6 +7,7 @@ reduced to the text a human would read.
 
 from __future__ import annotations
 
+import codecs
 import email
 import email.policy
 import html
@@ -21,6 +22,8 @@ from typing import cast
 MAX_MESSAGES = 200
 MAX_BODY_BYTES = 500_000
 _MBOX_READ_BYTES = 65536
+_PLAIN_PREFIX_MIN_BYTES = 2 * 1024 * 1024
+_PREFIX_ENCODINGS = {"ascii", "utf-8", "utf-8-sig", "cp1251", "iso8859-1"}
 
 _TAG = re.compile(r"<[^>]+>")
 _STYLE = re.compile(r"(?is)<(script|style)\b.*?</\1>")
@@ -60,6 +63,46 @@ def _decode_bytes(data: bytes, charset: str | None) -> str:
     return data.decode("utf-8", "replace")
 
 
+def _decode_plain_prefix(data: bytes, charset: str | None, budget: int) -> str | None:
+    """Strictly decode the same charset ladder, retaining only a stripped prefix.
+
+    We still validate every byte: a malformed UTF-8 suffix can change the
+    encoding selected for the entire body. Return None for other codecs so
+    their exact existing whole-stream semantics remain untouched.
+    """
+    if charset:
+        try:
+            if codecs.lookup(charset).name not in _PREFIX_ENCODINGS:
+                return None
+        except LookupError:
+            return None
+    encodings = ([charset] if charset else []) + ["utf-8", "cp1251", "latin-1"]
+    for encoding in encodings:
+        decoder = codecs.getincrementaldecoder(encoding)(errors="strict")
+        prefix: list[str] = []
+        kept = total = trailing = 0
+
+        try:
+            for start in range(0, len(data), _MBOX_READ_BYTES):
+                end = min(start + _MBOX_READ_BYTES, len(data))
+                text = decoder.decode(data[start:end], final=end == len(data))
+                if not total:
+                    text = text.lstrip()
+                if not text:
+                    continue
+                total += len(text)
+                trimmed = text.rstrip()
+                trailing = len(text) - len(trimmed) if trimmed else trailing + len(text)
+                if kept < budget:
+                    piece = text[:budget - kept]
+                    prefix.append(piece)
+                    kept += len(piece)
+        except UnicodeDecodeError:
+            continue
+        return "".join(prefix)[:total - trailing]
+    return None
+
+
 def _body(message: Message, budget: int) -> str:
     parts: list[str] = []
     for part in message.walk():
@@ -84,6 +127,18 @@ def _body(message: Message, budget: int) -> str:
         raw = part.get_payload(decode=True)
         if raw:
             charset = part.get_content_charset()
+            content = None
+            if (ctype == "text/plain" and budget > 0
+                    and len(raw) >= max(_PLAIN_PREFIX_MIN_BYTES, budget * 2)):
+                content = _decode_plain_prefix(cast(bytes, raw), charset, budget)
+                if content is not None:
+                    # Even if the source is much longer, a full prefix reaches
+                    # the same body cap. An empty prefix is a whitespace-only body.
+                    if content:
+                        parts.append(content)
+                    if sum(len(item) for item in parts) >= budget:
+                        break
+                    continue
             content = _decode_bytes(cast(bytes, raw), charset)
         else:
             try:
