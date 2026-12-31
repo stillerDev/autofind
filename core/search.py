@@ -1436,14 +1436,14 @@ def _supplement_exact_content(
             return hits, facets
         clauses = []
         params = []
-        for field, interval in (("size", parsed.size), ("mtime", parsed.modified)):
+        for column, interval in (("size", parsed.size), ("mtime", parsed.modified)):
             if interval is None:
                 continue
             if interval.low is not None:
-                clauses.append(f"f.{field} >= ?")
+                clauses.append(f"f.{column} >= ?")
                 params.append(interval.low)
             if interval.high is not None:
-                clauses.append(f"f.{field} <= ?")
+                clauses.append(f"f.{column} <= ?")
                 params.append(interval.high)
         if not clauses:
             return hits, facets
