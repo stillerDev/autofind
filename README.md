@@ -1,15 +1,23 @@
 **English** | [Русский](README.ru.md)
 
-# AutoFind / AutoFind
+# AutoFind
 
-Local search over your files and screenshots. One SQLite file, no account, and no
-network traffic unless you yourself run a download or update command.
+**Local hybrid search for files, documents, screenshots and code.**
 
-The window is branded **AutoFind** — the folder the project lives in. The Python
-package, the CLI and the data directory are still `autofind`; renaming those would
-break every path in the docs for no functional gain.
+Find files by name, content, meaning or text in an image, from a Windows desktop window, the command line or an MCP client. The index lives on your computer; no account or cloud search service is required. Model downloads and updates are explicit network operations.
 
+[Download releases](https://github.com/stillerDev/autofind/releases) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Architecture decisions](docs/decisions.md)
 
+> Current main: AutoFind Turbo Design, source version 1.0.2. The latest source tree is not necessarily the latest packaged release.
+
+## Highlights
+
+- Hybrid retrieval: fuzzy filename matching, BM25 over content and compact file vectors.
+- Dark responsive catalog: real thumbnails, transparent PNGs, recent files and hover Quick Look.
+- Local AI access: MCP via stdio/HTTP, optional E5 and CLIP, OCR and visual similarity.
+- Incremental indexing: bounded task queues, cancellation and checkpoints, content-hash deduplication and fewer redundant SQLite/WAL writes.
+- Private by design: local storage, configurable exclusions, encryption at rest and optional passphrase vault.
+- Native acceleration: optional Rust fuzzy/hash kernels, a Rust character-mask extension and C text reader; Python fallbacks remain available.
 
 ## What you get
 
@@ -24,11 +32,19 @@ One index, one loopback HTTP server (`127.0.0.1:8765`) and two interfaces:
   wallpaper editor and a seven-tab side panel.
 
 
-### Latest changes
+### What's new in Turbo Design
 
-- Dark compact file catalog with responsive thumbnail cards and hover Quick Look. PNG previews preserve transparency; unsupported or protected files show metadata instead of exposing content.
-- Optional [Kensaku comparison](docs/compare-mode.md) is in Settings and appears only when a local installation is detected.
-- Native Rust search and hashing accelerators, bounded indexing, transactional cache generations, profile-owned server lifecycle and reduced redundant index writes. Experimental performance profiles remain opt-in.
+| Area | Current behavior |
+|---|---|
+| Catalog | Dark minimal interface with responsive inset-corner tiles and actual image previews. |
+| Quick Look | Hover a file to see image or indexed text. Unsupported, missing, locked or privacy-filtered files report the reason instead of leaking raw content. |
+| PNG | Alpha-preserving thumbnails (normally 320 px) and hover previews (up to 960 px). File identity checks and decode limits protect the raw fallback. |
+| Kensaku | Comparison has moved into Settings. Hidden if no verified installation is found; disabled if the CLI has no usable index. [How it works](docs/compare-mode.md). |
+| Search | Word order in quoted phrases, strict content/negative filters, scoped candidate retrieval, grouping and pagination safeguards. Evidence-first query plan is opt-in. |
+| Indexing | Bounded streaming pipeline, recovery checkpoints, prepared date receipts, no-op writer opening, optional generation batching and WAL checkpoint policy. |
+| Reliability | Profile-owned server lifecycle, cooperative cancellation, metadata preservation on recognised renames and authenticated vault/cache handling. |
+
+Experimental profiles are not unconditional speed or memory guarantees. Normal startup uses compatible defaults.
 
 | Area | State | What is inside |
 |---|---|---|
@@ -37,6 +53,7 @@ One index, one loopback HTTP server (`127.0.0.1:8765`) and two interfaces:
 | Archives | works | zip, tar, tgz, gz, bz2, xz: text members are listed and extracted (up to 400 entries, 2 MB each) |
 | Scanned PDFs | works | pages are rendered and go through the screenshot OCR chain; `[Scanned PDF: image only]` keeps the file indexed |
 | CSV/TSV | works | first 200 data rows as `column = "value"` plus a column summary |
+| Parquet | optional | bounded row extraction when `pyarrow` is installed |
 | Screenshots: OCR | works | two passes: Windows language packs and Tesseract first, RapidOCR and Indra when the first pass cannot read the image; 66 languages with all models on disk |
 | Screenshots: visual similarity | works | 228-dim layout/colour descriptor + perceptual-hash gate |
 | Search | works | fuzzy names + BM25 + file vectors, fused with RRF, then bonuses and penalties |
@@ -64,6 +81,13 @@ instead of pretending.
 ## Quick start
 
 Windows 10/11 and Python 3.11 or newer (the project is developed on 3.13).
+Use the [release page](https://github.com/stillerDev/autofind/releases) for packaged builds. To run the latest source:
+
+```powershell
+git clone https://github.com/stillerDev/autofind.git
+cd autofind
+python -m pip install -r requirements.txt
+```
 
 ```bat
 AutoFind.bat
@@ -90,7 +114,19 @@ window, tray, hotkey, database and debug choices through its environment;
 the launcher waits for it. The pywebview window gets the same window and hotkey
 settings directly.
 
-Optional build steps:
+### Turbo development profiles
+
+| Launcher | Use |
+|---|---|
+| `AutoFind.bat` | Regular application and normal profile. |
+| `AutoFind-Turbo-Design.cmd` | Balanced experimental profile: Rust fuzzy/hashing, scoped names, content recall and bounded query plan. |
+| `AutoFind-Turbo-Design-Max.cmd` | Additional experimental RAM filter, header slicing, weighted batches, generation clock/batching and connection-local WAL tuning. |
+
+Both Turbo scripts use port 18981, a separate `.qa-user-home` profile and no tray or global hotkey. Close one before opening the other. They do not reuse the normal index; compare quality, latency, memory and writes on the same corpus before choosing Max.
+
+### Building from source
+
+Use `python -m pip install .` with a Rust toolchain to install the Python package and its Rust extension. The native window needs Windows MSVC. Optional build steps:
 
 ```bat
 cd shell-app && cargo build --release    rem the native window (needs an MSVC Rust toolchain)
@@ -159,7 +195,7 @@ python -m core.cli stats
 
 ### Command reference
 
-48 subcommands. Global flags go before the subcommand: `--db PATH`,
+Main command families (run `autofind --help` for the current full list). Global flags go before the subcommand: `--db PATH`,
 `--vector-backend {pack,sqlite-vec,blob}`.
 
 | Command | What it does |
@@ -209,7 +245,7 @@ already contains a `key:value`, the intent compiler leaves it alone.
 | `from:anna` / `subject:отчёт` | mail sender / subject |
 | `tag:работа` / `collection:"name"` | a user tag / a collection |
 | `-node_modules` | exclude a path fragment and any file whose text contains it; `-key:value` negates a filter |
-| `"exact phrase"` | every word must be present (prefix match; word order is not enforced) |
+| `"exact phrase"` | words must occur in order (word-prefix matching) |
 | `mode:exhaustive` | every match across the whole index, free text included, unranked — the widest pool instead of the top-k |
 | `sort:newest` | `newest`, `oldest`, `largest`, `name`, `best` |
 
@@ -341,7 +377,9 @@ file twelve folders deep cannot win on path shape alone. Results are **per file*
 not per chunk: a document matching three times is one row with its best snippet.
 The vector channel weighs 0.3 with the lexical embedder and 1.0 with a semantic one.
 
-**Storage.** One SQLite file in WAL mode, schema v12. `dirs` + `file_rows` with
+**Architecture and durability.** The server owns its profile lock and admitted requests until work drains. The index pipeline separates scanning, extraction, preparation and transactional persistence; a bounded heavy-task queue avoids collecting every pending document in memory. Document-date receipts and unchanged-content identity checks eliminate redundant work. A scoped query can apply metadata constraints before lexical/vector retrieval; cache-generation and batching options preserve transactional visibility and are off by default. See [architecture decisions](docs/decisions.md) and [roadmap](ROADMAP.md).
+
+**Storage.** One SQLite database in WAL mode, schema v12. `dirs` + `file_rows` with
 a `files` view over them; `file_texts` (the text of a document stored once per
 content hash, zlib-compressed); `chunks` and the FTS5 table `chunks_fts`;
 `file_vectors`; `images`; `usage`, `recent_searches`, `meta`; and the personal
@@ -372,17 +410,15 @@ file deleted while the app was closed would stay searchable forever.
 
 ## The app
 
-Two window hosts share the same HTML and the same server. The server runs in the
-same process on loopback: one process, one index, one vector cache.
+Two window hosts share the same local HTML and loopback API. The Rust shell starts or reuses the backend; the Python fallback can host the server itself. One active backend owns a profile and its index.
 
 **Native shell** (`shell-app/src/main.rs`, Rust + tao + wry + WebView2). A
 frameless 920×720 window (minimum 720×560) that loads `/minimal.html`. If the port
 is not answering yet, the shell starts the backend itself —
-`python -m core.cli serve --no-browser --port N`, or `AutoFind.exe serve …` in the
+`python -m core.server_cli serve --no-browser --port N`, or `AutoFind.exe serve …` in the
 frozen build — and waits up to 15 seconds for it. A tray icon with a menu (open,
 minimize, quit) unless `--no-tray`; ✕ and Alt+F4 hide the window to the tray and
-show a small "still in the tray" card. Four global hotkeys — show/hide is
-configurable, the other three are fixed:
+show a small "still in the tray" card. Four global hotkeys can be configured in Settings; registration conflicts are reported. Defaults:
 
 | Hotkey | Action |
 |---|---|
@@ -438,7 +474,7 @@ selected result.
 
 ## The interface
 
-Two things about the classic layout are decisions rather than taste.
+The minimal catalog uses dark cards, responsive columns, actual thumbnails and hover previews. The gear opens Settings; Kensaku comparison is listed there only after a verified local installation is detected. The classic layout retains richer filters, the personal layer and detailed panels.
 
 **The index is a drawer, not a column.** It opens over the results from one
 button in the header, with a scrim that is also a close button, and closing it
@@ -450,16 +486,7 @@ there — counts, roots, watch state, privacy, encryption, search, keys, appeara
 `prefers-reduced-motion` turns the cascade off. The duplicates report is memoised
 per index stamp, so reopening it is instant.
 
-**Three languages, every word a key.** `web/i18n.js` holds three dictionaries —
-English, Russian, Chinese — 767 keys each; the markup carries `data-i18n`
-attributes and anything drawn by `app.js` goes through `t()`. On first start the
-interface follows the system language (`en`, `ru` or `zh`); the choice is
-remembered in `localStorage` as `autofind.lang`. English and Russian are complete
-in both interfaces; Chinese is complete in the minimal menu and covers the main
-520 keys of the classic interface, with about sixty service strings (tooltips,
-settings sections, badges) still in English. `tests/test_i18n.py` fails the build
-if a key exists in one dictionary and not the others, or if a `data-i18n`
-attribute names a key that does not exist.
+**Three languages, shared translations.** `web/i18n.js` contains English, Russian and Chinese dictionaries. HTML uses `data-i18n`; the classic JavaScript is split into settings, filters, preview, search and user-data modules. The default language follows the system; `autofind.lang` remembers the selection. Translation tests check dictionary and markup consistency.
 
 Russian needs three plural forms and English two; the rule lives next to the
 strings. `3 snapshots` and `3 снимка` come from the same call.
@@ -470,11 +497,7 @@ otherwise from script. So the calendar is ours — rounded, grey, Monday-first,
 with today as a ring and the chosen day as a filled cell — and its month and
 weekday names come out of the same dictionary as everything else.
 
-The gear opens the same dialog in all languages: the wall picker at the top,
-the segmented switch between the classic and the minimal interface, and an About
-list that reports what this install actually is — files and chunks, the database
-size, how many languages the OCR can read here, which embedders are loaded, and
-the version.
+Settings exposes appearance, indexing, hotkeys, privacy, status and version information in both interfaces. The classic interface retains its wallpaper and theme controls; the minimal catalog uses the redesigned dark surfaces.
 
 ### The background is the theme
 
@@ -782,47 +805,32 @@ The three age gates are applied by the cleanup that runs at the start of every
 pass on, the privacy filter on, watcher interval 2 s and settle 1 s, worker count
 automatic.
 
-## Tests
+## Tests and development
 
 ```bash
-python -m unittest discover -s tests -t .
-npm test                       # the Node checks over the shipped HTML/JS
-npm run verify:browser         # opt-in browser checks: playwright-core + Edge + a running UI
+python -m pip install ".[dev]"
+python -m pytest -q tests
+python -m ruff check .
+python -m mypy
+npm ci
+npm test
+npm run verify:browser         # optional: playwright-core + Edge + a running UI
 ```
 
-936 test methods in 88 Python files and 11 Node test files. CI
-(`.github/workflows/tests.yml`) runs five jobs: ruff and a mypy ratchet on Ubuntu;
-the Python suite on Windows for 3.11, 3.12 and 3.13 with a 65% branch-coverage
-floor; the JS tests on Node 22; a clean `requirements.txt` install; and an Ubuntu
-smoke job that compiles the package and imports the core modules.
+GitHub Actions runs lint and type checking on Ubuntu, pytest on Windows (Python 3.11–3.13) with a 65% branch-coverage floor, Node UI tests, a clean dependency install and Ubuntu compile/import smoke. See [CI runs](https://github.com/stillerDev/autofind/actions). Native-only tests need the corresponding built extension; a skip is not a pass. Browser smoke checks should use an isolated profile.
+
+Reproducible search/quality and performance experiments are in `tools/`; benchmark results stay local. Add regression tests and verify actual behavior before promoting experimental optimizations.
 
 ## Known limitations
 
-The verified audit findings were fixed in this pass, including the token flow,
-CSP line endings, the native window, `index --prune`, the update asset search,
-index rules, query grammar, CLI commands, sealed-text counts, transaction
-rollback, and the tests that wrote to the real machine. What remains
-deliberately limited:
-
-- **Local processes may call the loopback API without a token.** The token gate
-  is a browser CSRF defence: it fires when browser headers are present. A
-  process running as the same user can read the index file directly, so an HTTP
-  token cannot add a security boundary there. A different Windows account is
-  not blocked by an HTTP token on a loopback socket either.
-- **Renames and the watcher.** A renamed or moved file is delete + insert, so
-  its pins, tags and notes are lost. A file saved less than a second before a
-  watcher pass may be dropped and re-added the same way.
-- **PST is best-effort.** Real `.pst` files (`!BDN`) are scanned for MAPI
-  property markers and nearby UTF-16/UTF-8 text; records crossing a block
-  boundary can be missed. The synthetic tagged fixture layout is fully read.
-- **Quoted phrase order.** A quoted phrase requires all its words but does not
-  require their order.
-- **Some tests still touch the real machine.** HTTP handlers can log failures
-  into `~/.autofind/autofind.log`, `/api/delete` tests use the real Recycle Bin,
-  and a few CLI tests load the real `vault.key`. The opt-in `verify_*.js`
-  scripts drive a running app and change its settings, now restoring them.
-- **A release with an empty public key disables signature pinning.** Only trust
-  release channels that ship a non-empty pinned key.
+- **Local trust boundary:** the browser session token is a CSRF defense, not authentication between Windows users. Processes running as the same user may access local index files. Use the passphrase vault and filesystem permissions as appropriate.
+- **Renames:** unchanged-content moves recognised by the indexer preserve identity, pins, notes and tags. Ambiguous copying/deletion or simultaneous content changes may be treated as new files.
+- **Retrieval:** quoted phrases enforce word order; ranked facets may be estimates. The default hashing embedder is lexical, not a trained semantic model. E5/CLIP and experimental query plans require explicit configuration.
+- **Previews:** only supported, accessible and verified files show content. Locked/privacy-filtered files cannot be read from disk as a fallback; unsupported formats may show metadata only.
+- **Scale:** RAM, p95 latency, index size and relevance depend on corpus, enabled features and hardware. Max is not automatically better.
+- **Portability:** Windows is the desktop target. Ubuntu compile/import smoke is not a native Linux/macOS desktop release.
+- **PST and optional extractors:** PST reading is best-effort; some extractors and OCR/semantic features require additional dependencies or models.
+- **Release signing:** trust only verified signed packages; an empty pinned public key disables signature pinning. Main is a source branch, not proof of a packaged release.
 
 ## License
 
