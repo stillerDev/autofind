@@ -25,7 +25,7 @@ from .index_native import native_reader as _native_reader
 from .index_results import FileResult
 from .index_workers import worker_embedder as _worker_embedder
 from .index_workers import worker_visual as _worker_visual
-from .ocr import OcrUnavailable, ocr_image
+from .ocr import OcrUnavailable, ocr_image, ocr_page
 from .scanner import sha256_file
 from .store import _pack_text
 from .symbols import extract_for
@@ -241,12 +241,23 @@ def _extract_image_job(entry, config: IndexConfig) -> dict:
     if config.ocr_enabled and not lifespan.on_battery():
         mark = time.perf_counter()
         try:
-            result = ocr_image(
-                entry.path, config.ocr_languages, config.ocr_engine,
-                cjk=config.ocr_cjk,
-                cjk_model=config.ocr_cjk_model,
-                cjk_keys=config.ocr_cjk_keys,
-            )
+            if os.environ.get("AUTOFIND_REUSE_OCR_IMAGE", "0") == "1":
+                # Image hashing, visual features and thumbnail already use
+                # this decoded frame. OCR's existing page entry preprocesses
+                # into independent pixels; avoid a second full file decode.
+                result = ocr_page(
+                    image, config.ocr_languages, config.ocr_engine,
+                    cjk=config.ocr_cjk,
+                    cjk_model=config.ocr_cjk_model,
+                    cjk_keys=config.ocr_cjk_keys,
+                )
+            else:
+                result = ocr_image(
+                    entry.path, config.ocr_languages, config.ocr_engine,
+                    cjk=config.ocr_cjk,
+                    cjk_model=config.ocr_cjk_model,
+                    cjk_keys=config.ocr_cjk_keys,
+                )
             ocr_text = result.text
             engine_name = result.engine
             import json as _json
