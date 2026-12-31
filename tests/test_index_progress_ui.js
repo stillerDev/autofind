@@ -20,6 +20,7 @@ function fixture(progress) {
     t: key=>key, dateLocale:()=> "en", fmtEta:()=>"", statusLabel: v=>v,
     finishOnboarding(){finished++;}, showScreen(name){screens.push(name);}, load(){refreshed++;}, loadStats(){stats++;}
   });
+  vm.runInContext(minimal.slice(minimal.indexOf("function rootPathKey("),minimal.indexOf("function renderRoots(")),ctx);
   vm.runInContext(minimal.slice(minimal.indexOf("let hideProgressTimer"),minimal.indexOf('$("launcher-start").addEventListener')),ctx);
   return {ctx,nodes, timers, starts:()=>starts, finished:()=>finished, refreshed:()=>refreshed, stats:()=>stats,screens};
 }

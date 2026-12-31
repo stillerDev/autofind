@@ -15,6 +15,7 @@ function fixture(){
     postJSON:(_url,payload)=>{const p=deferred();posts.push({payload,p});return p.promise;},
     startIndex:(_advance,roots)=>starts.push(Array.from(roots)),indexBusy:false
   });
+  vm.runInContext(source.slice(source.indexOf("function rootPathKey("),source.indexOf("function renderRoots(")),ctx);
   const a=source.indexOf("const setupState");
   vm.runInContext(source.slice(a,source.indexOf('$("setup-scan").addEventListener',a)),ctx);
   const b=source.indexOf("function addSetupFolder(");

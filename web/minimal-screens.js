@@ -395,9 +395,33 @@ function screenNote(message) {
   note.hidden = !message;
 }
 
+function rootPathKey(path) {
+  const text = String(path).trim();
+  // Windows drive/UNC aliases vary in case and separator; do not lower-case
+  // normal POSIX names, which can represent different folders.
+  if (/^[a-z]:[\\/]|^\\\\|^\/\/[^/]/i.test(text)) {
+    return "win:" + text.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  }
+  return "path:" + text.replace(/\/+$/, "");
+}
+
+function mergedRootPaths(rules, defaults) {
+  // Retain every explicitly stored rule and its spelling. Only suppress
+  // equivalent defaults, so the disabled flag and other policy stay attached.
+  const paths = Object.keys(rules);
+  const known = new Set(paths.map(rootPathKey));
+  for (const path of defaults) {
+    const key = rootPathKey(path);
+    if (!known.has(key)) {
+      paths.push(path);
+      known.add(key);
+    }
+  }
+  return paths;
+}
+
 function renderRoots() {
-  const known = Object.keys(screenState.rules);
-  const paths = [...known, ...screenState.defaultRoots.filter((path) => !known.includes(path))];
+  const paths = mergedRootPaths(screenState.rules, screenState.defaultRoots);
   $("scr-roots").innerHTML = paths.map((path) => {
     const rule = screenState.rules[path] || {};
     const extras = [];
@@ -764,7 +788,7 @@ async function startIndex(advance = false, selectedRoots = null) {
       // folders are in the saved indexing rules, including disabled defaults.
       const [status, saved] = await Promise.all([api("/api/status"), api("/api/rules")]);
       const rules = saved?.roots || {};
-      roots = [...new Set([...Object.keys(rules), ...(status?.default_roots || [])])]
+      roots = mergedRootPaths(rules, status?.default_roots || [])
         .filter((path) => rules[path]?.enabled !== false);
     }
     if (!roots.length) throw new Error(t("minimal.emptyRoots"));
@@ -859,8 +883,7 @@ function setupNote(message) {
 }
 
 function renderSetupRoots() {
-  const known = Object.keys(setupState.rules);
-  const paths = [...known, ...setupState.defaultRoots.filter((path) => !known.includes(path))];
+  const paths = mergedRootPaths(setupState.rules, setupState.defaultRoots);
   $("setup-roots").innerHTML = paths.map((path) => {
     const rule = setupState.rules[path] || {};
     return `<label class="set-row">
@@ -943,7 +966,9 @@ function addSetupFolder() {
   if (!path) return;
   // Rerendering must preserve choices made before the user adds a folder.
   setupState.rules = { ...setupState.rules, ...setupRootsFromBoxes() };
-  const existing = setupState.defaultRoots.includes(path) || path in setupState.rules;
+  const key = rootPathKey(path);
+  const existing = mergedRootPaths(setupState.rules, setupState.defaultRoots)
+    .some((known) => rootPathKey(known) === key);
   if (!existing) setupState.defaultRoots.push(path);
   input.value = "";
   renderSetupRoots();

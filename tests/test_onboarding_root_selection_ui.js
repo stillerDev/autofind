@@ -13,6 +13,7 @@ function fixture(){
     setTimeout(){return 1;},clearTimeout(){},JOB_POLL_MS:100,PROGRESS_HIDE_MS:1000,progressTimer:0,
     t:key=>key,dateLocale:()=>"en",fmtEta:()=>"",statusLabel:k=>k
   });
+  vm.runInContext(source.slice(source.indexOf("function rootPathKey("),source.indexOf("function renderRoots(")),ctx);
   vm.runInContext(source.slice(source.indexOf("let hideProgressTimer"),source.indexOf('$("launcher-start").addEventListener')),ctx);
   return {ctx,nodes,posts};
 }
@@ -40,6 +41,7 @@ test("adding a folder preserves unchecked selections in setup",()=>{
     $:id=>({"setup-roots":rootList,"setup-path":input,"setup-state":{}})[id],
     esc:String,t:key=>key
   });
+  vm.runInContext(source.slice(source.indexOf("function rootPathKey("),source.indexOf("function renderRoots(")),ctx);
   const a=source.indexOf("const setupState");
   vm.runInContext(source.slice(a,source.indexOf('$("setup-scan").addEventListener',a)),ctx);
   const b=source.indexOf("function addSetupFolder(");
