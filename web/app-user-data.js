@@ -555,18 +555,28 @@ async function dropSaved(id) {
 }
 
 async function addAlias(alias, expand) {
+  const button = $("alias-add");
+  if (button.disabled) return;
+  const word = $("alias-word"), means = $("alias-means");
+  const originalWord = word.value, originalMeans = means.value;
+  button.disabled = true;
   try {
     await api("/api/alias", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ alias, expand }),
     });
-    $("alias-word").value = "";
-    $("alias-means").value = "";
+    // Only clear the submitted draft, not a second alias already being typed.
+    if (word.value === originalWord && means.value === originalMeans) {
+      word.value = "";
+      means.value = "";
+    }
     await loadPersonal(true);
     renderAliases();
   } catch (error) {
     toast(t("toast.failed", { error: error.message }));
+  } finally {
+    button.disabled = false;
   }
 }
 

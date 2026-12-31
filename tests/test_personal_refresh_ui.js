@@ -40,3 +40,39 @@ test("pin action invalidates an older personal fetch outside the idle screen",as
   pending.resolve({pins:[]});await old;
   assert.equal(ctx.state.personal,null);
 });
+
+function aliasFixture(){
+  const nodes={"alias-word":{value:"first"},"alias-means":{value:"meaning"},"alias-add":{disabled:false}};
+  const pending=deferred(),posts=[],errors=[];
+  const ctx=vm.createContext({
+    $:id=>nodes[id],t:key=>key,toast:error=>errors.push(error),
+    api:async(url,opts)=>{posts.push(JSON.parse(opts.body));return pending.promise;},
+    loadPersonal:async()=>{},renderAliases(){}
+  });
+  const a=source.lastIndexOf("async function addAlias(");
+  vm.runInContext(source.slice(a,source.indexOf("async function dropAlias(",a)),ctx);
+  return {ctx,nodes,pending,posts,errors};
+}
+test("a completed alias save does not clear a new draft typed during its request",async()=>{
+  const f=aliasFixture();
+  const first=vm.runInContext('addAlias("first","meaning")',f.ctx);
+  f.nodes["alias-word"].value="second";
+  f.nodes["alias-means"].value="new meaning";
+  f.pending.resolve({});
+  await first;
+  assert.equal(f.nodes["alias-word"].value,"second");
+  assert.equal(f.nodes["alias-means"].value,"new meaning");
+});
+test("alias save has one active submission and a failed write preserves inputs for retry",async()=>{
+  const f=aliasFixture();
+  const first=vm.runInContext('addAlias("first","meaning")',f.ctx);
+  const locked=f.nodes["alias-add"].disabled;
+  const second=vm.runInContext('addAlias("first","meaning")',f.ctx);
+  f.pending.reject(Error("offline"));
+  await Promise.all([first,second]);
+  assert.equal(locked,true);
+  assert.equal(f.posts.length,1);
+  assert.equal(f.nodes["alias-add"].disabled,false);
+  assert.equal(f.nodes["alias-word"].value,"first");
+  assert.equal(f.nodes["alias-means"].value,"meaning");
+});
