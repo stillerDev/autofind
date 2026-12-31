@@ -1875,12 +1875,23 @@ class Store:
             self.conn.execute("DELETE FROM images WHERE id = ?", (image_id,))
             self._invalidate_vectors()
 
-    def record_name_only(self, path: str, size: int, mtime: float, sha256, kind: str) -> int:
+    def record_name_only(
+        self, path: str, size: int, mtime: float, sha256, kind: str, *, expect_new: bool = False,
+    ) -> int:
         # Content may have disappeared (empty text or an image replaced with a
         # duplicate). Keep the file ID but clear all former derived data.
-        existing = None if self.is_new(path) else self.get_file(path)
-        file_id = self.upsert_file(path, size, mtime, sha256, kind)
-        if existing is not None:
+        if expect_new:
+            # The scan hint may be stale. Use the same guarded insert as a
+            # prepared document: only an actual insert can omit old-row cleanup.
+            file_id, fresh = self.upsert_prepared_file(path, size, mtime, sha256, kind, expect_new=True)
+            if fresh:
+                return file_id
+            clear_derived = True
+        else:
+            existing = None if self.is_new(path) else self.get_file(path)
+            file_id = self.upsert_file(path, size, mtime, sha256, kind)
+            clear_derived = existing is not None
+        if clear_derived:
             self.replace_chunks(file_id, "", [], doc_date=None)
             self.replace_symbols(file_id, [])
             self._drop_image_of(file_id)

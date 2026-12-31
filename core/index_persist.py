@@ -73,12 +73,14 @@ def _store_prepared(
     fresh = store.is_new(entry.path)
     store.end_new(entry.path)
     if status == "name-only":
-        store.record_name_only(entry.path, entry.size, entry.mtime, "", "other")
+        store.record_name_only(entry.path, entry.size, entry.mtime, "", "other", expect_new=fresh)
         stats.indexed += 1
         return status
     if status == "undecodable":
         if prepared.get("digest") is not None:
-            store.record_name_only(entry.path, entry.size, entry.mtime, prepared["digest"], entry.kind)
+            store.record_name_only(
+                entry.path, entry.size, entry.mtime, prepared["digest"], entry.kind, expect_new=fresh,
+            )
         stats.skipped += 1
         return status
     if status == "same-content":
@@ -98,7 +100,9 @@ def _store_prepared(
         # A pixel-identical copy of something already indexed: refresh this
         # path's file row, count the copy, and write nothing else — no OCR,
         # no chunks, no thumbnail. The twin carries the search.
-        store.record_name_only(entry.path, entry.size, entry.mtime, prepared["digest"], entry.kind)
+        store.record_name_only(
+            entry.path, entry.size, entry.mtime, prepared["digest"], entry.kind, expect_new=fresh,
+        )
         stats.skipped += 1
         stats.duplicates += 1
         return "duplicate"
@@ -121,11 +125,11 @@ def _store_prepared(
             stats.skipped += 1
             return "same-content"
     if status == "no-text":
-        store.record_name_only(entry.path, entry.size, entry.mtime, digest, entry.kind)
+        store.record_name_only(entry.path, entry.size, entry.mtime, digest, entry.kind, expect_new=fresh and moved is None)
         stats.skipped += 1
         return status
     if not force and entry.kind == "image" and store.live_image_twin(digest, entry.path) is not None:
-        store.record_name_only(entry.path, entry.size, entry.mtime, digest, entry.kind)
+        store.record_name_only(entry.path, entry.size, entry.mtime, digest, entry.kind, expect_new=fresh and moved is None)
         stats.duplicates += 1
         stats.skipped += 1
         return "duplicate"
