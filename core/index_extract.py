@@ -11,6 +11,7 @@ import numpy as np
 
 from . import filevec, lifespan
 from .config import IndexConfig
+from .embed.hashing import HashingEmbedder
 from .extract import PLAIN_KINDS, extract_text
 from .extract.dates import find_doc_date
 from .extract.plain import extract_plain_bytes
@@ -34,12 +35,13 @@ def _extract_batch_job(jobs, config: IndexConfig) -> list[FileResult]:
     one per file. Returns results in the same order as the jobs it received,
     so the main process can zip them back with their positions."""
     results = []
+    prepared_cache: dict[bytes, dict] = {}
     for _, entry in jobs:
         try:
             payload = (
                 _extract_image_job(entry, config)
                 if entry.kind == "image"
-                else _extract_text_job(entry, config)
+                else _extract_text_job(entry, config, prepared_cache=prepared_cache)
             )
             if (os.environ.get("AUTOFIND_PACKED_TEXT_IPC", "0") == "1"
                     and entry.kind != "image"):
@@ -66,7 +68,8 @@ def _extract_batch_job(jobs, config: IndexConfig) -> list[FileResult]:
 
 
 
-def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=True) -> dict:
+def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=True,
+                      prepared_cache: dict[bytes, dict] | None = None) -> dict:
     """Worker side of a document: read, extract, chunk, embed. Everything that
     costs seconds happens here; the main process only writes.
 
@@ -83,7 +86,8 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
         # Name-only entry: no read, no hash, no chunks. The filename is the
         # searchable surface, which is all a binary or unknown format offers.
         return {"status": "name-only", "digest": "", "timing": timing}
-    if entry.kind in PLAIN_KINDS and not str(entry.path).lower().endswith((".csv", ".tsv")):
+    plain = entry.kind in PLAIN_KINDS and not str(entry.path).lower().endswith((".csv", ".tsv"))
+    if plain:
         # csv/tsv are "text" to the store, but they read better row-shaped,
         # so they go through extract_text (see core/extract/__init__.py).
         # Read 1 MB first: read(n) preallocates n bytes, and a 20 MB buffer per
@@ -128,6 +132,18 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
         text = ""
     if not text.strip():
         return {"digest": digest, "status": "no-text", "timing": timing}
+    encoder = embedder if embedder is not None else _worker_embedder()
+    # A worker batch owns its short-lived cache; paths, symbols, parser and
+    # model-dependent output are never reused. Each file was independently
+    # read/hashed and passes the normal content-skip/metadata policy above.
+    # Only small text results already held by this batch are eligible, so the
+    # packed IPC optimization does not keep a second uncompressed copy alive.
+    cacheable = (prepared_cache is not None and plain and entry.kind == "text"
+                 and type(encoder) is HashingEmbedder and len(text) < 32768)
+    if cacheable and prepared_cache is not None:
+        cached = prepared_cache.get(digest)
+        if cached is not None:
+            return {**cached, "doc_date": find_doc_date(cached["text"]), "timing": timing}
     mark = time.perf_counter()
     # chunk_spans() normalises internally; slice the same normalised copy so
     # CRLF/leading space cannot shift a span away from its text.
@@ -135,7 +151,7 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
     norm, spans, chunks = content.text, content.spans, content.chunks
     timing["chunk"] = time.perf_counter() - mark
     mark = time.perf_counter()
-    vectors = (embedder if embedder is not None else _worker_embedder()).encode_passages(chunks)
+    vectors = encoder.encode_passages(chunks)
     timing["embed"] = time.perf_counter() - mark
     mark = time.perf_counter()
     # Compressing the text and hashing it is CPU work the worker can do while
@@ -157,6 +173,8 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
         "doc_date": find_doc_date(norm),
         "timing": timing,
     }
+    if cacheable and prepared_cache is not None and len(prepared_cache) < 16:
+        prepared_cache[digest] = prepared
     if entry.kind == "code":
         prepared["symbols"] = [s.as_tuple() for s in extract_for(entry.path, norm)]
     return prepared

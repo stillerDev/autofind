@@ -361,9 +361,10 @@ def _run_extraction_stream(
                 store_sequential(entry)
             return
         ready = []
+        prepared_cache: dict[bytes, dict] = {}
         for _, entry in jobs:
             _check_cancel(cancel_check)
-            ready.append((entry, _prepare_text_file(entry, config, store, embedder)))
+            ready.append((entry, _prepare_text_file(entry, config, store, embedder, prepared_cache=prepared_cache)))
         for entry, result in ready:
             store_result(entry, result)
 
@@ -571,7 +572,7 @@ def index_single(store, embedder, path, config) -> int:
     return stats.chunks
 
 
-def _prepare_text_file(entry, config, store, embedder, allow_reuse=True):
+def _prepare_text_file(entry, config, store, embedder, allow_reuse=True, *, prepared_cache=None):
     """Prepare data without opening a SQLite writer savepoint."""
     try:
         # Calls from a normal scan already have a batched advisory digest.
@@ -580,7 +581,7 @@ def _prepare_text_file(entry, config, store, embedder, allow_reuse=True):
             existing = store.get_file(entry.path)
             if existing is not None:
                 entry.indexed_digest = existing["sha256"]
-        result = _extract_text_job(entry, config, embedder=embedder, allow_reuse=allow_reuse)
+        result = _extract_text_job(entry, config, embedder=embedder, allow_reuse=allow_reuse, prepared_cache=prepared_cache)
         return FileResult.from_payload(entry.kind, result)
     except Exception as exc:
         return FileResult.failed(f"{type(exc).__name__}: {exc}")

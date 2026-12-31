@@ -55,10 +55,10 @@ def test_batch_read_error_preserves_other_files_and_old_row(tmp_path):
         old_text = store.file_text(old_id)
         for i in range(3):
             doc(Path(entries[i].path), f"content{i} new unique changed ")
-        def flaky(entry, cfg):
+        def flaky(entry, cfg, **kwargs):
             if entry.path == entries[1].path:
                 raise PermissionError("synthetic read failure")
-            return _extract_text_job(entry, cfg)
+            return _extract_text_job(entry, cfg, **kwargs)
         pool = ImmediatePool(lambda op, arg, cfg: op(arg, cfg))
         with (
             patch("core.index_extract._worker_embedder", return_value=e),
