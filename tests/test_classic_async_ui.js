@@ -98,3 +98,25 @@ test("empty refreshed recent gallery clears stale cards", async () => {
   assert.equal(host().hidden, true);
   assert.equal(host().innerHTML, "");
 });
+
+
+test("clearing query removes old facet counts, approximate marker and stale suggestion",async()=>{
+  const {ctx,q,calls}=searchContext(async()=>{throw Error("unexpected search");});
+  const chip={dataset:{kind:"pdf",i18n:"kind.pdf"},textContent:"PDF",
+    hasAttribute:()=>true,removeAttribute(name){delete this[name];}};
+  let removed=0;
+  ctx.document.querySelectorAll=selector=>selector===".chip[data-kind]"?[chip]:
+    selector===".suggestion-inline"?[{remove(){removed++;}}]:[];
+  ctx.state.facets={all:15,pdf:3};ctx.state.approx=true;
+  ctx.state.chips=[{kind:"type",raw:"type:pdf"}];
+  vm.runInContext("renderIdle=()=>paintFacets(); clearPicks=()=>{}",ctx);
+  q.value="";
+  await vm.runInContext("runSearch()",ctx);
+  assert.deepEqual(calls,[]);
+  assert.equal(chip.textContent,"kind.pdf");
+  assert.equal(chip.title,undefined);
+  assert.equal(ctx.state.approx,false);
+  assert.equal(Object.keys(ctx.state.facets).length,0);
+  assert.equal(ctx.state.chips.length,0);
+  assert.equal(removed,1);
+});

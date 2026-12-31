@@ -138,6 +138,7 @@ async function runSearch(options = {}) {
     noteNaturalDate(compiled.changes);
   }
   $("save-btn").classList.toggle("show", Boolean(state.query));
+  document.querySelectorAll(".suggestion-inline").forEach((el) => el.remove());
   if (state.compareActive) {
     state.pageKey = null;
     state.historyQuery = "";
@@ -158,6 +159,9 @@ async function runSearch(options = {}) {
     state.searchSeq += 1;
     state.hits = [];
     state.total = 0;
+    state.approx = false;
+    state.facets = {};
+    state.chips = [];
     state.nextOffset = null;
     state.pageKey = null;
     state.historyQuery = "";
@@ -176,7 +180,6 @@ async function runSearch(options = {}) {
   if (moreBtn) moreBtn.remove();
   // A slow response must never overwrite a newer one: every search gets a
   // sequence number and only the latest may paint.
-  document.querySelectorAll(".suggestion-inline").forEach((el) => el.remove());
   const seq = ++state.searchSeq;
   try {
     const data = await api(`/api/search?${searchParams(offset)}`);
