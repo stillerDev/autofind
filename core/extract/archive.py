@@ -119,7 +119,10 @@ def extract_tar(path: str | Path, max_bytes: int = MAX_TOTAL_BYTES) -> str:
                 # A tar holds up to MAX_ENTRIES members; an unclosed extractfile
                 # handle per member leaks until the archive object is collected.
                 with handle:
-                    data = handle.read(MAX_ENTRY_BYTES)
+                    # ExFileObject is already bounded to this member's logical
+                    # size. Avoid a 2 MiB read allocation for every tiny entry.
+                    # Preserve the old bounded read for malformed negative sizes.
+                    data = handle.read(info.size if info.size >= 0 else MAX_ENTRY_BYTES)
             except OSError:
                 continue
             _append(parts, info.name, _decode(data), budget)
