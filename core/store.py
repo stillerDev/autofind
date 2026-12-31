@@ -3615,6 +3615,18 @@ class Store:
         query = " OR ".join(f'"{term}"*' for term in corrected if '"' not in term)
         return self.bm25(query, limit) if query else []
 
+    def _has_fts_match(self, match_query: str) -> bool:
+        """Existence-only FTS probe; do not score/sort every matching chunk."""
+        self._flush_pending_fts()
+        try:
+            row = self.conn.execute(
+                "SELECT 1 FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT 1",
+                (match_query,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return False
+        return row is not None
+
     def did_you_mean(self, text: str) -> str | None:
         """A corrected version of `text`, or None when every term is known.
 
@@ -3627,7 +3639,7 @@ class Store:
         changed = False
         out = []
         for term in terms:
-            if len(term) >= 4 and self.bm25(f'"{term}"', limit=1) == []:
+            if len(term) >= 4 and not self._has_fts_match(f'"{term}"'):
                 fixed = self._correct_term(term.lower())
                 if fixed and fixed != term.lower():
                     out.append(fixed)
