@@ -570,7 +570,9 @@ function renderHotkeys() {
 async function saveHotkeys() {
   const parsed = {};
   for (const input of document.querySelectorAll("[data-hotkey]")) {
-    const chords = input.value.split(",").map((c) => c.trim().toLowerCase()).filter(Boolean);
+    // Lists are displayed with comma + space. A bare comma is a key
+    // (including the default Ctrl+, settings shortcut), not a separator.
+    const chords = input.value.split(/,\s+/).map((c) => c.trim().toLowerCase()).filter(Boolean);
     parsed[input.dataset.hotkey] = chords;
   }
   try {
@@ -1771,19 +1773,18 @@ function wire() {
       // Documented behaviour: Backspace clears the hotkey, not types a word.
       event.preventDefault();
       input.value = "";
-      input.dataset.dirty = "1";
       return;
     }
     const chord = chordOfEvent(event);
     if (chord && !MODIFIER_KEYS.has(chord)) {
       event.preventDefault();
       input.value = chordLabel(chord);
-      input.dataset.dirty = "1";
     }
   });
   $("hotkeys-list").addEventListener("focusout", () => {
     const dirty = [...document.querySelectorAll("[data-hotkey]")]
-      .some((input) => input.dataset.dirty === "1" || (input.value && !input.dataset.clean));
+      .some((input) => input.value.trim().toLowerCase() !==
+        (state.hotkeys[input.dataset.hotkey] || []).join(", "));
     if (dirty) saveHotkeys();
   });
   $("hotkeys-reset").addEventListener("click", async () => {

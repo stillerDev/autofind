@@ -94,9 +94,9 @@ for (const needle of [
   "new Set((data.hits || []).map((hit) => hit.file_id))",
   "function populateFilterMenus",
   "state.previewSeq", "state.similarSeq",
-  "input.dataset.dirty = \"1\"",
+  "input.value = chordLabel(chord)",
   "panel.sealStage\" + rawStage.charAt(0).toUpperCase()",
-  "input.dataset.dirty === \"1\" || (input.value && !input.dataset.clean)",
+  "(state.hotkeys[input.dataset.hotkey] || []).join(\", \")",
 ]) {
   check(`source contains ${needle}`, source.includes(needle));
 }
