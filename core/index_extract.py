@@ -116,6 +116,7 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
                     data += handle.read(cap - len(data))
             digest = hashlib.sha256(data).digest()  # covers the indexed prefix
             text = "" if skip_content or (known_digest and digest == known_digest) else extract_plain_bytes(data)
+            del data  # digest and decoded text no longer need the raw input buffer
         timing["read"] = time.perf_counter() - mark
         mark = time.perf_counter()
     else:
@@ -152,7 +153,7 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
     # omits its full text — the whole point of the `autofind config` setting.
     if skip_content:
         text = ""
-    if not text.strip():
+    if not text or text.isspace():
         return {"digest": digest, "status": "no-text", "timing": timing}
     encoder = embedder if embedder is not None else _worker_embedder()
     # A worker batch owns its short-lived cache; paths, symbols, parser and
@@ -176,10 +177,12 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
     large_hash = type(encoder) is HashingEmbedder and len(text) >= 65536
     if large_hash:
         norm = normalize(text)
+        del text  # do not retain the pre-normalized CRLF/Unicode document
         spans = chunk_spans(norm, config.chunk_chars, config.chunk_overlap)
         passages = (norm[start:end] for start, end in spans)
     else:
         content = chunk_text(text, config.chunk_chars, config.chunk_overlap)
+        del text
         norm, spans, passages = content.text, content.spans, content.chunks
     timing["chunk"] = time.perf_counter() - mark
     mark = time.perf_counter()

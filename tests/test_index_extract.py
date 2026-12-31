@@ -181,6 +181,84 @@ class WorkerTextExtractionTests(unittest.TestCase):
                             str(path), kind, config.max_file_bytes, ocr=True,
                         )
 
+    def test_normalized_hashing_path_releases_original_before_chunking(self):
+        import weakref
+
+        from core.chunker import chunk_spans
+
+        class TrackedText(str):
+            pass
+
+        raw = ("sample \u041f\u0440\u0438\u0432\u0435\u0442 \r\n" * 8000) + "end"
+        digest = hashlib.sha256(raw.encode()).digest()
+        refs = []
+
+        def reader(*_args):
+            source = TrackedText(raw)
+            refs.append(weakref.ref(source))
+            return source, digest
+
+        def checked_spans(text, size, overlap):
+            self.assertIsNone(refs[-1](), "old CRLF document must be released")
+            return chunk_spans(text, size, overlap)
+
+        entry = SimpleNamespace(path="large.txt", size=len(raw.encode()), kind="text")
+        with (
+            mock.patch("core.index_extract._native_reader", return_value=reader),
+            mock.patch("core.index_extract.chunk_spans", side_effect=checked_spans),
+        ):
+            result = _extract_text_job(entry, IndexConfig(), embedder=HashingEmbedder())
+        self.assertEqual(result["text"], normalize(raw))
+        self.assertEqual(result["digest"], digest)
+        self.assertEqual(result["spans"], chunk_spans(normalize(raw)))
+
+    def test_normalized_custom_encoder_keeps_list_contract_without_raw_copy(self):
+        import weakref
+
+        import numpy as np
+
+        class TrackedText(str):
+            pass
+
+        raw = "  sample text \r\n" * 8000
+        digest = hashlib.sha256(raw.encode()).digest()
+        refs = []
+
+        def reader(*_args):
+            source = TrackedText(raw)
+            refs.append(weakref.ref(source))
+            return source, digest
+
+        def encode(passages):
+            self.assertIsNone(refs[-1](), "custom encoder must not retain raw CRLF")
+            self.assertIsInstance(passages, list)
+            return np.ones((len(passages), 8), dtype=np.float32)
+
+        encoder = mock.Mock()
+        encoder.encode_passages.side_effect = encode
+        entry = SimpleNamespace(path="large.txt", size=len(raw.encode()), kind="text")
+        with mock.patch("core.index_extract._native_reader", return_value=reader):
+            result = _extract_text_job(entry, IndexConfig(), embedder=encoder)
+        self.assertEqual(result["text"], normalize(raw))
+        self.assertEqual(result["digest"], digest)
+        encoder.encode_passages.assert_called_once()
+
+    def test_whitespace_precheck_matches_strip_without_dropping_unicode_content(self):
+        for text in ("", " \t\n\u2003\u2028", " \u200b ", " \U0001f600 \r\n"):
+            with self.subTest(text=text):
+                digest = hashlib.sha256(text.encode()).digest()
+                reader = mock.Mock(return_value=(text, digest))
+                with mock.patch("core.index_extract._native_reader", return_value=reader):
+                    result = _extract_text_job(
+                        SimpleNamespace(path="whitespace.txt", size=len(text.encode()), kind="text"),
+                        IndexConfig(), embedder=HashingEmbedder(),
+                    )
+                self.assertEqual(result["digest"], digest)
+                if text.strip():
+                    self.assertEqual(result["text"], normalize(text))
+                else:
+                    self.assertEqual(result["status"], "no-text")
+
     def test_old_native_binary_receives_only_original_arguments(self):
         text = "sample document " * 8
         digest = hashlib.sha256(text.encode()).digest()
