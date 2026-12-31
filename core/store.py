@@ -71,6 +71,33 @@ except ImportError:
 
 _BM25: dict = {"key": None, "index": None, "building_fp": None}
 FTS_WRITE_BATCH_ROWS = 4096
+# Same line breaks as str.splitlines(), including Unicode line separators.
+_EMAIL_LINE_BREAKS = r"\n\r\v\f\x1c-\x1e\x85\u2028\u2029"
+_EMAIL_HEADER = re.compile(
+    rf"(?:\A|[{_EMAIL_LINE_BREAKS}])((?:from:|subject:)[^{_EMAIL_LINE_BREAKS}]*)",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _email_headers_match(text: str, froms: Sequence[str], subjects: Sequence[str]) -> bool:
+    # Python lower() maps no non-ASCII letter to any letter in from/subject.
+    # Lower the complete matched line (including the header key) so contextual
+    # Greek sigma follows the same casing as the original full-message lower.
+    # The splitlines separators all break that casing context.
+    pending_from, pending_subject = set(froms), set(subjects)
+    for match in _EMAIL_HEADER.finditer(text):
+        line = match.group(1).lower()
+        if line.startswith("from:"):
+            header = line[5:].strip()
+            pending_from = {value for value in pending_from if value not in header}
+        else:
+            header = line[8:].strip()
+            pending_subject = {value for value in pending_subject if value not in header}
+        if not pending_from and not pending_subject:
+            return True
+    return not pending_from and not pending_subject
+
+
 # Reentrant: the sealed fallback rebuild runs while inram_bm25 still holds
 # this lock, and _build publishes its result under the same lock.
 _BM25_LOCK = threading.RLock()
@@ -4184,7 +4211,15 @@ class Store:
         ).fetchall()
         scope: set[int] = set()
         for row in rows:
-            text = (self.file_text(int(row[0])) or "").lower()
+            text = self.file_text(int(row[0])) or ""
+            if (os.environ.get("AUTOFIND_BOUNDED_EMAIL_HEADERS", "0") == "1"
+                    and len(text) >= 1024 * 1024 and text.count("\n") >= 1024):
+                if _email_headers_match(text, froms, subjects):
+                    scope.add(int(row[0]))
+                # Release this full decoded archive before opening the next.
+                del text
+                continue
+            text = text.lower()
             headers_from = []
             headers_subj = []
             for line in text.splitlines():
