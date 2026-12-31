@@ -96,3 +96,31 @@ class BorrowRGBImagesTests(unittest.TestCase):
         np.testing.assert_array_equal(baseline, candidate)
         np.testing.assert_array_equal(tensors[0], tensors[1])
         image.close()
+
+
+def test_default_large_visual_borrow_is_bit_exact_and_read_only(monkeypatch, tmp_path):
+    from core import images
+
+    monkeypatch.setenv("AUTOFIND_BORROW_RGB_IMAGES", "0")
+    rng = np.random.default_rng(2027)
+    rgb = Image.fromarray(rng.integers(0, 256, (1001, 1003, 3), dtype=np.uint8))
+    variants = [rgb, rgb.convert("RGBA"), rgb.convert("L"), rgb.convert("P"), rgb.convert("CMYK")]
+    path = tmp_path / 'decoder.jpg'
+    rgb.save(path)
+    with Image.open(path) as decoder:
+        variants.append(decoder)
+        for source in variants:
+            pixels = source.tobytes()
+            with monkeypatch.context() as legacy:
+                legacy.setattr(images, "_VISUAL_RGB_BORROW_MIN_PIXELS", 2**63)
+                reference = images.visual_features(source)
+            with mock.patch.object(images, "_rgb_for_read", wraps=images._rgb_for_read) as convert:
+                actual = images.visual_features(source)
+                if source is rgb:
+                    convert.assert_not_called()
+                else:
+                    convert.assert_called_once_with(source)
+            assert actual.tobytes() == reference.tobytes()
+            assert source.tobytes() == pixels
+    for source in variants[:-1]:
+        source.close()

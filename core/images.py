@@ -32,6 +32,7 @@ THUMB_SIZE = IndexConfig.__dataclass_fields__["thumb_size"].default
 DARK_THRESHOLD = 118
 SMALL_TEXT_WIDTH = 1100
 MAX_PIXELS = 20_000_000
+_VISUAL_RGB_BORROW_MIN_PIXELS = 1_000_000
 
 
 @dataclass(slots=True)
@@ -180,7 +181,15 @@ def visual_features(image: Image.Image) -> np.ndarray:
     work without any model weights, which is the honest baseline until CLIP is
     bundled.
     """
-    working = _rgb_for_read(image)
+    # The descriptor only performs non-mutating reads/conversions. A decoded
+    # base RGB image already has exactly the required pixels; avoid a complete
+    # second RGB core before the equally large HSV conversion. Other modes
+    # and custom decoder images retain their established conversion path.
+    if (type(image) is Image.Image and image.mode == "RGB"
+            and image.width * image.height >= _VISUAL_RGB_BORROW_MIN_PIXELS):
+        working = image
+    else:
+        working = _rgb_for_read(image)
     grid = working.resize((8, 8), RESAMPLE)
     grid_vector = (np.asarray(grid, dtype=np.float32) / 255.0).reshape(-1)
 
