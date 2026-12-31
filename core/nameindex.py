@@ -63,6 +63,7 @@ ALPHABET_BYTES = bytes(range(0x20, 0x7F))
 ALPHABET_FIRST = 0x20
 ALPHA_TILE_MIN_BYTES = 2 * 1024 * 1024
 ALPHA_TILE_BYTES = 512 * 1024
+NAME_AUTO_STREAM_MIN_FILES = 200_000
 # Query bytes outside the table (control chars, non-ASCII) take the Python
 # scorer, exactly like before.
 ALPHABET_CHARS = frozenset(chr(code) for code in range(0x20, 0x7F))
@@ -79,9 +80,12 @@ def bounded_name_memory_enabled() -> bool:
     return os.environ.get("AUTOFIND_BOUNDED_NAME_MEMORY", "0") == "1"
 
 
-def streaming_name_build_enabled() -> bool:
-    """Experimental cold-build path, preserving the existing sidecar format."""
-    return os.environ.get("AUTOFIND_STREAM_NAME_BUILD", "0") == "1"
+def streaming_name_build_enabled(count: int | None = None) -> bool:
+    """Choose bounded cold builds for large corpora; explicit choices win."""
+    mode = os.environ.get("AUTOFIND_STREAM_NAME_BUILD", "auto")
+    if mode == "auto":
+        return count is not None and count >= NAME_AUTO_STREAM_MIN_FILES
+    return mode == "1"
 
 
 ALPHA_VERSION = 3  # v3: blobs carry the trailing NUL that closes the last record
@@ -633,7 +637,8 @@ class NameIndex:
         return cls(ids, masks, names, lowered, paths, kinds, sizes, mtimes, build_seconds)
 
     @classmethod
-    def from_row_iter(cls, rows: Iterable, build_seconds: float = 0.0) -> NameIndex:
+    def from_row_iter(cls, rows: Iterable, build_seconds: float = 0.0,
+                      *, positional: bool = False) -> NameIndex:
         """Pack a SQLite row stream without retaining row objects or strings.
 
         Grow four joined byte buffers and typed numeric buffers directly; no
@@ -646,14 +651,22 @@ class NameIndex:
         offsets = [array("q", [0]) for _ in range(4)]
         vocabulary: list[str] = []
         seen: dict[str, int] = {}
+        # Positional SQLite rows avoid 7 named-column lookups and one Row
+        # wrapper per file; direct callers keep the established mapping API.
         for row in rows:
-            path = row["path"]
-            name = row["name"] or _basename(path)
+            if positional:
+                identifier, path, given_name, mask, kind, size, mtime = row
+            else:
+                identifier, path, given_name, mask, kind, size, mtime = (
+                    row["id"], row["path"], row["name"], row["char_mask"],
+                    row["kind"], row["size"], row["mtime"],
+                )
+            name = given_name or _basename(path)
             lowered = name.lower()
-            ids.append(int(row["id"]))
-            masks.append(int(row["char_mask"] or 0) or char_mask(name))
-            sizes.append(int(row["size"] or 0))
-            mtimes.append(float(row["mtime"] or 0.0))
+            ids.append(int(identifier))
+            masks.append(int(mask or 0) or char_mask(name))
+            sizes.append(int(size or 0))
+            mtimes.append(float(mtime or 0.0))
             chars.append(len(lowered))
             encoded_lower = lowered.encode("utf-8", "surrogatepass")
             lengths.append(len(encoded_lower))
@@ -665,7 +678,6 @@ class NameIndex:
                 blob.extend(encoded)
                 blob.append(0)
                 starts.append(len(blob))
-            kind = row["kind"]
             code = seen.get(kind)
             if code is None:
                 code = len(vocabulary)
@@ -1717,17 +1729,28 @@ def _build(store) -> NameIndex:
             _discard_sidecars(store)
     started = time.perf_counter()
     query = "SELECT id, path, name, char_mask, kind, size, mtime FROM files"
-    if streaming_name_build_enabled():
+    # The legacy fingerprint already includes the exact row count. The
+    # optional generation clock is not a row count; its profile retains the
+    # explicit stream choice rather than adding a second query here.
+    if streaming_name_build_enabled(fingerprint[0] if clock is None else None):
+        cursor = None
         try:
-            cursor = store.conn.execute(query)
+            cursor = store.conn.cursor()
+            cursor.row_factory = None
+            cursor.execute(query)
         except Exception:
-            cursor = ()
+            if cursor is not None:
+                cursor.close()
+            cursor = None
         try:
-            index = NameIndex.from_row_iter(cursor)
+            index = NameIndex.from_row_iter(cursor if cursor is not None else (), positional=True)
         except sqlite3.Error:
             # Like fetchall(), a failed SQLite iteration must not publish
             # a partially built index.
             index = NameIndex.from_rows([])
+        finally:
+            if cursor is not None:
+                cursor.close()
         index.build_seconds = time.perf_counter() - started
     else:
         try:

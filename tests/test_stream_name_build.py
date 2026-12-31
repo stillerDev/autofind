@@ -92,3 +92,48 @@ def test_tiled_alpha_all_byte_columns_and_empty(monkeypatch):
         offsets = np.concatenate(([0], np.cumsum([len(x) for x in expected])))
         np.testing.assert_array_equal(starts, offsets)
         np.testing.assert_array_equal(positions, np.concatenate(expected))
+
+
+def test_adaptive_stream_mode_and_explicit_choices(monkeypatch):
+    monkeypatch.delenv("AUTOFIND_STREAM_NAME_BUILD", raising=False)
+    minimum = nameindex.NAME_AUTO_STREAM_MIN_FILES
+    assert not nameindex.streaming_name_build_enabled(None)
+    assert not nameindex.streaming_name_build_enabled(minimum - 1)
+    assert nameindex.streaming_name_build_enabled(minimum)
+    monkeypatch.setenv("AUTOFIND_STREAM_NAME_BUILD", "0")
+    assert not nameindex.streaming_name_build_enabled(minimum * 2)
+    monkeypatch.setenv("AUTOFIND_STREAM_NAME_BUILD", "1")
+    assert nameindex.streaming_name_build_enabled(None)
+    monkeypatch.setenv("AUTOFIND_STREAM_NAME_BUILD", "auto")
+    assert nameindex.streaming_name_build_enabled(minimum)
+
+
+def test_automatic_positional_stream_preserves_store_and_sidecar(tmp_path, monkeypatch):
+    monkeypatch.delenv("AUTOFIND_STREAM_NAME_BUILD", raising=False)
+    monkeypatch.setenv("AUTOFIND_GENERATION_CLOCK", "0")
+    monkeypatch.setattr(nameindex, "NAME_AUTO_STREAM_MIN_FILES", 3)
+    monkeypatch.setattr(nameindex, "MMAP_MIN_FILES", 1)
+    db = tmp_path / "index.db"
+    with Store(db, ram_bm25=False) as store:
+        for i, name in enumerate(("Report A.txt", "\u041e\u0442\u0447\u0435\u0442.txt", "\u6c49\u5b57.txt", "file\u0130.txt")):
+            store.upsert_file(str(tmp_path / name), 100 + i, i + 1, str(i), "text")
+        store.commit()
+        original_factory = store.conn.row_factory
+        rows = store.conn.execute("SELECT id,path,name,char_mask,kind,size,mtime FROM files").fetchall()
+        expected = nameindex.NameIndex.from_rows(rows)
+        with patch.object(nameindex.NameIndex, "from_row_iter", wraps=nameindex.NameIndex.from_row_iter) as build:
+            actual = nameindex._build(store)
+            assert build.call_args.kwargs["positional"] is True
+        assert isinstance(actual.blob_array, np.memmap)
+        assert store.conn.row_factory is original_factory
+        assert store.conn.execute("SELECT id FROM files LIMIT 1").fetchone()["id"] > 0
+        check_parity(expected, actual)
+        check_parity(expected, nameindex.NameIndex.from_row_iter(iter(map(tuple,rows)), positional=True))
+        del actual
+        nameindex.NAME_CACHE.clear()
+        monkeypatch.setenv("AUTOFIND_STREAM_NAME_BUILD", "0")
+        with patch.object(nameindex.NameIndex, "from_rows", side_effect=AssertionError("unexpected rebuild")):
+            actual = nameindex._build(store)
+        check_parity(expected, actual)
+        del actual
+        nameindex.NAME_CACHE.clear()
