@@ -1270,7 +1270,10 @@ function togglePick(id, checked) {
   if (checked) state.picked.add(Number(id));
   else state.picked.delete(Number(id));
   document.querySelectorAll(`.gcard[data-file="${id}"]`).forEach((node) => {
-    node.classList.toggle("picked", state.picked.has(Number(id)));
+    const picked = state.picked.has(Number(id));
+    node.classList.toggle("picked", picked);
+    const checkbox = node.querySelector(".card-pick");
+    if (checkbox) checkbox.checked = picked;
   });
   updateBulkBar();
 }

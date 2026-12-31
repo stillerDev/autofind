@@ -64,8 +64,11 @@ function applyWithin(value) {
   // input on every keystroke, which makes "search within results" unusable.
   const grid = $("content")?.querySelector(".results-grid");
   if (grid) {
+    hideHoverPreview();
     const view = visibleHits();
+    const selectedIndex = view.findIndex((hit) => hit.file_id === state.selectedId);
     grid.innerHTML = view.map((hit, index) => card(hit, index, index)).join("");
+    selectCard(selectedIndex, false);
     paintOcrBoxes();
     hydrateDocThumbs();
   }
