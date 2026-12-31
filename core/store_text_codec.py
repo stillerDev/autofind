@@ -7,8 +7,6 @@ import struct
 import zlib
 from itertools import pairwise
 
-from .lazynp import np
-
 # A document's text is compressed in fixed-size character blocks so a snippet
 # inflates only the needed ~48 KB block instead of the full document.
 TEXT_BLOCK_CHARS = 16384
@@ -16,20 +14,25 @@ TEXT_BLOCK_CHARS = 16384
 
 def pack_text(text: str) -> tuple[bytes, int, int, bytes, bytes]:
     """Return hash, character length, block size, offsets and compressed bytes."""
-    digest = hashlib.sha256(text.encode("utf-8")).digest()
+    # Reuse the UTF-8 bytes for both the content digest and compression. A
+    # large Unicode document no longer allocates a second whole-file buffer.
+    checksum = hashlib.sha256()
     offsets = [0]
     blocks: list[bytes] = []
     total = 0
     for start in range(0, len(text), TEXT_BLOCK_CHARS):
-        block = zlib.compress(text[start:start + TEXT_BLOCK_CHARS].encode("utf-8"), 6)
+        raw = text[start:start + TEXT_BLOCK_CHARS].encode("utf-8")
+        checksum.update(raw)
+        block = zlib.compress(raw, 6)
         blocks.append(block)
         total += len(block)
         offsets.append(total)
     return (
-        digest,
+        checksum.digest(),
         len(text),
         TEXT_BLOCK_CHARS,
-        np.asarray(offsets, dtype=np.int32).tobytes(),
+        # Same native-endian signed int32 layout as the original NumPy array.
+        struct.pack(f"={len(offsets)}i", *offsets),
         b"".join(blocks),
     )
 
