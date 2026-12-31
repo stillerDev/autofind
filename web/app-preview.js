@@ -40,7 +40,7 @@ async function openPreview(fileId) {
         <div class="pv-actions">
           <button class="btn primary" data-open="${fileId}">${esc(t("card.open"))}</button>
           <button class="btn" data-reveal="${fileId}">${esc(t("card.folder"))}</button>
-          <button class="btn" data-similar="${fileId}">${esc(t("card.similar"))}</button>
+          <button class="btn" data-similar="${fileId}" data-similar-kind="image">${esc(t("card.similar"))}</button>
           <button class="btn" data-copy-path="${esc(data.path)}">${esc(t("ctx.copy"))}</button>
         </div>
         ${notesEditor(fileId)}`;
@@ -87,29 +87,34 @@ function closePreview() {
 
 /* ---------------------------------------------------------------- similar */
 
-async function openSimilar(fileId) {
+async function openSimilar(fileId, kind = "") {
+  const imageOnly = kind === "image";
   const seq = state.similarSeq = (state.similarSeq || 0) + 1;
   hideHoverPreview();
-  setSimilarTitle("results.similarFiles");
+  setSimilarTitle(imageOnly ? "results.similarImages" : "results.similarFiles");
   $("modal-grid").innerHTML = '<p class="settings-note" role="status">' + esc(t("status.checking")) + '</p>';
   $("modal").classList.add("open");
   try {
     // Document neighbours come from file vectors (/api/similar-files);
     // screenshots use the visual route (/api/similar). Both are read-only.
     let files = [];
-    try {
-      const data = await api(`/api/similar-files?id=${fileId}&limit=${RESULT_PAGE_SIZE}`);
-      files = data.files || [];
-    } catch (error) {
-      /* older servers only have the visual route */
+    if (!imageOnly) {
+      try {
+        const data = await api(`/api/similar-files?id=${fileId}&limit=${RESULT_PAGE_SIZE}`);
+        files = data.files || [];
+      } catch (error) {
+        if (kind) throw error;
+        /* Older callers with an unknown kind may still use the visual fallback. */
+      }
     }
     if (seq !== state.similarSeq) return;
-    if (files.length) {
-      $("modal-grid").innerHTML = files.map((item) => `
+    if (!imageOnly && (files.length || kind)) {
+      $("modal-grid").innerHTML = files.length ? files.map((item) => `
         <div class="similar-row" data-open="${item.file_id}" title="${esc(item.path)}">
           <span class="s-name">${esc(item.name || basename(item.path))}</span>
           <span class="s-score">${Number(item.score || 0).toFixed(3)}</span>
-        </div>`).join("");
+        </div>`).join("")
+        : `<div class="empty" style="min-height:120px"><p>${esc(t("results.nothing"))}</p></div>`;
     } else {
       const data = await api(`/api/similar?id=${fileId}`);
       if (seq !== state.similarSeq) return;

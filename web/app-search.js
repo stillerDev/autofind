@@ -361,7 +361,7 @@ function card(hit, index, order = 0) {
   const tags = (hit.tags || []).map((tag) => `
     <button class="tag-chip" type="button" data-tag-run="${esc(tag)}">#${esc(tag)}</button>`
   ).join("");
-  const similar = `<button class="gact" data-similar="${hit.file_id}">${esc(t("card.similar"))}</button>`;
+  const similar = `<button class="gact" data-similar="${hit.file_id}" data-similar-kind="${esc(hit.kind)}">${esc(t("card.similar"))}</button>`;
   const group = hit.group_size > 1
     ? `<button class="badge b-group" aria-expanded="false" data-group="${hit.file_id}"
          title="${esc(t("card.showAll", { n: hit.group_size }))}">${hit.group_size}×</button>`

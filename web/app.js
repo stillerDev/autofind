@@ -1988,7 +1988,7 @@ function wire() {
     const preview = event.target.closest("[data-preview]");
     if (preview) { openPreview(Number(preview.dataset.preview)); return; }
     const similar = event.target.closest("[data-similar]");
-    if (similar) { openSimilar(Number(similar.dataset.similar)); return; }
+    if (similar) { openSimilar(Number(similar.dataset.similar), similar.dataset.similarKind); return; }
     const pin = event.target.closest("[data-pin]");
     if (pin) { togglePin(Number(pin.dataset.pin)); return; }
     const tagAdd = event.target.closest("[data-tag-add]");
@@ -2027,7 +2027,7 @@ function wire() {
     const reveal = event.target.closest("[data-reveal]");
     if (reveal) { openFile(reveal.dataset.reveal, true); return; }
     const similar = event.target.closest("[data-similar]");
-    if (similar) { openSimilar(Number(similar.dataset.similar)); return; }
+    if (similar) { openSimilar(Number(similar.dataset.similar), similar.dataset.similarKind); return; }
     const copy = event.target.closest("[data-copy-path]");
     if (copy) { copyText(copy.dataset.copyPath); return; }
     const pin = event.target.closest("[data-pin]");

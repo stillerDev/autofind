@@ -60,3 +60,30 @@ test("image fallback has image label and a failed fallback shows error",async()=
   assert.match(f.get("modal-grid").innerHTML,/preview.failed/);
   assert.doesNotMatch(f.get("modal-grid").innerHTML,/photo.png/);
 });
+
+
+test("known image uses visual similarity even if OCR text happens to have file-vector neighbors",async()=>{
+  const requests=[];
+  const f=fixture(async url=>{
+    requests.push(url);
+    return url.includes("similar-files")
+      ? {files:[{file_id:2,path:"unrelated_document.txt",name:"unrelated_document.txt"}]}
+      : {images:[{file_id:3,path:"matching_photo.png"}]};
+  });
+  await vm.runInContext('openSimilar(1,"image")',f.ctx);
+  assert.deepEqual(requests,["/api/similar?id=1"]);
+  assert.equal(f.get("modal-title").textContent,"results.similarImages");
+  assert.match(f.get("modal-grid").innerHTML,/matching_photo.png/);
+  assert.doesNotMatch(f.get("modal-grid").innerHTML,/unrelated_document/);
+});
+test("known document with no text-vector neighbors shows empty files rather than unrelated images",async()=>{
+  const requests=[];
+  const f=fixture(async url=>{
+    requests.push(url);
+    return url.includes("similar-files")?{files:[]}:{images:[{path:"wrong.png"}]};
+  });
+  await vm.runInContext('openSimilar(1,"text")',f.ctx);
+  assert.deepEqual(requests,["/api/similar-files?id=1&limit=12"]);
+  assert.equal(f.get("modal-title").textContent,"results.similarFiles");
+  assert.match(f.get("modal-grid").innerHTML,/results.nothing/);
+});
