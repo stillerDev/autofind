@@ -17,6 +17,7 @@ import csv
 import hashlib
 import io
 import os
+from collections.abc import Iterator
 from pathlib import Path
 
 from ..config import MAX_FILE_BYTES
@@ -29,6 +30,7 @@ SNIFF_RECORDS = 20
 HEAD_ROWS = 200
 # A very wide header must not outgrow the row text it describes.
 MAX_SUMMARY_CHARS = 8 * 1024
+_STREAM_DELIMITED_MIN_CHARS = 1024 * 1024
 
 # Delimiter candidates, hint first (`.tsv` prefers tab): ties go to the
 # earlier candidate, so the extension's favourite is tried before the rest.
@@ -49,10 +51,21 @@ def _decode(data: bytes) -> str:
     return data.decode("utf-8", errors="replace").lstrip("\ufeff")
 
 
-def _records(text: str, delimiter: str):
+def _physical_lines(text: str, stop: int) -> Iterator[str]:
+    """Match StringIO(text, newline="\n") line iteration without a full copy."""
+    position = 0
+    while position < stop:
+        newline = text.find("\n", position, stop)
+        end = stop if newline == -1 else newline + 1
+        yield text[position:end]
+        position = end
+
+
+def _records(text: str, delimiter: str, *, stop: int | None = None):
     """Parsed records as lists of fields; the reader stops at a malformed row
     instead of raising, because a spreadsheet export is read, not obeyed."""
-    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+    reader = csv.reader(io.StringIO(text) if stop is None else _physical_lines(text, stop),
+                        delimiter=delimiter)
     while True:
         try:
             row = next(reader)
@@ -176,15 +189,25 @@ def _extract_delimited_data(
     path: str | Path, data: bytes, truncated: bool, max_bytes: int, head_rows: int
 ) -> str:
     text = _decode(data)
-    if not text.strip():
+    stream = (os.environ.get("AUTOFIND_STREAM_DELIMITED_LINES", "0") == "1"
+              and len(text) >= _STREAM_DELIMITED_MIN_CHARS)
+    if stream:
+        if not text or text.isspace():
+            return ""
+    elif not text.strip():
         return ""
+    stop = len(text)
     if truncated:
         # The capped read may end mid-record: keep only records the file
         # actually finished (the same rule Kensaku applies to its take()).
         cut = text.rfind("\n")
         if cut != -1:
-            text = text[:cut]
-    delimiter = _sniff(text, "\t" if str(path).lower().endswith(".tsv") else ",")
+            if stream:
+                stop = cut  # Avoid copying the complete decoded prefix.
+            else:
+                text = text[:cut]
+    sample = text[:min(stop, SNIFF_BYTES)] if stream else text
+    delimiter = _sniff(sample, "\t" if str(path).lower().endswith(".tsv") else ",")
 
     names: list[str] | None = None
     kinds: list[str] = []
@@ -192,7 +215,7 @@ def _extract_delimited_data(
     out_size = 0
     sampled = False
 
-    for fields in _records(text, delimiter):
+    for fields in _records(text, delimiter, stop=stop if stream else None):
         if names is None:
             names = [_column_name(raw, index) for index, raw in enumerate(fields)]
             kinds = ["empty"] * len(names)
