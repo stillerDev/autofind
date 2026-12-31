@@ -31,6 +31,7 @@ from collections import Counter
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
+from heapq import nsmallest
 from typing import Any, cast
 
 from . import cjk, nameindex, search_plan
@@ -497,6 +498,40 @@ def _simple_index_filters(parsed: ParsedQuery) -> bool:
         parsed.email_subject,
     ))
 
+
+def _listing_numeric_prefix(index, positions: np.ndarray, sort: str, keep: int) -> list[int] | None:
+    """Exact oldest/largest prefix without materialising all matching Hits.
+
+    Partition only the numeric column, then break the cutoff tie by the
+    canonical path key. No arbitrary tie nominations or full decoded path
+    cache are needed. Positions arrive in their original order (stable ties).
+    """
+    if keep <= 0 or not len(positions):
+        return []
+    largest = sort == "largest"
+    column = index.sizes if largest else index.mtimes
+    values = column[positions]
+    if not largest and np.isnan(values).any():
+        return None  # preserve legacy comparison semantics for malformed metadata
+
+    def key(position: int) -> tuple[int | float, str]:
+        primary = -int(column[position]) if largest else float(column[position])
+        return (primary, index.path(position))
+
+    if keep >= len(positions):
+        return sorted(positions.tolist(), key=key)
+    # Use the original int64 values when finding the cutoff; negating the
+    # smallest int64 would overflow, and converting size to float loses bits.
+    kth = len(positions) - keep if largest else keep - 1
+    cutoff = np.partition(values, kth)[kth]
+    better = positions[values > cutoff] if largest else positions[values < cutoff]
+    tied = positions[values == cutoff]
+    # At most keep-1 rows outrank the cutoff. The tie group may be huge (e.g.
+    # many identical sizes); heap selection bounds the stored path keys.
+    head = sorted(better.tolist(), key=key)
+    return head + nsmallest(keep - len(head), map(int, tied), key=index.path)
+
+
 def _listing(
     store: Store,
     parsed: ParsedQuery,
@@ -528,7 +563,7 @@ def _listing(
                 return [], {}
 
     if (
-        keep is not None and sort in ("name", "newest")
+        keep is not None and sort in ("name", "newest", "oldest", "largest")
         and _simple_index_filters(parsed)
         and not (parsed.not_names and store.sealed)
     ):
@@ -641,14 +676,16 @@ def _listing(
         if not len(matched_positions):
             return _ListingHits([], 0), {}
         facets = _index_facets(index, matched_positions)
-        selected = []
-        if keep > 0:
+        if sort in ("oldest", "largest"):
+            selected = _listing_numeric_prefix(index, matched_positions, sort, keep)
+        else:
             order = index.name_order if sort == "name" else index.newest_order
             ordered = np.frombuffer(order, dtype=np.uint32)
-            selected = ordered[matched[ordered]][:keep].tolist()
-        return _listing_hits_for_positions(
-            store, index, selected, len(matched_positions)
-        ), facets
+            selected = ordered[matched[ordered]][:max(0, keep)].tolist()
+        if selected is not None:
+            return _listing_hits_for_positions(
+                store, index, selected, len(matched_positions)
+            ), facets
 
     # `sort:name` with no other filter has a stable precomputed order. A page
     # needs only the bounded grouping window of Hit objects; count and facets
@@ -659,6 +696,13 @@ def _listing(
         return _listing_hits_for_positions(
             store, index, listing_positions, len(index)
         ), _index_facets(index)
+
+    if sort in ("oldest", "largest") and keep is not None and parsed.is_empty and since is None:
+        selected = _listing_numeric_prefix(index, np.arange(len(index)), sort, keep)
+        if selected is not None:
+            return _listing_hits_for_positions(
+                store, index, selected, len(index)
+            ), _index_facets(index)
 
     path_scope = None if scope_positions is None else set(index.ids[scope_positions].tolist())
     usage = store.usage_map()
@@ -1538,7 +1582,7 @@ def search_page(
             # A fixed grouped prefix can collapse completely to one hit;
             # keep enough raw tail for every requested grouped page.
             GROUP_WINDOW + offset + limit if group else offset + limit
-        ) if listing and resolved in ("name", "newest") else None,
+        ) if listing and resolved in ("name", "newest", "oldest", "largest") else None,
     )
     bounded_universe = isinstance(hits, _BoundedRankHits)
     hits, facets = _supplement_exact_content(store, parsed, hits, facets, resolved, usage, doc_dates=doc_dates)
