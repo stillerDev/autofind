@@ -16,6 +16,7 @@ function fixture(){
     startIndex:(_advance,roots)=>starts.push(Array.from(roots)),indexBusy:false
   });
   vm.runInContext(source.slice(source.indexOf("function rootPathKey("),source.indexOf("function renderRoots(")),ctx);
+  vm.runInContext(source.slice(source.indexOf("function setIndexBusy("),source.indexOf("async function startIndex(")),ctx);
   const a=source.indexOf("const setupState");
   vm.runInContext(source.slice(a,source.indexOf('$("setup-scan").addEventListener',a)),ctx);
   const b=source.indexOf("function addSetupFolder(");
@@ -80,4 +81,21 @@ test("setup save failure allows correcting the root list and retrying",async()=>
   assert.equal(f.starts.length,0);
   const retry=f.start();f.posts[1].p.resolve({});await retry;
   assert.deepEqual(f.starts,[["custom"]]);
+});
+
+
+test("successful root refresh cannot enable setup start while an index is running",async()=>{
+  const f=fixture();f.ctx.indexBusy=true;
+  const sync=f.sync();
+  f.pending[0].resolve({roots:{custom:{enabled:true}}});f.pending[1].resolve({default_roots:[]});await sync;
+  assert.equal(f.get("setup-start").disabled,true);
+  vm.runInContext("setIndexBusy(false)",f.ctx);
+  assert.equal(f.get("setup-start").disabled,false);
+});
+test("index completion cannot enable setup start while its roots are unavailable",async()=>{
+  const f=fixture();const sync=f.sync();
+  vm.runInContext("setIndexBusy(false)",f.ctx);
+  assert.equal(f.get("setup-start").disabled,true);
+  f.pending[0].reject(Error("offline"));f.pending[1].resolve({default_roots:[]});await sync;
+  assert.equal(f.get("setup-start").disabled,true);
 });

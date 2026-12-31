@@ -10,7 +10,7 @@ function fixture(){
     $:id=>nodes[id]??={textContent:"",style:{},hidden:false,disabled:false},
     api:async url=>url==="/api/status"?{default_roots:["default-a","default-b"]}:{roots:{"default-a":{enabled:false},custom:{enabled:true}}},
     postJSON:async(url,payload)=>{posts.push({url,roots:Array.from(payload.roots)});},
-    setTimeout(){return 1;},clearTimeout(){},JOB_POLL_MS:100,PROGRESS_HIDE_MS:1000,progressTimer:0,
+    setTimeout(){return 1;},clearTimeout(){},JOB_POLL_MS:100,PROGRESS_HIDE_MS:1000,progressTimer:0,setupState:{ready:true,saving:false},
     t:key=>key,dateLocale:()=>"en",fmtEta:()=>"",statusLabel:k=>k
   });
   vm.runInContext(source.slice(source.indexOf("function rootPathKey("),source.indexOf("function renderRoots(")),ctx);

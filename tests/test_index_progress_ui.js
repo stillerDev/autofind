@@ -16,7 +16,7 @@ function fixture(progress) {
     setTimeout: fn => { timers.push(fn); return timers.length; },
     setInterval: fn => { timers.push(fn); return timers.length; },
     clearTimeout(){}, clearInterval(){},
-    PROGRESS_HIDE_MS: 1000, JOB_POLL_MS: 100, progressTimer:0,
+    PROGRESS_HIDE_MS: 1000, JOB_POLL_MS: 100, progressTimer:0,setupState:{ready:true,saving:false},
     t: key=>key, dateLocale:()=> "en", fmtEta:()=>"", statusLabel: v=>v,
     finishOnboarding(){finished++;}, showScreen(name){screens.push(name);}, load(){refreshed++;}, loadStats(){stats++;}
   });

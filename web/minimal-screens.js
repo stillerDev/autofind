@@ -771,7 +771,7 @@ let indexBusy = false;
 function setIndexBusy(busy) {
   indexBusy = busy;
   $("launcher-start").disabled = busy;
-  $("setup-start").disabled = busy;
+  $("setup-start").disabled = busy || !setupState.ready || setupState.saving;
   $("settings-save-reindex").disabled = busy;
 }
 
@@ -896,7 +896,7 @@ function renderSetupRoots() {
 function setSetupRootsReady(ready) {
   setupState.ready = ready;
   $("setup-add").disabled = !ready;
-  $("setup-start").disabled = !ready;
+  $("setup-start").disabled = !ready || indexBusy || setupState.saving;
   for (const box of $("setup-roots").querySelectorAll("input[data-root]")) box.disabled = !ready;
 }
 

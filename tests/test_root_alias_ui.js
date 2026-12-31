@@ -16,7 +16,7 @@ test("launcher does not re-add default Windows alias of a disabled saved root",a
   const ctx=vm.createContext({
     $:()=>({style:{}}),api:async url=>url==="/api/status"?{default_roots:[alias,other]}:{roots:{[configured]:{enabled:false}}},
     postJSON:async(_url,payload)=>posts.push(Array.from(payload.roots)),
-    setTimeout:()=>1,clearTimeout(){},JOB_POLL_MS:100,PROGRESS_HIDE_MS:100,progressTimer:0,
+    setTimeout:()=>1,clearTimeout(){},JOB_POLL_MS:100,PROGRESS_HIDE_MS:100,progressTimer:0,setupState:{ready:true,saving:false},
     t:key=>key,dateLocale:()=>"en",fmtEta:()=>"",statusLabel:k=>k
   });
   helpers(ctx);
