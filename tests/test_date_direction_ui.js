@@ -2,9 +2,7 @@ const fs=require("node:fs"),path=require("node:path"),vm=require("node:vm");
 const test=require("node:test"),assert=require("node:assert/strict");
 const source=fs.readFileSync(path.join(__dirname,"..","web","app.js"),"utf8");
 
-function fixture(){
-  // A local midnight with no DST transition between the fixture dates.
-  const now=new Date(2026,0,20).getTime();
+function fixture(now=new Date(2026,0,20).getTime()){
   class FixedDate extends Date{
     constructor(...args){super(...(args.length?args:[now]));}
     static now(){return now;}
@@ -19,13 +17,13 @@ function fixture(){
 }
 test("absolute after and since select newer dates, not older dates",()=>{
   const compile=fixture();
-  assert.equal(compile("notes after 10 january 2026"),"notes modified:<10d");
-  assert.equal(compile("notes since 2026-01-10"),"notes modified:<10d");
+  assert.equal(compile("notes after 10 january 2026"),"notes modified:>=2026-01-10");
+  assert.equal(compile("notes since 2026-01-10"),"notes modified:>=2026-01-10");
 });
 test("absolute before selects older dates in both supported date forms",()=>{
   const compile=fixture();
-  assert.equal(compile("notes before 10 january 2026"),"notes modified:>10d");
-  assert.equal(compile("notes before 2026-01-10"),"notes modified:>10d");
+  assert.equal(compile("notes before 10 january 2026"),"notes modified:<2026-01-10");
+  assert.equal(compile("notes before 2026-01-10"),"notes modified:<2026-01-10");
 });
 
 
@@ -54,5 +52,15 @@ test("invalid calendar dates are not silently rolled into another month",()=>{
   for(const query of ["notes after 31 february 2025","notes before 2025-02-29","notes after 0 january 2026"]){
     assert.equal(compile(query),query);
   }
-  assert.match(compile("notes after 29 february 2024"),/^notes modified:<\d+d$/);
+  assert.match(compile("notes after 29 february 2024"),/^notes modified:>=2024-02-29$/);
+});
+
+
+test("absolute bare date produces a stable calendar-day filter instead of previous-day duration",()=>{
+  const compile=fixture();
+  assert.equal(compile("notes 10 january 2026"),"notes modified:2026-01-10");
+  assert.equal(compile("notes 2026-01-10"),"notes modified:2026-01-10");
+  const later=fixture(new Date(2026,1,20).getTime());
+  assert.equal(later("notes 2026-01-10"),compile("notes 2026-01-10"));
+  assert.equal(later("notes after 10 january 2026"),compile("notes after 10 january 2026"));
 });

@@ -101,6 +101,71 @@ class FilterTests(unittest.TestCase):
         self.assertFalse(query.matches(r"C:\src\main.js", "code", 100, now))
 
 
+    def test_absolute_modified_day_and_directions_do_not_depend_on_now(self):
+        from datetime import datetime
+
+        start = datetime(2026,1,10).timestamp()
+        end = datetime(2026,1,11).timestamp()
+        before = datetime(2026,1,9,23,59).timestamp()
+        during = datetime(2026,1,10,12).timestamp()
+        after = datetime(2026,1,11,12).timestamp()
+        for now in (datetime(2026,1,20).timestamp(),datetime(2026,2,20).timestamp()):
+            exact = parse("modified:2026-01-10",now).modified
+            self.assertIsNotNone(exact)
+            self.assertTrue(exact.matches(during))
+            self.assertTrue(exact.matches(start))
+            self.assertFalse(exact.matches(before))
+            self.assertFalse(exact.matches(end))
+            newer = parse("modified:>=2026-01-10",now).modified
+            self.assertTrue(newer.matches(during))
+            self.assertTrue(newer.matches(after))
+            self.assertFalse(newer.matches(before))
+            older = parse("modified:<2026-01-10",now).modified
+            self.assertTrue(older.matches(before))
+            self.assertFalse(older.matches(start))
+            self.assertFalse(older.matches(during))
+            strict_newer = parse("modified:>2026-01-10",now).modified
+            through = parse("modified:<=2026-01-10",now).modified
+            self.assertFalse(strict_newer.matches(during))
+            self.assertTrue(strict_newer.matches(end))
+            self.assertTrue(through.matches(during))
+            self.assertFalse(through.matches(end))
+
+
+    def test_absolute_modified_bounds_follow_23_and_25_hour_local_days(self):
+        from datetime import datetime
+        from unittest.mock import patch
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            eastern = ZoneInfo("America/New_York")
+        except ZoneInfoNotFoundError:
+            self.skipTest("IANA timezone database unavailable")
+
+        class EasternDateTime(datetime):
+            # Inject local-wall-clock semantics without changing the OS timezone.
+            def timestamp(self):
+                return datetime(self.year, self.month, self.day, self.hour,
+                                self.minute, self.second, self.microsecond,
+                                tzinfo=eastern).timestamp()
+
+        for iso, hours in (("2026-03-08",23),("2026-11-01",25)):
+            with self.subTest(iso=iso), patch("core.query.datetime", EasternDateTime):
+                window = parse("modified:"+iso,self.now).modified
+                start = datetime.fromisoformat(iso).replace(tzinfo=eastern).timestamp()
+                end = start + hours*3600
+                self.assertAlmostEqual(window.low,start)
+                self.assertAlmostEqual(window.high,end,delta=0.001)
+                self.assertTrue(window.matches(end-1))
+                self.assertFalse(window.matches(end))
+
+    def test_invalid_absolute_dates_do_not_become_a_filter(self):
+        for value in ("2025-02-29",">=2026-02-31","2026-00-01"):
+            query = parse("modified:"+value,self.now)
+            self.assertIsNone(query.modified)
+            self.assertTrue(query.hints)
+
+
 class IntentTests(unittest.TestCase):
     def setUp(self):
         self.now = time.time()

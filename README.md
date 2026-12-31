@@ -236,6 +236,7 @@ already contains a `key:value`, the intent compiler leaves it alone.
 | `ext:rs` | exact extension |
 | `in:"C:\Docs"` | only inside this folder (Windows paths keep their backslashes; no trailing slash) |
 | `modified:<7d` | changed within a window: `1h`, `7d`, `30d`, `7d..30d` |
+| `modified:2026-01-10` | fixed local calendar day; `modified:>=2026-01-10` means on/after, `modified:<2026-01-10` means before. Absolute dates do not drift in saved searches. |
 | `size:>2mb` | `>`, `<` or `1mb..10mb` |
 | `lang:python` | language family of the extension (`rust`, `python`, `javascript`, `typescript`, `go`, `java`, `kotlin`, `c`, `cpp`, `csharp`, `ruby`, `php`, `shell`, `sql`, `html`, `css`, `swift`, `lua`, `vue`, `svelte`, `json`, `yaml`, `toml`, `markdown`) |
 | `name:config` / `content:timeout` | match the filename / the contents only |

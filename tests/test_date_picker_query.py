@@ -6,6 +6,7 @@ from unittest.mock import patch
 from core import api
 from core.config import IndexConfig
 from core.embed import HashingEmbedder
+from core.query import understand
 from core.store import Store
 
 
@@ -20,6 +21,8 @@ def test_calendar_date_intersects_query_and_alias_time_window(tmp_path):
             when = datetime.combine(today - timedelta(days=days_ago), datetime.min.time()).timestamp()
             writer.record_name_only(str(tmp_path / name), 1, when, "", "text")
         writer.set_alias("oldfiles", "modified:>30d")
+        exact_day = (today - timedelta(days=10)).isoformat()
+        writer.save_search("modified:" + exact_day, "fixed day")
         writer.commit()
     finally:
         writer.close()
@@ -46,3 +49,14 @@ def test_calendar_date_intersects_query_and_alias_time_window(tmp_path):
         assert hits("oldfiles",since) == []
         assert hits("modified:<7d",since) == ["recent.txt"]
         assert hits("modified:>30d",(today - timedelta(days=90)).isoformat()) == ["older.txt"]
+        assert hits("modified:>="+exact_day) == ["middle.txt", "recent.txt"]
+        assert hits("modified:<"+exact_day) == ["older.txt"]
+        reader = handler._store()
+        try:
+            saved = reader.saved_searches()[0]["query"]
+        finally:
+            reader.close()
+        for advance in (0,30):
+            fixed_now = datetime.combine(today+timedelta(days=advance),datetime.min.time()).timestamp()
+            with patch.object(api,"understand",side_effect=lambda text, now=fixed_now: understand(text,now)):
+                assert hits(saved) == ["middle.txt"]

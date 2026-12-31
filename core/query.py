@@ -19,10 +19,11 @@ Unknown `key:value` falls back to a literal term instead of returning nothing.
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from fnmatch import fnmatchcase
 
 from .config import MAX_TEXT_FIELD_CHARS
@@ -471,9 +472,29 @@ def _parse_size(value: str) -> float | None:
 
 
 def parse_modified(value: str, now: float | None = None) -> Range | None:
-    """`<7d` = within a week, `>30d` = older than a month, `7d..30d` = the gap."""
+    """Relative ages or fixed local calendar dates and their comparison bounds."""
     now = time.time() if now is None else now
     text = value.strip()
+    absolute = re.fullmatch(r"(<=|>=|<|>)?(\d{4}-\d{2}-\d{2})", text)
+    if absolute:
+        operator, iso = absolute.groups()
+        try:
+            day = datetime.fromisoformat(iso)
+            start = day.timestamp()
+            # Advance the calendar, not a fixed 86400 seconds: local days can
+            # span 23 or 25 hours across daylight saving time transitions.
+            end = (day + timedelta(days=1)).timestamp()
+        except (ValueError, OverflowError, OSError):
+            return None
+        if operator == ">=":
+            return Range(start, None)
+        if operator == ">":
+            return Range(end, None)
+        if operator == "<":
+            return Range(None, math.nextafter(start, -math.inf))
+        if operator == "<=":
+            return Range(None, math.nextafter(end, -math.inf))
+        return Range(start, math.nextafter(end, -math.inf))
     if ".." in text:
         first, _, second = text.partition("..")
         left, right = _parse_duration(first), _parse_duration(second)
@@ -981,6 +1002,7 @@ def cheat_sheet() -> list[tuple[str, str]]:
         ('in:"C:\\Docs"', "только внутри папки"),
         ("path:src", "подстрока пути"),
         ("modified:<7d", "изменён за неделю"),
+        ("modified:2026-01-10", "точная местная дата; >= / < для абсолютных границ"),
         ("size:>2mb", "размер больше 2 МБ"),
         ("lang:python", "семейство языка"),
         ("name:config", "только имя файла"),

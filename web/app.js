@@ -317,8 +317,7 @@ const MONTH_PATTERN = Object.keys(MONTH_NUMBERS).join("|");
 
 /* Turn plain phrases into the duration tokens the index understands. The
    server already compiles relative phrases, but doing it here makes the
-   conversion visible in the query and covers absolute dates the grammar has
-   no rule for ("after 1 march", "\u043f\u043e\u0441\u043b\u0435 1 \u043c\u0430\u0440\u0442\u0430", "\u0434\u043e 2024-01-01"). */
+   conversion visible in the query, including fixed calendar dates ("after 1 march", "\u043f\u043e\u0441\u043b\u0435 1 \u043c\u0430\u0440\u0442\u0430", "\u0434\u043e 2024-01-01"). */
 function naturalDateCompile(raw) {
   const text = String(raw || "");
   if (/(?:^|\s)(?:modified|in|path):/.test(text)) return { query: text, changes: [] };
@@ -336,11 +335,15 @@ function naturalDateCompile(raw) {
     if (changes.some((item) => start < item.end && end > item.start)) return;
     changes.push({ start, end, phrase, token });
   };
-  const calendarTime = (year, month, day) => {
+  const calendarToken = (year, month, day, direction) => {
     const date = new Date(year, month - 1, day);
     // JavaScript normalizes Feb 31 to March instead of rejecting it.
-    if (date.getFullYear() !== year || date.getMonth() + 1 !== month || date.getDate() !== day) return NaN;
-    return date.getTime();
+    if (date.getFullYear() !== year || date.getMonth() + 1 !== month || date.getDate() !== day) return "";
+    const iso = [String(year).padStart(4, "0"), String(month).padStart(2, "0"),
+      String(day).padStart(2, "0")].join("-");
+    // Keep an absolute calendar selection absolute across saved searches.
+    const comparison = direction === "before" || direction === "\u0434\u043e" ? "<" : direction ? ">=" : "";
+    return "modified:" + comparison + iso;
   };
   // Day + month [+ year], optionally preceded by a direction word.
   const absRe = new RegExp(
@@ -352,28 +355,16 @@ function naturalDateCompile(raw) {
     const day = Number(match[2]);
     const month = MONTH_NUMBERS[match[3].toLowerCase()];
     const year = match[4] ? Number(match[4]) : new Date().getFullYear();
-    const target = calendarTime(year, month, day);
-    if (!Number.isFinite(target)) continue;
-    const days = Math.max(0, Math.round((Date.now() - target) / 86400000));
-    const direction = (match[1] || "").toLowerCase();
-    const token = direction === "before" || direction === "\u0434\u043e"
-      ? `modified:>${days}d`
-      : direction ? `modified:<${days}d`
-        : `modified:${days}d..${days + 1}d`;
+    const token = calendarToken(year, month, day, (match[1] || "").toLowerCase());
+    if (!token) continue;
     apply(match.index, match.index + match[0].length, match[0], token);
   }
   // ISO date with or without a direction word.
   const isoRe = /(?:(after|before|since|\u043f\u043e\u0441\u043b\u0435|\u0434\u043e|\u0441)\s+)?(\d{4}-\d{2}-\d{2})/gi;
   while ((match = isoRe.exec(text))) {
     const [year, month, day] = match[2].split("-").map(Number);
-    const target = calendarTime(year, month, day);
-    if (!Number.isFinite(target)) continue;
-    const days = Math.max(0, Math.round((Date.now() - target) / 86400000));
-    const direction = (match[1] || "").toLowerCase();
-    const token = direction === "before" || direction === "\u0434\u043e"
-      ? `modified:>${days}d`
-      : direction ? `modified:<${days}d`
-        : `modified:${days}d..${days + 1}d`;
+    const token = calendarToken(year, month, day, (match[1] || "").toLowerCase());
+    if (!token) continue;
     apply(match.index, match.index + match[0].length, match[0], token);
   }
   // Relative phrases: explicit tokens, so the query itself explains the filter.
