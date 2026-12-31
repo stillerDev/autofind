@@ -136,12 +136,12 @@ check("real detailed mode keeps its blurred fon.jpg",
   mcss.includes("body.detailed .detailed-bg { display: block; }"));
 check("hotkey capture asks for one key at a time",
   js.includes('"minimal.capture.first"') && js.includes('"minimal.capture.second"') &&
-  js.includes("captured.push(label)") && js.includes('captured.join(" + ")') &&
+  js.includes("modifiers.add(label)") && js.includes("chordFromLabels([...modifiers, label])") &&
   !js.includes('t("minimal.capture")'));
 check("hotkey capture prompts are localized",
   ["Press the first key", "Нажмите первую клавишу", "按第一个键"].every((s) => i18n.includes(s)));
 check("hotkey capture restores the old keys on Escape",
-  js.includes("original") && js.includes("Escape") && js.includes("keyEvent.preventDefault()"));
+  js.includes('keyEvent.key === "Escape"') && js.includes("finish();") && js.includes("keyEvent.preventDefault()"));
 check("buttons use SVG arrows, not text glyphs",
   (html.match(/class="arrow-icon"/g) || []).length === 2 &&
   !html.includes("←") && !html.includes("→"));

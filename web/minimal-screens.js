@@ -64,6 +64,7 @@ function showScreen(name) {
   syncThemeControls();
   syncMenuStyle();
   if (name === "settings") { syncScreenSettings(); loadCompareAvailability(); }
+  if (name === "settings" || name === "launcher") refreshToggleHotkey();
   if (name === "setup") syncSetup();
 }
 
@@ -219,9 +220,8 @@ langSelect.addEventListener("change", () => {
   applyMinimalLanguage();
 });
 
-/* The launcher asks for each key in turn: press Alt, then Space. No chord has
-   to be held while a timer runs, and the displayed keys always match the
-   stored combination. */
+/* Capture a global chord either sequentially (Alt, then Space) or held
+   together; only confirmed server settings update the displayed binding. */
 function hotkeyLabel(event) {
   const key = String(event.key || "");
   if (key === "Control" || key === "Alt" || key === "Shift") return key;
@@ -241,11 +241,12 @@ function normalizeChordPart(part) {
 }
 
 function chordFromLabels(labels) {
-  const parts = labels.map(normalizeChordPart).filter(Boolean);
+  const parts = [...new Set(labels.map(normalizeChordPart).filter(Boolean))];
   const mods = parts.filter((part) => Object.prototype.hasOwnProperty.call(HOTKEY_MODIFIERS, part));
-  const key = parts.find((part) => !Object.prototype.hasOwnProperty.call(HOTKEY_MODIFIERS, part)) || "";
+  const keys = parts.filter((part) => !Object.prototype.hasOwnProperty.call(HOTKEY_MODIFIERS, part));
+  if (!mods.length || keys.length !== 1 || !/^(?:[a-z]|space|enter|tab)$/.test(keys[0])) return "";
   mods.sort((a, b) => HOTKEY_MODIFIERS[a] - HOTKEY_MODIFIERS[b]);
-  return [...mods, key].filter(Boolean).join("+");
+  return [...mods, keys[0]].join("+");
 }
 
 function labelsFromChord(chord) {
@@ -256,53 +257,106 @@ function labelsFromChord(chord) {
 }
 
 let captureTimeout = 0;
+let hotkeyRevision = 0;
+let savingHotkey = false;
+
+function renderToggleHotkey(data) {
+  const chord = data?.hotkeys?.toggle?.[0] || "";
+  const markup = labelsFromChord(chord).map((part) => "<kbd>" + esc(part) + "</kbd>").join("");
+  for (const id of ["scr-hotkey", "launcher-hotkey"]) {
+    const host = $(id);
+    if (host) host.innerHTML = markup || "—";
+  }
+  return chord;
+}
+
+function hotkeyNote(message) {
+  const host = $("launcher-hotkey-note");
+  if (host) {
+    host.textContent = message;
+    host.hidden = !message;
+  }
+}
+
+async function refreshToggleHotkey() {
+  const revision = hotkeyRevision;
+  try {
+    const data = await api("/api/hotkeys");
+    if (revision !== hotkeyRevision || capturingHotkey || savingHotkey) return;
+    renderToggleHotkey(data);
+  } catch (error) {
+    hotkeyNote(t("minimal.note.error", { error: error.message }));
+  }
+}
+
+async function saveToggleHotkey(chord) {
+  // A partial map is interpreted as defaults for missing actions by the API.
+  // Read the full configured map before updating just the launcher toggle.
+  const data = await api("/api/hotkeys");
+  const saved = await postJSON("/api/hotkeys", {
+    hotkeys: { ...data.hotkeys, toggle: [chord] },
+  });
+  const actual = renderToggleHotkey(saved);
+  if (actual !== chord) throw new Error(t("minimal.hotkey.invalid"));
+  hotkeyNote(t("minimal.hotkey.restart"));
+}
 
 $("hotkey-change").addEventListener("click", (event) => {
   event.stopImmediatePropagation();
+  if (capturingHotkey || savingHotkey) return;
   capturingHotkey = true;
+  hotkeyRevision += 1;
+  hotkeyNote("");
   const button = event.currentTarget;
-  const keys = [...document.querySelectorAll(".hotkey-row kbd")];
-  const original = keys.map((node) => node.textContent);
-  const captured = [];
-  keys.forEach((node) => { node.textContent = "…"; });
+  const modifiers = new Set();
   button.textContent = t("minimal.capture.first");
 
-  function finish(restore) {
-    if (restore) keys.forEach((node, index) => { node.textContent = original[index]; });
+  function finish() {
     button.textContent = t("minimal.change");
     capturingHotkey = false;
     clearTimeout(captureTimeout);
     document.removeEventListener("keydown", capture, true);
   }
 
-  const capture = (keyEvent) => {
+  const capture = async (keyEvent) => {
     keyEvent.preventDefault();
     keyEvent.stopImmediatePropagation();
     if (keyEvent.key === "Escape") {
-      finish(true);
+      finish();
       return;
     }
-    const label = hotkeyLabel(keyEvent);
-    if (!label || captured.includes(label)) return;
-    captured.push(label);
-    keys.forEach((node, index) => { node.textContent = captured[index] || "…"; });
-    if (captured.length < keys.length) {
+    if (keyEvent.repeat) return;
+    const label = normalizeChordPart(hotkeyLabel(keyEvent));
+    for (const [pressed, mod] of [
+      [keyEvent.ctrlKey, "ctrl"], [keyEvent.altKey, "alt"],
+      [keyEvent.shiftKey, "shift"], [keyEvent.metaKey, "meta"],
+    ]) {
+      if (pressed) modifiers.add(mod);
+    }
+    if (Object.prototype.hasOwnProperty.call(HOTKEY_MODIFIERS, label)) {
+      modifiers.add(label);
       button.textContent = t("minimal.capture.second");
       return;
     }
-    const chord = chordFromLabels(captured);
-    remember("autofind.minimal.hotkey", captured.join(" + "));
-    // The native shell reads hotkeys.json, not localStorage. Persist the
-    // toggle there too, or the first-run screen would change only the label.
-    if (chord) {
-      try { postJSON("/api/hotkeys", { hotkeys: { toggle: [chord] } }); } catch (error) { /* keep local flag */ }
+    const chord = chordFromLabels([...modifiers, label]);
+    finish();
+    if (!chord) {
+      hotkeyNote(t("minimal.hotkey.invalid"));
+      return;
     }
-    finish(false);
+    savingHotkey = true;
+    button.disabled = true;
+    try {
+      await saveToggleHotkey(chord);
+    } catch (error) {
+      hotkeyNote(t("minimal.note.error", { error: error.message }));
+    } finally {
+      savingHotkey = false;
+      button.disabled = false;
+    }
   };
   document.addEventListener("keydown", capture, true);
-  // A half-entered chord must never leave the button stuck on "second key"
-  // with a capture listener intercepting every subsequent keypress.
-  captureTimeout = setTimeout(() => finish(true), 5000);
+  captureTimeout = setTimeout(finish, 5000);
 });
 
 /* ------------------------------------------------------- settings content */
@@ -389,13 +443,6 @@ async function syncScreenSettings() {
   syncToggle("set-compact", custom.compact);
   syncToggle("set-ext", custom.showExt);
   syncToggle("set-detailed", custom.detailed);
-  try {
-    const saved = localStorage.getItem("autofind.minimal.hotkey");
-    if (saved) {
-      $("scr-hotkey").innerHTML = saved.split(" + ")
-        .map((part) => `<kbd>${esc(part)}</kbd>`).join("");
-    }
-  } catch (error) { /* the default combination stays */ }
   try {
     const [rules, status, stats] = await Promise.all([
       api("/api/rules"), api("/api/status"), api("/api/stats"),
