@@ -198,6 +198,13 @@ def kind_for(path: str | Path) -> str:
 
 
 def sha256_file(path: str | Path, chunk: int = 1 << 20) -> bytes:
+    if type(chunk) is int and chunk == 1 << 20:
+        # Python 3.11+ hashes a blocking binary file with one reusable
+        # readinto buffer. Avoid allocating a 1 MiB bytes object on every
+        # iteration, especially for small Office files and screenshots.
+        with open(path, "rb") as handle:
+            return hashlib.file_digest(handle, "sha256").digest()
+    # Explicit non-default chunks retain the existing read(n) semantics.
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
         while True:
