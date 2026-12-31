@@ -775,36 +775,44 @@ async function startIndex(advance = false, selectedRoots = null) {
   // Schedule the next poll only after its predecessor has finished. A slow
   // request must not paint an old running state after the terminal state.
   const poll = async () => {
+    let job;
     try {
-      const job = await api("/api/progress");
-      if (job.running) {
-        setProgress(job.position || 0, job.total || 0, job.elapsed || 0, job.status || "", true);
-        progressTimer = setTimeout(poll, JOB_POLL_MS);
-        return;
-      }
-
-      setIndexBusy(false);
-      if (job.error || !job.result) {
-        setProgress(job.position || 0, job.total || 0, job.elapsed || 0, job.status || "", true);
-        paint("idx-status", job.error
-          ? t("minimal.progress.error", { error: job.error })
-          : t("minimal.progress.stopped"));
-        return;
-      }
-
-      setProgress(job.position || 0, job.total || 0, job.elapsed || 0, job.status || "", false);
-      paintWidth("idx-bar", "100%");
-      paint("idx-percent", "100%");
-      paint("idx-status", t("minimal.progress.done"));
-      hideProgressSoon();
-      if (advance) {
-        finishOnboarding();
-        showScreen("launcher");
-      }
+      job = await api("/api/progress");
     } catch (error) {
+      // Losing the progress response does not mean the index stopped.
+      // Keep submission locked and retry without hammering the backend.
       paint("idx-status", t("minimal.progress.error", { error: error.message }));
-      setIndexBusy(false);
+      progressTimer = setTimeout(poll, JOB_POLL_MS * 3);
+      return;
     }
+    if (job.running) {
+      setProgress(job.position || 0, job.total || 0, job.elapsed || 0, job.status || "", true);
+      progressTimer = setTimeout(poll, JOB_POLL_MS);
+      return;
+    }
+
+    setIndexBusy(false);
+    if (job.error || !job.result) {
+      setProgress(job.position || 0, job.total || 0, job.elapsed || 0, job.status || "", true);
+      paint("idx-status", job.error
+        ? t("minimal.progress.error", { error: job.error })
+        : t("minimal.progress.stopped"));
+      return;
+    }
+
+    setProgress(job.position || 0, job.total || 0, job.elapsed || 0, job.status || "", false);
+    paintWidth("idx-bar", "100%");
+    paint("idx-percent", "100%");
+    paint("idx-status", t("minimal.progress.done"));
+    hideProgressSoon();
+    if (advance && !$("setup-screen").hidden) {
+      finishOnboarding();
+      showScreen("launcher");
+    }
+    // The newly indexed files and counts should be visible without a manual
+    // refresh. load() itself defers the repaint if a settings screen is open.
+    loadStats();
+    load();
   };
   progressTimer = setTimeout(poll, JOB_POLL_MS);
 }

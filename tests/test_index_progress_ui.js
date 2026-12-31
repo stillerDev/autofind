@@ -8,7 +8,7 @@ const minimal = fs.readFileSync(path.join(web, "minimal-screens.js"), "utf8");
 const classic = fs.readFileSync(path.join(web, "app.js"), "utf8");
 function fixture(progress) {
   const nodes = {}, timers = [];
-  let starts = 0, finished = 0;
+  let starts = 0, finished = 0, refreshed = 0, stats = 0, screens = [];
   const ctx = vm.createContext({
     $: id => nodes[id] ??= {textContent:"", style:{}, disabled:false},
     api: async url => url === "/api/status" ? {default_roots:["fixture-root"]} : url === "/api/rules" ? {roots:{}} : progress(),
@@ -18,10 +18,10 @@ function fixture(progress) {
     clearTimeout(){}, clearInterval(){},
     PROGRESS_HIDE_MS: 1000, JOB_POLL_MS: 100, progressTimer:0,
     t: key=>key, dateLocale:()=> "en", fmtEta:()=>"", statusLabel: v=>v,
-    finishOnboarding(){finished++;}, showScreen(){}
+    finishOnboarding(){finished++;}, showScreen(name){screens.push(name);}, load(){refreshed++;}, loadStats(){stats++;}
   });
   vm.runInContext(minimal.slice(minimal.indexOf("let hideProgressTimer"),minimal.indexOf('$("launcher-start").addEventListener')),ctx);
-  return {ctx,nodes, timers, starts:()=>starts, finished:()=>finished};
+  return {ctx,nodes, timers, starts:()=>starts, finished:()=>finished, refreshed:()=>refreshed, stats:()=>stats,screens};
 }
 test("failed index never reaches 100% and stays on setup", async () => {
   const f = fixture(() => ({running:false,position:30,total:100,error:"disk"}));
@@ -59,4 +59,32 @@ test("classic cancelled progress is not displayed at 100% as ready", () => {
   vm.runInContext('paintJob({running:false,position:30,total:100,status:"cancelled",result:null})',ctx);
   assert.notEqual(nodes.bar.style.width,"100%");
   assert.notEqual(nodes["progress-label"].textContent,"panel.ready");
+});
+
+
+test("transient minimal progress failure does not unlock a still-running index",async()=>{
+  let n=0;
+  const f=fixture(()=>{if(n++===0)throw Error("offline");return {running:false,result:{indexed:2}};});
+  await vm.runInContext("startIndex()",f.ctx);
+  await f.timers.shift()();
+  assert.equal(f.nodes["launcher-start"].disabled,true);
+  assert.equal(f.timers.length,1);
+  await f.timers.shift()();
+  assert.equal(f.nodes["launcher-start"].disabled,false);
+  assert.equal(f.nodes["idx-status"].textContent,"minimal.progress.done");
+});
+test("successful minimal indexing refreshes results and file statistics",async()=>{
+  const f=fixture(()=>({running:false,result:{indexed:2}}));
+  await vm.runInContext("startIndex()",f.ctx);
+  await f.timers.shift()();
+  assert.equal(f.refreshed(),1);
+  assert.equal(f.stats(),1);
+});
+test("finishing an index does not reopen launcher after the user dismissed setup",async()=>{
+  const f=fixture(()=>({running:false,result:{indexed:2}}));
+  await vm.runInContext("startIndex(true)",f.ctx);
+  f.nodes["setup-screen"]={hidden:true};
+  await f.timers.shift()();
+  assert.equal(f.finished(),0);
+  assert.deepEqual(f.screens,[]);
 });
