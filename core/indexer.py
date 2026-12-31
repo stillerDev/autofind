@@ -34,7 +34,7 @@ from .config import IndexConfig
 from .extract.dates import find_doc_date
 from .group import dhash
 from .images import load_image, thumbnail_bytes, visual_features
-from .index_checkpoint import indexing_checkpoint_policy
+from .index_checkpoint import indexing_checkpoint_policy, indexing_temp_store_policy
 from .index_decide import assert_snapshot_current, metadata_is_unchanged
 from .index_extract import _extract_batch_job, _extract_image_job, _extract_text_job
 from .index_finalize import (
@@ -252,7 +252,7 @@ def run_index(
         yield from emit(deferred_heavy)
 
     extract_started = time.perf_counter()
-    with indexing_checkpoint_policy(store):
+    with indexing_checkpoint_policy(store), indexing_temp_store_policy(store):
         try:
             _run_extraction_stream(
                 decided_entries(), config, store, embedder, visual, stats,
