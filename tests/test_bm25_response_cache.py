@@ -1,0 +1,116 @@
+"""A cold FTS5 page must not become a persistent stale warm-result cache."""
+import json
+import threading
+import time
+import urllib.request
+
+import pytest
+
+from core import api, store
+from core.config import IndexConfig
+from core.embed import HashingEmbedder
+
+
+@pytest.mark.parametrize("clock", ["0", "1"])
+def test_warm_ranker_publication_invalidates_cached_fts_page(tmp_path, monkeypatch, clock):
+    monkeypatch.setenv("AUTOFIND_GENERATION_CLOCK", clock)
+    monkeypatch.setattr(store, "INRAM_BM25_MIN_CHUNKS", 1)
+    cfg = IndexConfig(home=tmp_path / "home")
+    cfg.ensure_home()
+    e = HashingEmbedder()
+    store.clear_bm25_cache()
+    with store.Store(cfg.db_path, e.name, e.dim, ram_bm25=False) as w:
+        for i in range(80):
+            fid = w.upsert_file(str(tmp_path / f"document-{i:03}.txt"), 100, 1, str(i), "text")
+            # SQLite strict AND and RAM BM25's per-token scoring are allowed
+            # to produce different result universes; expose the transition.
+            text = ("invoice report together" if i < 10 else
+                    "invoice " * (1 + i % 4) if i < 45 else "report " * (1 + i % 3))
+            w.replace_chunks(fid, text)
+    started = threading.Event()
+    release = threading.Event()
+    original_build = store.bm25mod.InRamBM25.build
+
+    def delayed_build(rows):
+        started.set()
+        if not release.wait(5):
+            raise RuntimeError("test timed out waiting for build release")
+        return original_build(rows)
+
+    monkeypatch.setattr(store.bm25mod.InRamBM25, "build", staticmethod(delayed_build))
+    calls = []
+    original_run = api.Handler._run_search
+
+    def counted(self, *args, **kwargs):
+        calls.append(1)
+        return original_run(self, *args, **kwargs)
+
+    monkeypatch.setattr(api.Handler, "_run_search", counted)
+    server, base = api.start_server(cfg.db_path, cfg, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def get(suffix=""):
+        # No history mutation: this makes the cold response deterministic and
+        # keeps its DB generation stamp unchanged across the BM25 publication.
+        with urllib.request.urlopen(base + "api/search?q=invoice+report&warmup=1" + suffix,
+                                    timeout=10) as r:
+            return json.load(r)
+
+    try:
+        cold = get()
+        assert started.wait(2)
+        assert get() == cold and len(calls) == 1
+        release.set()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with store._BM25_LOCK:
+                if store._BM25.get("index") is not None:
+                    break
+            time.sleep(.01)
+        else:
+            pytest.fail("warm BM25 ranker did not publish")
+        warm = get()
+        assert len(calls) == 2, "stale FTS page reused after in-memory BM25 publication"
+        fresh = get("&nonce=separate-request")
+        warm.pop("ms", None)
+        fresh.pop("ms", None)
+        cold.pop("ms", None)
+        assert warm == fresh
+        assert warm != cold, "fixture should expose cold vs warm candidate difference"
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        store.clear_bm25_cache()
+
+
+def test_response_token_does_not_wait_behind_ranker_write():
+    entered = threading.Event()
+    release = threading.Event()
+    done = threading.Event()
+    result = []
+
+    def writer():
+        with store._BM25_LOCK:
+            entered.set()
+            release.wait(5)
+
+    def reader():
+        result.append(store.bm25_response_token())
+        done.set()
+
+    a = threading.Thread(target=writer, daemon=True)
+    b = threading.Thread(target=reader, daemon=True)
+    a.start()
+    try:
+        assert entered.wait(2)
+        b.start()
+        assert done.wait(.5), "response-stamp lookup waited for the ranker lock"
+        assert result == [None]
+    finally:
+        release.set()
+        a.join(2)
+        b.join(2)
+    assert store.bm25_response_token() is not None

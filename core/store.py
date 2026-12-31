@@ -74,6 +74,29 @@ _FILEVEC_CACHE = file_vector_store.CACHE
 _FILEVEC_LOCK = file_vector_store.LOCK
 
 
+def _publish_bm25_index_locked(index) -> None:
+    """Track actual ranker replacement separately from the build generation."""
+    if _BM25.get("index") is not index:
+        _BM25["publication"] = int(_BM25.get("publication", 0)) + 1
+    _BM25["index"] = index
+
+
+def bm25_response_token() -> tuple[int, int] | None:
+    """Cache generation + publication, or no proof while the ranker swaps.
+
+    FTS5 and in-memory BM25 can rank the same corpus differently. A cache
+    entry from the cold ranker must therefore expire on warm publication,
+    even though SQLite data_version is unchanged. Never wait behind a sidecar
+    write merely to check a response-cache key.
+    """
+    if not _BM25_LOCK.acquire(blocking=False):
+        return None
+    try:
+        return (int(_BM25.get("generation", 0)), int(_BM25.get("publication", 0)))
+    finally:
+        _BM25_LOCK.release()
+
+
 def clear_bm25_cache() -> None:
     """Drop the cached ranker and release its sidecar file handle."""
     _clear_bm25_cache(_BM25, _BM25_LOCK, bm25mod.SealedSegmentBM25)
@@ -2332,7 +2355,7 @@ class Store:
                     return _BM25["index"]
                 side = self._load_sealed_bm25(fp) if clock is None else None
                 if side is not None:
-                    _BM25["index"] = side
+                    _publish_bm25_index_locked(side)
                     _BM25["key"] = key
                     _BM25["source_path"] = key[0]
                     _BM25["fp"] = fp
@@ -2342,7 +2365,7 @@ class Store:
                 # as long as some earlier server run built its sidecar.
                 side = self._load_bm25_memmap(fp)
                 if side is not None:
-                    _BM25["index"] = side
+                    _publish_bm25_index_locked(side)
                     _BM25["key"] = key
                     _BM25["fp"] = fp
                     return side
@@ -2485,7 +2508,7 @@ class Store:
                                             pass
                                     raise RuntimeError("BM25 source changed before cache publication")
                         with _BM25_LOCK:
-                            _BM25["index"] = index
+                            _publish_bm25_index_locked(index)
                             _BM25["key"] = build_key
                             _BM25["source_path"] = build_key[0]
                             _BM25["fp"] = build_fp
@@ -2516,7 +2539,7 @@ class Store:
                 if _BM25.get("stale_fp") != build_token:
                     index = self._load_sealed_bm25(fp)
                     if index is not None:
-                        _BM25["index"] = index
+                        _publish_bm25_index_locked(index)
                         _BM25["key"] = key
                         _BM25["source_path"] = key[0]
                         _BM25["fp"] = fp
@@ -2566,7 +2589,7 @@ class Store:
             # milliseconds and costs no private memory.
             side = self._load_bm25_memmap(fp)
             if side is not None:
-                _BM25["index"] = side
+                _publish_bm25_index_locked(side)
                 _BM25["key"] = key
                 _BM25["source_path"] = key[0]
                 _BM25["fp"] = fp
@@ -2649,7 +2672,7 @@ class Store:
     def _install_bm25_locked(self, index, fp=None) -> None:
         """Caller should hold _BM25_LOCK; it is reentrant for the sealed rebuild."""
         old = _BM25.get("index")
-        _BM25["index"] = index
+        _publish_bm25_index_locked(index)
         _BM25["key"] = (str(self.path), *self._stamps())
         _BM25["source_path"] = str(self.path)
         _BM25["fp"] = fp if fp is not None else _BM25.get("fp")

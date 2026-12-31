@@ -87,7 +87,7 @@ from .query import Range, understand
 from .scanner import dedupe_roots
 from .search import search_page, visual_text_search
 from .server_lifetime import ManagedHTTPServer, ProfileRelease, ServerLifetime
-from .store import Store, VectorCache, clear_bm25_cache, clear_text_caches
+from .store import Store, VectorCache, bm25_response_token, clear_bm25_cache, clear_text_caches
 from .store_personal import save_search_query
 
 # Keep the existing internal state handles available to local API tests while
@@ -359,13 +359,18 @@ def _response_cache_stamp(store: Store) -> tuple | None:
     A verified optional result-generation clock shares cache entries across
     pooled readers without invalidating them on history-only writes. Legacy
     or unverified databases fall back to connection-local data_version.
-    Sealed/locked indexes never share rendered plaintext responses.
+    Sealed/locked indexes never share rendered plaintext responses. The BM25
+    publication token also distinguishes a cold FTS5 ranker from the warm
+    in-memory ranker, independent of SQLite's content generation.
     """
     from .packed_content import identity
 
     if not store.readonly or store.conn.in_transaction or vault_mod.current() is not None:
         return None
     try:
+        ranker = bm25_response_token()
+        if ranker is None:
+            return None
         file_id = identity(store.path)
         if file_id is None or file_id != store._packed_file_identity:
             return None
@@ -377,17 +382,19 @@ def _response_cache_stamp(store: Store) -> tuple | None:
             return None
         if verified is not None and result_generation is not None:
             if (result_generation("result") != verified or identity(store.path) != file_id
-                    or vault_mod.current() is not None or store.conn.in_transaction):
+                    or vault_mod.current() is not None or store.conn.in_transaction
+                    or bm25_response_token() != ranker):
                 return None
-            return ("result-clock", file_id, verified)
+            return ("result-clock", file_id, verified, ranker)
         after = store.conn.execute("PRAGMA data_version").fetchone()[0]
-        if before != after or identity(store.path) != file_id or vault_mod.current() is not None:
+        if (before != after or identity(store.path) != file_id
+                or vault_mod.current() is not None or bm25_response_token() != ranker):
             return None
         nonce = store._response_cache_nonce
         if nonce is None:
             nonce = uuid.uuid4().hex
             store._response_cache_nonce = nonce
-        return (file_id, nonce, after)
+        return (file_id, nonce, after, ranker)
     except (sqlite3.Error, OSError):
         return None
 
