@@ -500,6 +500,9 @@ def _mirror_image_vectors(conn: sqlite3.Connection) -> None:
             f"CREATE VIRTUAL TABLE IF NOT EXISTS {table} USING vec0("
             f"image_id INTEGER PRIMARY KEY, embedding FLOAT[{dim}] distance_metric=cosine)"
         )
+        if os.environ.get("AUTOFIND_BOUNDED_IMAGE_MIRROR", "0") == "1":
+            _mirror_image_dimension(conn, dim, table)
+            continue
         rows = conn.execute(
             "SELECT owner_id, vec FROM vectors WHERE owner_type='image' AND dim = ?",
             (dim,),
@@ -508,6 +511,36 @@ def _mirror_image_vectors(conn: sqlite3.Connection) -> None:
             conn, table, "image_id",
             ((int(row[0]), vecstore.dequantize_vector(row[1], dim).tobytes()) for row in rows),
         )
+
+
+def _mirror_image_dimension(conn: sqlite3.Connection, dim: int, table: str) -> None:
+    # Keep packed rows and expanded float payloads bounded, rather than holding
+    # an additional full image index beside the database pager.
+    # The old list conversion finished before inserting anything. Do not leave
+    # a partially mirrored dimension if a later blob is malformed.
+    # Savepoint release must not commit an otherwise implicit writer transaction:
+    # the Store owns the surrounding commit.
+    if not conn.in_transaction:
+        conn.execute("BEGIN")
+    conn.execute("SAVEPOINT af_image_mirror")
+    try:
+        cursor = conn.execute(
+            "SELECT owner_id, vec FROM vectors WHERE owner_type='image' AND dim = ?",
+            (dim,),
+        )
+        try:
+            while rows := cursor.fetchmany(1024):
+                conn.executemany(
+                    f"INSERT OR REPLACE INTO {table}(image_id, embedding) VALUES (?, ?)",
+                    [(int(row[0]), vecstore.dequantize_vector(row[1], dim).tobytes()) for row in rows],
+                )
+        finally:
+            cursor.close()
+    except BaseException:
+        conn.execute("ROLLBACK TO af_image_mirror")
+        raise
+    finally:
+        conn.execute("RELEASE af_image_mirror")
 
 
 def prepare_vectors(conn: sqlite3.Connection, dim: int, writable: bool = True) -> str:
