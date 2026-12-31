@@ -521,7 +521,7 @@ function renderHotkeys() {
       .map(([action, info]) => `${t(`hotkeys.action.${action}`)}: ${chordLabel(info.effective || "")}`);
     const invalid = Object.entries(native)
       .filter(([, info]) => info && (info.status === "invalid" || (info.status === "disabled" && info.chord)))
-      .map(([action, info]) => chordLabel(info.chord || "") + " (" + t("hotkeys.action." + action) + ")");
+      .map(([action, info]) => chordLabel(info.chord || "") + " (" + t(`hotkeys.action.${action}`) + ")");
     if (invalid.length) {
       messages.push(t("hotkeys.invalid", { list: invalid.join(", ") }));
       conflict = true;
