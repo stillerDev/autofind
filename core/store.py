@@ -60,6 +60,10 @@ from .store_text_codec import TEXT_BLOCK_CHARS as TEXT_BLOCK_CHARS
 from .store_text_codec import pack_text as _pack_text
 from .store_text_codec import unpack_text as _unpack_text
 
+_TYPO_CACHE_TERMS = 128
+_TYPO_CACHE_MIN_ROWS = 128
+_TYPO_CACHE_TERM_CHARS = 128
+
 try:
     from afmask import char_mask_lowered as _rust_char_mask_lowered
 except ImportError:
@@ -1191,6 +1195,9 @@ class Store:
         self.conn.row_factory = sqlite3.Row
         self.conn.create_function("regexp", 2, _regexp, deterministic=True)
         self._vec_key: tuple | None = None
+        self._typo_lock = threading.Lock()
+        self._typo_corrections: OrderedDict[str, str | None] = OrderedDict()
+        self._typo_stamp: tuple | None = None
         self._regex_texts: list[tuple[int, str]] = []
         self._regex_text_version: int | None = None
         self._regex_text_bytes = 0
@@ -3302,6 +3309,9 @@ class Store:
         """
         self._flush_pending_fts()
         if self.sealed:
+            with self._typo_lock:
+                self._typo_corrections.clear()
+                self._typo_stamp = None
             # chunks_vocab rides chunks_fts, which paranoid mode drops from
             # disk; the in-RAM BM25 prefix scan covers near-terms instead.
             return []
@@ -3339,25 +3349,85 @@ class Store:
             return None
         return " ".join(out)
 
-    def _correct_term(self, term: str) -> str | None:
-        """The closest vocabulary term to `term`, or None if it is spelled right.
+    def _typo_data_version(self) -> int | None:
+        # Distinct statement text avoids sharing a cached prepared PRAGMA
+        # with the concurrent fuzzy worker's name-cache generation probe.
+        try:
+            row = self.conn.execute("PRAGMA data_version -- typo cache").fetchone()
+            return int(row[0]) if row is not None else None
+        except (sqlite3.Error, TypeError, ValueError):
+            return None
 
-        A 2-character prefix range keeps the candidate list small: the words
-        that could be one or two edits away almost always start the same way,
-        and a full-vocabulary pass would cost more than the query it fixes.
-        """
+    def _typo_cache_token(self) -> tuple | None:
+        """Prove the vocabulary belongs to this unsealed committed reader."""
+        if not self.readonly or self.conn.in_transaction or vault_mod.current() is not None:
+            return None
+        try:
+            version = self._typo_data_version()
+            identity = packed_content.identity(self.path)
+            if version is None or identity is None or identity != self._packed_file_identity:
+                return None
+            sealed = self.conn.execute(
+                "SELECT COALESCE((SELECT value FROM meta WHERE key='sealed'),'0') /* typo cache */"
+            ).fetchone()
+            if sealed is None or sealed[0] != "0":
+                return None
+            schema = self.conn.execute("PRAGMA schema_version -- typo cache").fetchone()[0]
+            if (self._typo_data_version() != version
+                    or packed_content.identity(self.path) != identity
+                    or self.conn.in_transaction or vault_mod.current() is not None):
+                return None
+            return identity, version, schema
+        except (sqlite3.Error, OSError, TypeError, ValueError):
+            return None
+
+    def _correct_term(self, term: str) -> str | None:
+        """The closest vocabulary term, caching only expensive committed scans."""
         if len(term) < 4 or not term[:2].isalpha():
             return None
+        with self._typo_lock:
+            eligible = (self.readonly and not self.conn.in_transaction
+                        and vault_mod.current() is None and len(term) <= _TYPO_CACHE_TERM_CHARS)
+            if not eligible:
+                self._typo_corrections.clear()
+                self._typo_stamp = None
+            if eligible and term in self._typo_corrections:
+                token = self._typo_cache_token()
+                if token is not None and token == self._typo_stamp:
+                    value = self._typo_corrections[term]
+                    self._typo_corrections.move_to_end(term)
+                    return value
+                self._typo_corrections.clear()
+                self._typo_stamp = None
+
+            # Capture a cheap version before reading. Run the full proof
+            # only when the scan is expensive enough to cache.
+            version = self._typo_data_version() if eligible else None
+            try:
+                result, scanned = self._scan_correction(term)
+            except sqlite3.Error:
+                return None  # a transient SQL failure must never become cached
+            if version is not None and scanned >= _TYPO_CACHE_MIN_ROWS:
+                token = self._typo_cache_token()
+                if token is not None and token[1] == version:
+                    if token != self._typo_stamp:
+                        self._typo_corrections.clear()
+                        self._typo_stamp = token
+                    self._typo_corrections[term] = result
+                    self._typo_corrections.move_to_end(term)
+                    while len(self._typo_corrections) > _TYPO_CACHE_TERMS:
+                        self._typo_corrections.popitem(last=False)
+            return result
+
+    def _scan_correction(self, term: str) -> tuple[str | None, int]:
+        """Canonical 4000-term prefix scorer; also report its scan size."""
         prefix = term[:2]
-        try:
-            rows = self.conn.execute(
-                "SELECT term FROM chunks_vocab WHERE term >= ? AND term < ? LIMIT 4000",
-                (prefix, prefix + "\U0010ffff"),
-            ).fetchall()
-        except sqlite3.Error:
-            return None
+        rows = self.conn.execute(
+            "SELECT term FROM chunks_vocab WHERE term >= ? AND term < ? LIMIT 4000",
+            (prefix, prefix + "\U0010ffff"),
+        ).fetchall()
         if not rows:
-            return None
+            return None, 0
         import difflib
 
         best: tuple[float, str] | None = None
@@ -3365,7 +3435,7 @@ class Store:
         for row in rows:
             candidate = str(row["term"])
             if candidate == term:
-                return None
+                return None, len(rows)
             if abs(len(candidate) - len(term)) > 2 or not candidate.isalpha():
                 continue
             # SequenceMatcher cannot match more characters than the multiset
@@ -3379,7 +3449,7 @@ class Store:
             ratio = difflib.SequenceMatcher(None, term, candidate).ratio()
             if ratio >= 0.8 and (best is None or ratio > best[0]):
                 best = (ratio, candidate)
-        return best[1] if best else None
+        return (best[1] if best else None), len(rows)
 
     def packed_index(self) -> tuple[np.ndarray, np.ndarray]:
         """Every file's packed sign bits as one (rows, bytes) uint8 array,
@@ -4122,6 +4192,9 @@ class Store:
             self._invalidate_vectors()
 
     def close(self) -> None:
+        with self._typo_lock:
+            self._typo_corrections.clear()
+            self._typo_stamp = None
         with packed_content.LOCK:
             packed_content.clear(self)
         # The pack, if one was checked out, goes back to the process-wide cache
