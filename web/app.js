@@ -2311,16 +2311,26 @@ async function saveNote(fileId) {
   const seq = state.previewSeq;
   const area = $("note-input");
   const text = area ? area.value : "";
+  // Serialize writes per file: network processing order cannot undo a later
+  // Save. Capture each draft before waiting, and let unrelated files proceed.
+  const key = Number(fileId);
+  const writes = state.noteWrites ??= new Map();
+  const previous = writes.get(key);
+  const write = () => api("/api/note", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: fileId, text }),
+  });
+  const pending = previous ? previous.catch(() => {}).then(write) : write();
+  writes.set(key, pending);
   try {
-    await api("/api/note", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: fileId, text }),
-    });
-    if (seq === state.previewSeq && Number(fileId) === state.previewId) state.noteText = text;
+    await pending;
+    if (seq === state.previewSeq && key === state.previewId) state.noteText = text;
     toast(ui("notes.saved"));
   } catch (error) {
     toast(error.message);
+  } finally {
+    if (writes.get(key) === pending) writes.delete(key);
   }
 }
 
