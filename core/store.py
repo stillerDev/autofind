@@ -2482,11 +2482,57 @@ class Store:
         return int(self.conn.execute("SELECT COUNT(*) FROM images").fetchone()[0])
 
     def image_rows(self, limit: int = 200, offset: int = 0) -> list[sqlite3.Row]:
-        return self.conn.execute(
-            "SELECT i.id, i.path, i.width, i.height, i.ocr_text, i.file_id, f.mtime "
-            "FROM images i LEFT JOIN files f ON f.id = i.file_id ORDER BY f.mtime DESC LIMIT ? OFFSET ?",
-            (limit, offset),
-        ).fetchall()
+        # A shallow page can often be proved entirely inside a bounded
+        # prefix of the existing file-mtime index. Exclude the cutoff tie
+        # itself; a full page then outranks every omitted file, including
+        # orphan images (whose canonical files.mtime is NULL). The probe is
+        # one SQL snapshot and never assumes that every recent file is an image.
+        # Tiny image sets are cheaper to enumerate directly than probing files.
+        if (limit > 0 and offset >= 0 and offset + limit <= 2048
+                and self.conn.execute("SELECT 1 FROM images LIMIT 1 OFFSET 511").fetchone() is not None):
+            try:
+                rows = self.conn.execute(
+                    "SELECT i.id, i.path, i.width, i.height, i.ocr_text, i.file_id, chosen.mtime "
+                    "FROM (SELECT i.id, r.mtime FROM file_rows r INDEXED BY idx_files_mtime "
+                    "CROSS JOIN images i INDEXED BY idx_images_file ON i.file_id = r.id "
+                    "CROSS JOIN dirs d ON d.dir_id = r.dir_id "
+                    "WHERE r.mtime > COALESCE((SELECT mtime FROM file_rows INDEXED BY idx_files_mtime "
+                    "ORDER BY mtime DESC LIMIT 1 OFFSET 4096), ?) "
+                    "ORDER BY r.mtime DESC, i.id ASC LIMIT ? OFFSET ?) chosen "
+                    "JOIN images i ON i.id = chosen.id ORDER BY chosen.mtime DESC, chosen.id ASC",
+                    (float("-inf"), limit, offset),
+                ).fetchall()
+                if len(rows) == limit:
+                    return rows
+            except sqlite3.OperationalError as exc:
+                if "no such " not in str(exc):
+                    raise
+
+        try:
+            # For sparse images, cutoff ties, and deep pages, retain every
+            # canonical LEFT JOIN candidate. Sort IDs and mtimes only, so
+            # even a deep OFFSET does not stage every image's OCR BLOB.
+            # The previous images-table scan returned equal mtimes in rowid
+            # order; preserve that order explicitly.
+            return self.conn.execute(
+                "SELECT i.id, i.path, i.width, i.height, i.ocr_text, i.file_id, chosen.mtime "
+                "FROM (SELECT i.id, CASE WHEN d.dir_id IS NOT NULL THEN r.mtime END AS mtime "
+                "FROM images i NOT INDEXED LEFT JOIN file_rows r ON r.id = i.file_id "
+                "LEFT JOIN dirs d ON d.dir_id = r.dir_id "
+                "ORDER BY mtime DESC, i.id ASC LIMIT ? OFFSET ?) chosen "
+                "JOIN images i ON i.id = chosen.id ORDER BY chosen.mtime DESC, chosen.id ASC",
+                (limit, offset),
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such " not in str(exc):
+                raise
+            # A genuinely read-only legacy index may still have the original
+            # files table rather than the compact directory representation.
+            return self.conn.execute(
+                "SELECT i.id, i.path, i.width, i.height, i.ocr_text, i.file_id, f.mtime "
+                "FROM images i LEFT JOIN files f ON f.id = i.file_id ORDER BY f.mtime DESC LIMIT ? OFFSET ?",
+                (limit, offset),
+            ).fetchall()
 
     # --------------------------------------------------------------- search
 
