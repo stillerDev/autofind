@@ -1686,7 +1686,7 @@ class Handler(BaseHTTPRequestHandler):
             # same grouping all_tags() uses.
             try:
                 tag_count = int(store.conn.execute(
-                    "SELECT COUNT(*) FROM (SELECT 1 FROM tags GROUP BY lower(tag))"
+                    "SELECT COUNT(*) FROM (SELECT 1 FROM tags GROUP BY af_tag_lower(tag))"
                 ).fetchone()[0])
             except sqlite3.Error:
                 tag_count = 0

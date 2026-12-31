@@ -259,7 +259,7 @@ class HttpContractTests(unittest.TestCase):
             )
             store.conn.executemany(
                 "INSERT INTO tags(file_id, tag, added_at) VALUES(1, ?, 0)",
-                [(f"tag{index:04d}",) for index in range(1005)],
+                [(f"tag{index:04d}",) for index in range(1005)] + [("\u0420\u0410\u0411\u041e\u0422\u0410",), ("\u0440\u0430\u0431\u043e\u0442\u0430",)],
             )
             store.commit()
         finally:
@@ -306,7 +306,7 @@ class HttpContractTests(unittest.TestCase):
     def test_audit_counts_all_tags(self):
         status, body, _ = self._get("api/audit")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["personal"]["tags"], 1005)
+        self.assertEqual(json.loads(body)["personal"]["tags"], 1006)
 
 
 if __name__ == "__main__":

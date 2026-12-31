@@ -77,7 +77,7 @@ def tags_for(conn: sqlite3.Connection, file_ids: Iterable[int]) -> dict[int, lis
         try:
             rows = conn.execute(
                 "SELECT file_id, MIN(tag) AS tag FROM tags WHERE file_id IN "
-                f"({','.join('?' * len(block))}) GROUP BY file_id, lower(tag) ORDER BY lower(tag)",
+                f"({','.join('?' * len(block))}) GROUP BY file_id, af_tag_lower(tag) ORDER BY af_tag_lower(tag)",
                 block,
             ).fetchall()
         except sqlite3.OperationalError as exc:
@@ -92,7 +92,7 @@ def all_tags(conn: sqlite3.Connection, limit: int = 200) -> list[dict]:
     try:
         rows = conn.execute(
             "SELECT MIN(tag) AS tag, COUNT(DISTINCT file_id) AS n FROM tags "
-            "GROUP BY lower(tag) ORDER BY n DESC, lower(tag) LIMIT ?",
+            "GROUP BY af_tag_lower(tag) ORDER BY n DESC, af_tag_lower(tag) LIMIT ?",
             (limit,),
         ).fetchall()
     except sqlite3.OperationalError as exc:
@@ -108,13 +108,13 @@ def set_tag(conn: sqlite3.Connection, file_id: int, tag: str, on: bool = True) -
     if on:
         conn.execute(
             "INSERT INTO tags(file_id, tag, added_at) SELECT ?, ?, ? "
-            "WHERE NOT EXISTS (SELECT 1 FROM tags WHERE file_id = ? AND lower(tag) = lower(?)) "
+            "WHERE NOT EXISTS (SELECT 1 FROM tags WHERE file_id = ? AND af_tag_lower(tag) = af_tag_lower(?)) "
             "ON CONFLICT(file_id, tag) DO NOTHING",
             (int(file_id), clean, time.time(), int(file_id), clean),
         )
     else:
         conn.execute(
-            "DELETE FROM tags WHERE file_id = ? AND lower(tag) = lower(?)",
+            "DELETE FROM tags WHERE file_id = ? AND af_tag_lower(tag) = af_tag_lower(?)",
             (int(file_id), clean),
         )
     return on

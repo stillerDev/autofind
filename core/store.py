@@ -1215,6 +1215,8 @@ class Store:
         self._generation_batch_started = False
         self.conn.row_factory = sqlite3.Row
         self.conn.create_function("regexp", 2, _regexp, deterministic=True)
+        # SQLite lower() is ASCII-only; match Unicode query normalization.
+        self.conn.create_function("af_tag_lower", 1, str.lower, deterministic=True)
         self._vec_key: tuple | None = None
         self._typo_lock = threading.Lock()
         self._typo_corrections: OrderedDict[str, str | None] = OrderedDict()
@@ -4213,8 +4215,8 @@ class Store:
         params.append(len({tag.lower() for tag in clean}))
         try:
             rows = self.conn.execute(
-                "SELECT file_id FROM tags WHERE lower(tag) IN "
-                f"({marks}){restriction} GROUP BY file_id HAVING COUNT(DISTINCT lower(tag)) = ?",
+                "SELECT file_id FROM tags WHERE af_tag_lower(tag) IN "
+                f"({marks}){restriction} GROUP BY file_id HAVING COUNT(DISTINCT af_tag_lower(tag)) = ?",
                 params,
             ).fetchall()
         except sqlite3.OperationalError as exc:

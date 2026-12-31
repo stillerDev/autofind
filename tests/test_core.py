@@ -748,6 +748,23 @@ class TagCollectionTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_non_ascii_tags_have_the_same_case_insensitive_semantics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store, ids = self._store_with_files(tmp, ["a.txt", "b.txt"])
+            try:
+                upper, lower = "\u0420\u0410\u0411\u041e\u0422\u0410", "\u0440\u0430\u0431\u043e\u0442\u0430"
+                store.set_tag(ids[0], upper)
+                store.set_tag(ids[1], lower)
+                self.assertEqual(store.file_ids_for_tags([upper]), set(ids))
+                self.assertEqual(store.file_ids_for_tags([upper], {ids[0]}), {ids[0]})
+                store.set_tag(ids[0], lower)
+                self.assertEqual(store.tags_for([ids[0]])[ids[0]], [upper])
+                self.assertEqual(store.all_tags(), [{"tag": upper, "count": 2}])
+                store.set_tag(ids[0], lower, on=False)
+                self.assertEqual(store.file_ids_for_tags([lower]), {ids[1]})
+            finally:
+                store.close()
+
     def test_collections_are_union_and_names_are_case_insensitive(self):
         with tempfile.TemporaryDirectory() as tmp:
             store, ids = self._store_with_files(tmp, ["a.txt", "b.txt", "c.txt"])
