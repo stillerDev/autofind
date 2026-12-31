@@ -123,6 +123,8 @@ class InRamBM25:
 
     @classmethod
     def build(cls, rows: Iterable[tuple[int, str]]) -> InRamBM25:
+        if os.environ.get("AUTOFIND_COMPACT_BM25_BUILD", "0") == "1":
+            return cls._build_compact(rows)
         started = time.perf_counter()
         # `rows` may be a generator over the chunk table: consuming it lazily
         # keeps one document's text alive at a time instead of all 322 MB of
@@ -182,6 +184,73 @@ class InRamBM25:
         flat_tfs = np.concatenate(tfs_parts) if tfs_parts else np.empty(0, dtype=np.uint16)
         return cls(_narrow(id_array), doc_len, avgdl, vocab_blob, _narrow(vocab_offsets), _narrow(indptr), flat_pos, flat_tfs,
                    time.perf_counter() - started)
+
+    @classmethod
+    def _build_compact(cls, rows: Iterable[tuple[int, str]]) -> InRamBM25:
+        """Same CSR, smaller transient term/posting representation.
+
+        Singletons (common for identifiers, hashes and source code) store one
+        packed integer rather than two Python array objects and map entries.
+        Upgrade to typed posting buffers only when a second chunk contains the
+        term. Flatten directly into final arrays, without a list of views per
+        term plus concatenate copies. No plaintext temporary file or layout
+        change; works with the existing sealed and mmap writers.
+        """
+        started = time.perf_counter()
+        ids, lengths = array("q"), array("f")
+        postings: dict[str, int | tuple[array, array]] = {}
+        total = 0
+        for position, (chunk_id, text) in enumerate(rows):
+            ids.append(chunk_id)
+            tokens = tokenize(cjk_bigrams(text))
+            lengths.append(len(tokens))
+            counts: dict[str, int] = {}
+            for token in tokens:
+                counts[token] = counts.get(token, 0) + 1
+            total += len(counts)
+            for term, tf in counts.items():
+                # Keep the legacy uint16/int32 bounds even for singleton terms.
+                if tf > 65535 or position > 2**31 - 1:
+                    raise OverflowError("BM25 posting exceeds storage width")
+                previous = postings.get(term)
+                if previous is None:
+                    postings[term] = (position << 16) | tf
+                elif isinstance(previous, int):
+                    postings[term] = (
+                        array("i", [previous >> 16, position]),
+                        array("H", [previous & 65535, tf]),
+                    )
+                else:
+                    previous[0].append(position)
+                    previous[1].append(tf)
+
+        id_array = np.frombuffer(ids, dtype=np.int64)
+        doc_len = np.frombuffer(lengths, dtype=np.float32)
+        avgdl = float(doc_len.mean()) if len(doc_len) else 1.0
+        sorted_terms = sorted(postings)
+        vocab_offsets = np.zeros(len(sorted_terms) + 1, dtype=np.int64)
+        indptr = np.zeros(len(sorted_terms) + 1, dtype=np.int64)
+        flat_pos = np.empty(total, dtype=np.int32)
+        flat_tfs = np.empty(total, dtype=np.uint16)
+        vocab = bytearray()
+        at = 0
+        for index, term in enumerate(sorted_terms):
+            vocab.extend(term.encode("utf-8"))
+            vocab_offsets[index + 1] = len(vocab)
+            entry = postings.pop(term)
+            if isinstance(entry, int):
+                flat_pos[at] = entry >> 16
+                flat_tfs[at] = entry & 65535
+                at += 1
+            else:
+                positions, tfs = entry
+                size = len(positions)
+                flat_pos[at:at + size] = np.frombuffer(positions, dtype=np.int32)
+                flat_tfs[at:at + size] = np.frombuffer(tfs, dtype=np.uint16)
+                at += size
+            indptr[index + 1] = at
+        return cls(_narrow(id_array), doc_len, avgdl, bytes(vocab), _narrow(vocab_offsets),
+                   _narrow(indptr), flat_pos, flat_tfs, time.perf_counter() - started)
 
     def to_arrays(self) -> dict:
         """npz-ready dict of the CSR - the sealed sidecar stores exactly this."""
