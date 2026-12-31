@@ -592,17 +592,62 @@ def _exclude_directory_scopes(index, matched: np.ndarray, prefixes: Sequence[str
                     matched[row] = False
 
 
+def _simple_glob_masks(masks: Sequence[str]) -> bool:
+    # Custom type tabs most often use suffix globs (*.pdf, *.tar.gz) and
+    # substring globs (*screenshot*). Complex or ambiguous masks keep fnmatch.
+    if len(masks) > 32:
+        return False
+    for mask in masks:
+        if not mask.startswith("*") or len(mask) > 4096 or mask != mask.lower():
+            return False
+        literal = mask[1:-1] if mask.endswith("*") else mask[1:]
+        if not literal or any(ch in literal for ch in "*?[]/\\\x00"):
+            return False
+    return True
+
+
+def _basename_glob_mask(index, masks: Sequence[str]) -> np.ndarray:
+    """Exact OR of simple globs against the packed lowercased paths."""
+    from itertools import islice
+
+    found = np.zeros(len(index), dtype=bool)
+    blob = memoryview(index.path_lower_array)
+    offsets = index.path_lower_offsets
+    for mask in dict.fromkeys(masks):
+        if mask.endswith("*"):
+            found |= _basename_mask(index, mask[1:-1])
+            continue
+        suffix = mask[1:]
+        # The suffix contains no separator or NUL, so a match ending at
+        # the record delimiter must belong to the final basename.
+        needle = suffix.encode("utf-8", "surrogatepass")
+        matches = re.compile(re.escape(needle) + rb"\x00").finditer(blob)
+        while True:
+            ends = np.fromiter((m.end() for m in islice(matches, 4096)), dtype=np.int64)
+            if not len(ends):
+                break
+            rows = np.searchsorted(offsets, ends, side="left") - 1
+            exact = ends == offsets[rows + 1]
+            found[rows[exact]] = True
+            for row in rows[~exact].tolist():
+                # Malformed embedded/trailing NULs need string accessor parity.
+                base = index.path(row).lower().rsplit("\\", 1)[-1].rsplit("/", 1)[-1]
+                if base.endswith(suffix):
+                    found[row] = True
+    return found
+
+
 def _simple_index_filters(parsed: ParsedQuery) -> bool:
     """Whether all row predicates are backed by the compact file arrays."""
     if not any((
         parsed.exts, parsed.not_exts, parsed.kinds, parsed.not_kinds, parsed.in_paths,
         parsed.modified, parsed.size, parsed.not_contents, parsed.not_content_phrases, parsed.not_paths,
-        parsed.names, parsed.not_names, parsed.not_in_paths,
+        parsed.names, parsed.not_names, parsed.not_in_paths, parsed.masks,
         parsed.tags, parsed.collections, parsed.ocr_terms, parsed.email_from, parsed.email_subject,
     )):
         return False
     return not any((
-        any(term.field != "name" for term in parsed.terms), parsed.masks,
+        any(term.field != "name" for term in parsed.terms), not _simple_glob_masks(parsed.masks),
         parsed.contents, parsed.regexes,
         parsed.not_regexes, parsed.symbols,
     ))
@@ -690,7 +735,7 @@ def _listing(
             and not parsed.kinds and not parsed.not_kinds
             and parsed.size is None and not parsed.not_contents and not parsed.not_content_phrases
             and not parsed.not_paths and not parsed.not_in_paths
-            and not parsed.names and not parsed.not_names
+            and not parsed.names and not parsed.not_names and not parsed.masks
             and (parsed.modified is not None or since is not None)
         )
         if only_date_bounds:
@@ -765,6 +810,17 @@ def _listing(
                 matched &= index.sizes <= parsed.size.high
         if since is not None:
             matched &= index.mtimes >= since
+        if parsed.masks:
+            mask_positions = np.flatnonzero(matched)
+            if len(mask_positions) < max(64, len(index) // 32):
+                from fnmatch import fnmatchcase
+
+                for position in mask_positions.tolist():
+                    base = basename(index.path(position).lower())
+                    if not any(fnmatchcase(base, mask) for mask in parsed.masks):
+                        matched[position] = False
+            else:
+                matched &= _basename_glob_mask(index, parsed.masks)
         for fragment in parsed.names:
             matched &= _basename_mask(index, fragment)
         for fragment in parsed.not_names:
