@@ -33,10 +33,26 @@ class HashingEmbedder:
     # the vector channel at all, or honestly return nothing.
     semantic = False
 
-    def encode_passages(self, texts: Iterable[str]) -> np.ndarray:
+    def encode_passages(self, texts: Iterable[str], *, deduplicate: bool = False) -> np.ndarray:
         # Materialise first: a generator is always truthy, so `if texts` used to
         # send an empty one into np.vstack([]) and crash the indexing run.
-        vectors = [self._vector(text) for text in texts]
+        if deduplicate and type(self) is HashingEmbedder:
+            # Exact repeated passages in one large document (logs, repetitive
+            # reports) need only one computation, but keep every matrix row
+            # and original order for the unchanged floating-point mean. Never
+            # retain entries across calls or cache arbitrary large strings.
+            cache: dict[str, np.ndarray] = {}
+            vectors = []
+            for text in texts:
+                eligible = type(text) is str and len(text) <= 4096
+                vector = cache.get(text) if eligible else None
+                if vector is None:
+                    vector = self._vector(text)
+                    if eligible and len(cache) < 128:
+                        cache[text] = vector
+                vectors.append(vector)
+        else:
+            vectors = [self._vector(text) for text in texts]
         return np.vstack(vectors) if vectors else np.zeros((0, DIM), np.float32)
 
     def encode_query(self, text: str) -> np.ndarray:

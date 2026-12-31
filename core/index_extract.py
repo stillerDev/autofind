@@ -159,7 +159,8 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
     # The built-in hashing encoder consumes one string at a time. Avoid a
     # second document-sized list of overlapping chunk strings for large files;
     # custom/semantic encoders and small files keep their existing list input.
-    if type(encoder) is HashingEmbedder and len(text) >= 65536:
+    large_hash = type(encoder) is HashingEmbedder and len(text) >= 65536
+    if large_hash:
         norm = normalize(text)
         spans = chunk_spans(norm, config.chunk_chars, config.chunk_overlap)
         passages = (norm[start:end] for start, end in spans)
@@ -168,7 +169,10 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
         norm, spans, passages = content.text, content.spans, content.chunks
     timing["chunk"] = time.perf_counter() - mark
     mark = time.perf_counter()
-    vectors = encoder.encode_passages(passages)
+    if large_hash:
+        vectors = encoder.encode_passages(passages, deduplicate=True)
+    else:
+        vectors = encoder.encode_passages(passages)
     timing["embed"] = time.perf_counter() - mark
     mark = time.perf_counter()
     # Compressing the text and hashing it is CPU work the worker can do while
