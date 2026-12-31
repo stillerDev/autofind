@@ -375,14 +375,26 @@ def rules_for_roots(home: Path, roots) -> dict[str, dict]:
     """
     stored = read_index_rules(home)
     global_exclusions = list(stored.get("exclusions") or [])
+    saved_roots = stored["roots"]
+    # Path equality uses the platform's case rules (Windows drive/folder
+    # spellings are case-insensitive, POSIX is not). Normalising the lexical
+    # path avoids touching unrelated saved drives just to compare their keys.
+    by_path: dict[Path, dict] = {}
+    for name, saved_rule in saved_roots.items():
+        by_path.setdefault(Path(os.path.abspath(name)), saved_rule)
     result: dict[str, dict] = {}
     for raw in roots:
         path = Path(raw).expanduser()
-        keys = {str(path), str(path.resolve())}
-        rule: dict = next(
-            (stored["roots"][key] for key in keys if key in stored["roots"]),
-            {},
-        )
+        rule = saved_roots.get(str(path))
+        if rule is None:
+            rule = by_path.get(Path(os.path.abspath(path)))
+        if rule is None:
+            try:
+                rule = by_path.get(path.resolve())
+            except (OSError, RuntimeError):
+                pass
+        if rule is None:
+            rule = {}
         if rule.get("enabled") is False:
             continue
         result[str(path)] = {
@@ -416,6 +428,8 @@ def _validate_index_rules(payload) -> dict:
     for raw_path, rule in raw_roots.items():
         if not isinstance(raw_path, str) or not isinstance(rule, dict):
             raise ValueError("each root must map to a rule object")
+        if not raw_path.strip():
+            raise ValueError("invalid root path")
         path = str(Path(raw_path.strip()).expanduser())
         if not path or len(path) > MAX_PATH_CHARS:
             raise ValueError("invalid root path")
