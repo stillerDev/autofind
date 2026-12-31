@@ -1482,7 +1482,11 @@ function wire() {
     if (event.key === "ArrowDown") { if (!state.compareActive && moveSuggest(1)) event.preventDefault(); }
     else if (event.key === "ArrowUp") { if (!state.compareActive && moveSuggest(-1)) event.preventDefault(); }
     else if (event.key === "Enter") {
-      const items = state.compareActive ? [] : currentSuggestionItems();
+      // Revalidate the input/caret, but activate the actual highlighted item.
+      // Background saved/history metadata can reorder a recomputed list
+      // without changing what the user sees in the open dropdown.
+      if (!state.compareActive) currentSuggestionItems();
+      const items = state.compareActive ? [] : ($("suggest")._items || []);
       if (!$("suggest").hidden && suggestIndex >= 0 && items[suggestIndex]) {
         event.preventDefault();
         applySuggestion(items[suggestIndex]);

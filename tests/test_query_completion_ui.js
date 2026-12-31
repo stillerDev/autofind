@@ -62,3 +62,34 @@ test("applying a token in the middle keeps caret immediately after it",()=>{
   assert.equal(f.input.value,"report ext:py trailing");
   assert.deepEqual(f.input.selection,[13,13]);
 });
+
+test("Enter activates the visibly highlighted suggestion even when saved metadata changes",()=>{
+  const f=suggestFixture();
+  let keydown;
+  f.input.addEventListener=(_,fn)=>{keydown=fn;};
+  f.ctx.q=f.input;
+  const a=app.indexOf('q.addEventListener("keydown"');
+  vm.runInContext(app.slice(a,app.indexOf('q.addEventListener("click"',a)),f.ctx);
+  f.ctx.tokenCompletions=()=>[];
+  f.ctx.state.personal={saved:[{query:"old visible"},{query:"old other"}]};
+  vm.runInContext("moveSuggest(1)",f.ctx);
+  assert.match(f.box.innerHTML,/old visible/);
+  // A background metadata refresh changes order while the dropdown is open.
+  f.ctx.state.personal={saved:[{query:"old new first"},{query:"old visible"}]};
+  keydown({key:"Enter",preventDefault(){}});
+  assert.equal(f.input.value,"old visible");
+});
+
+test("Enter does not activate a stale suggestion after input changes without repaint",()=>{
+  const f=suggestFixture();
+  let keydown;
+  f.input.addEventListener=(_,fn)=>{keydown=fn;};
+  f.ctx.q=f.input;
+  const a=app.indexOf('q.addEventListener("keydown"');
+  vm.runInContext(app.slice(a,app.indexOf('q.addEventListener("click"',a)),f.ctx);
+  vm.runInContext("moveSuggest(1)",f.ctx);
+  f.input.value="new";
+  keydown({key:"Enter",preventDefault(){assert.fail("no stale selection");}});
+  assert.equal(f.input.value,"new");
+  assert.equal(f.box.hidden,true);
+});
