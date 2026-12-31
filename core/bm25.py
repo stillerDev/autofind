@@ -50,6 +50,7 @@ B = 0.75
 MAX_PREFIX_TERMS = 200  # safety cap on a prefix expansion
 SCORE_TILE = 32768
 SCORE_TILE_MIN = 250000
+_SPARSE_SINGLE_MIN_ROWS = 65536
 
 # Bumped whenever the tokenizer or the CSR layout changes: the fingerprint
 # includes it, so an old sidecar rebuilds instead of serving postings that
@@ -332,6 +333,10 @@ class InRamBM25:
         if not tokens or not len(self.vocab_offsets) > 1:
             return []
         count = len(self.ids)
+        if len(tokens) == 1 and count >= _SPARSE_SINGLE_MIN_ROWS and limit > 0 and type(self) is InRamBM25:
+            sparse = self._single_sparse_term(tokens[0], limit, allowed_chunks)
+            if sparse is not None:
+                return sparse
         scores = np.zeros(count, dtype=np.float32)
         # One token, one score. Prefix expansion matches `shift`, `shifting`,
         # `shifted` and `shiftless` for the query "shift"; summing them made a
@@ -340,7 +345,7 @@ class InRamBM25:
         # (full of `shift_jis` names) above the file defining `shift_carry`.
         # Taking the best expansion per token is what "this token matched"
         # should mean; several tokens still add up.
-        token_best = np.zeros(count, dtype=np.float32)
+        token_best = scores if len(tokens) == 1 else np.zeros(count, dtype=np.float32)
         matched_any = False
         n_terms = len(self.vocab_offsets) - 1
         for token in tokens:
@@ -372,7 +377,8 @@ class InRamBM25:
                 # the prefix scan started past it
                 self._score_index(lo - 1, token_best)
                 matched_any = True
-            scores += token_best
+            if token_best is not scores:
+                scores += token_best
         if not matched_any:
             return []
         if os.environ.get("AUTOFIND_BOUNDED_BM25_SCORE", "0") == "1":
@@ -411,6 +417,60 @@ class InRamBM25:
         top = hits[np.argpartition(-scores[hits], take - 1)[:take]]
         top = top[np.argsort(-scores[top])]
         return [(int(self.ids[i]), float(scores[i])) for i in top]
+
+    def _single_sparse_term(self, token: str, limit: int,
+                            allowed_chunks: list[int] | None) -> list[tuple[int, float]] | None:
+        """Exact sparse rank for one vocabulary posting list; None means dense fallback."""
+        if "_" in token:
+            return None
+        n_terms = len(self.vocab_offsets) - 1
+        lo, hi = 0, n_terms
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if self._term(mid) < token:
+                lo = mid + 1
+            else:
+                hi = mid
+        if lo >= n_terms or not self._term(lo).startswith(token):
+            if lo > 0 and self._term(lo - 1) == token:
+                return None  # preserve legacy insertion-point exact fallback
+            return []
+        if lo + 1 < n_terms and self._term(lo + 1).startswith(token):
+            return None
+        count = len(self.ids)
+        df = int(self.indptr[lo + 1] - self.indptr[lo])
+        # Broad postings keep the established dense and optional bounded
+        # scorer. Sparse rows need no count-sized score or token-best arrays.
+        if df > min(count // 4, 16384):
+            return None
+        positions, tfs = self._postings(lo)
+        if not df:
+            return []
+        if (len(positions) != df or positions[0] < 0 or positions[-1] >= count
+                or np.any(positions[1:] <= positions[:-1])):
+            return None
+        idf = math.log((count - df + 0.5) / (df + 0.5) + 1.0)
+        dl = self.doc_len[positions]
+        contribution = idf * (tfs * (K1 + 1.0)) / (
+            tfs + K1 * (1.0 - B + B * dl / self.avgdl)
+        )
+        scores = np.maximum(0.0, contribution.astype(np.float32))
+        # Damaged non-finite rows must follow the legacy dense rules.
+        if not np.isfinite(scores).all():
+            return None
+        hit_mask = scores != 0.0
+        if allowed_chunks is not None:
+            hit_mask &= np.isin(self.ids[positions], allowed_chunks)
+        hits = np.flatnonzero(hit_mask)
+        if not len(hits):
+            return []
+        if allowed_chunks is not None:
+            top = hits[np.lexsort((self.ids[positions[hits]], -scores[hits]))[:limit]]
+        else:
+            take = min(limit, len(hits))
+            top = hits[np.argpartition(-scores[hits], take - 1)[:take]]
+            top = top[np.argsort(-scores[top])]
+        return [(int(self.ids[positions[i]]), float(scores[i])) for i in top]
 
     def _score_index(self, index: int, scores: np.ndarray) -> None:
         """Merge this term's BM25 contribution into `scores`, keeping the best.
