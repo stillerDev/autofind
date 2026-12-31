@@ -1091,9 +1091,11 @@ class PackCache:
                           hot_path(db_path)):
             try:
                 info = candidate.stat()
-                stamps.append((info.st_mtime_ns, info.st_size))
+                # Atomic replacement can have the same size and timestamp
+                # on Windows. The file identity distinguishes those versions.
+                stamps.append((info.st_mtime_ns, info.st_size, info.st_dev, info.st_ino))
             except OSError:
-                stamps.append((0, 0))
+                stamps.append((0, 0, 0, 0))
         return tuple(stamps)
 
     def _retire_locked(self, key: str) -> None:
@@ -1173,7 +1175,10 @@ class PackCache:
             # The old mapping has to go before the file is rewritten.
             self._retire_locked(key)
             serve = build_pack(conn, db_path, dim)
-            if serve is not None:
+            if serve is not None and serve.path == pack_path(db_path):
+                # If replacement was blocked, _publish_pack serves the new
+                # temporary file but the canonical base is still old. Its
+                # epoch and hot sidecar must not be certified as fresh.
                 _write_pack_epoch(conn, epoch)
                 _unlink_quiet(hot_path(db_path))
         return serve
@@ -1261,7 +1266,7 @@ class PackCache:
         with self._lock:
             self._retire_locked(str(pack_path(db_path)))
         pack = build_pack(conn, db_path, dim)
-        if pack is not None:
+        if pack is not None and pack.path == pack_path(db_path):
             _write_pack_epoch(conn, read_epoch(conn))
             _unlink_quiet(hot_path(db_path))
         self.put(db_path, pack)

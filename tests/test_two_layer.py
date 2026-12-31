@@ -11,6 +11,7 @@ return exactly what one full scan over every row would.
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -76,7 +77,7 @@ class TwoLayerTests(unittest.TestCase):
 
     def stamp(self) -> tuple:
         info = vecstore.pack_path(self.db).stat()
-        return (info.st_mtime_ns, info.st_size)
+        return (info.st_mtime_ns, info.st_size, info.st_dev, info.st_ino)
 
     def test_appends_land_in_the_delta_and_leave_the_base_alone(self):
         conn = make_db(self.db, 50)
@@ -153,22 +154,78 @@ class TwoLayerTests(unittest.TestCase):
 
     def test_deletions_force_a_full_rebuild(self):
         conn = make_db(self.db, 30)
-        vecstore.PACKS.refresh(self.db, conn, DIM)
-        before = self.stamp()
+        try:
+            vecstore.PACKS.refresh(self.db, conn, DIM)
+            before = self.stamp()
 
-        conn.execute("DELETE FROM vectors WHERE id = 10")
-        vecstore.bump_vector_epoch(conn)
-        conn.commit()
-        add_row(conn)
+            conn.execute("DELETE FROM vectors WHERE id = 10")
+            vecstore.bump_vector_epoch(conn)
+            conn.commit()
+            add_row(conn)
 
-        vecstore.PACKS.refresh(self.db, conn, DIM)
-        self.assertNotEqual(self.stamp(), before, "a deleted row must compact, not patch")
-        pack = vecstore.PACKS.acquire(self.db, DIM, conn)
-        self.assertEqual(pack.count, 30)
-        ids = {chunk_id for chunk_id, _ in pack.search(np.ones(DIM, np.float32), 40)}
-        self.assertNotIn(10, ids)
-        vecstore.PACKS.release(self.db, pack)
-        conn.close()
+            vecstore.PACKS.refresh(self.db, conn, DIM)
+            self.assertNotEqual(self.stamp(), before, "a deleted row must compact, not patch")
+            pack = vecstore.PACKS.acquire(self.db, DIM, conn)
+            try:
+                self.assertEqual(pack.count, 30)
+                ids = {chunk_id for chunk_id, _ in pack.search(np.ones(DIM, np.float32), 40)}
+                self.assertNotIn(10, ids)
+                self.assertIn(31, ids)
+            finally:
+                vecstore.PACKS.release(self.db, pack)
+        finally:
+            conn.close()
+
+    def test_stamps_distinguish_same_size_same_mtime_replacement(self):
+        path = vecstore.pack_path(self.db)
+        path.write_bytes(b"old")
+        before = vecstore.PACKS._stamps(self.db)
+        stat = path.stat()
+        replacement = path.with_suffix(".replacement")
+        replacement.write_bytes(b"new")
+        os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        replacement.replace(path)
+        self.assertEqual(path.stat().st_mtime_ns, stat.st_mtime_ns)
+        self.assertNotEqual(vecstore.PACKS._stamps(self.db), before)
+
+    def test_temporary_refresh_does_not_mark_old_canonical_pack_as_fresh(self):
+        self._assert_temporary_pack_epoch(vecstore.PACKS.refresh)
+
+    def test_temporary_build_does_not_mark_old_canonical_pack_as_fresh(self):
+        self._assert_temporary_pack_epoch(vecstore.PACKS.build)
+
+    def _assert_temporary_pack_epoch(self, rebuild):
+        conn = make_db(self.db, 30)
+        try:
+            vecstore.PACKS.refresh(self.db, conn, DIM)
+            canonical = vecstore.pack_path(self.db)
+            conn.execute("DELETE FROM vectors WHERE id = 10")
+            vecstore.bump_vector_epoch(conn)
+            conn.commit()
+            add_row(conn)
+            original_replace = Path.replace
+
+            def locked_replace(path, target):
+                if target == canonical:
+                    raise PermissionError("fixture: pack is mapped by another reader")
+                return original_replace(path, target)
+
+            with mock.patch.object(Path, "replace", locked_replace), \
+                    mock.patch.object(vecstore.time, "sleep"):
+                fresh = rebuild(self.db, conn, DIM)
+            self.assertNotEqual(fresh.path, canonical)
+            # A restart or eviction must not validate the stale canonical base
+            # against the epoch of an unpublished replacement.
+            vecstore.PACKS.drop(self.db)
+            pack = vecstore.PACKS.acquire(self.db, DIM, conn)
+            try:
+                ids = {chunk_id for chunk_id, _ in pack.search(np.ones(DIM, np.float32), 40)}
+                self.assertNotIn(10, ids)
+                self.assertIn(31, ids)
+            finally:
+                vecstore.PACKS.release(self.db, pack)
+        finally:
+            conn.close()
 
     def test_a_reused_rowid_gets_its_new_vector(self):
         """Delete the max-id row, insert again: the freed rowid comes back.
