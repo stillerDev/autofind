@@ -27,7 +27,7 @@ import zlib
 from array import array
 from bisect import bisect_right
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import date
 from functools import lru_cache, wraps
@@ -1973,7 +1973,7 @@ class Store:
                 return True
         return False
 
-    def prune(self, known_paths: set[str], roots=None) -> int:
+    def prune(self, known_paths: Container[str], roots=None) -> int:
         """Drop disappeared files from the indexed roots only.
 
         Without `roots` this keeps the historical whole-index behaviour;

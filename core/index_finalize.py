@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Container, Sequence
 from pathlib import Path
 
 from .extract.dates import find_doc_date
@@ -20,7 +20,7 @@ def finalize_index(
     store: Store,
     stats: IndexStats,
     prune: bool,
-    seen: set[str] | None,
+    seen: Container[str] | None,
     roots: Sequence[str | Path],
     progress: Progress | None = None,
 ) -> None:

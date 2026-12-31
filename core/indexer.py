@@ -29,6 +29,7 @@ from pathlib import Path
 
 from . import lifespan
 from .chunker import chunk_spans, normalize
+from .compact_paths import CompactPathSet
 from .config import IndexConfig
 from .extract.dates import find_doc_date
 from .group import dhash
@@ -146,7 +147,15 @@ def run_index(
     # Keep filtering lazy: the next pipeline stage consumes entries in bounded
     # metadata batches rather than materialising the tree in memory.
     scan_errors: list[tuple[str, str]] = []
-    roots, scanned_entries = scan_entries(roots, config, blocked, scan_errors)
+    seen: set[str] | CompactPathSet | None = (
+        (CompactPathSet() if os.environ.get("AUTOFIND_COMPACT_SCAN_PATHS", "0") == "1" else set())
+        if prune else None
+    )
+    roots, scanned_entries = scan_entries(
+        roots, config, blocked, scan_errors,
+        shared_seen=seen if isinstance(seen, CompactPathSet) else None,
+    )
+    scan_owns_seen = isinstance(seen, CompactPathSet) and len(roots) == 1
     stats = IndexStats(scanned=0, sensitive=len(blocked), sensitive_examples=blocked[:5])
     # A store that starts empty cannot contain a stale path to preserve as a
     # rename. Snapshot this once so a fresh full build can skip one indexed SHA
@@ -157,7 +166,6 @@ def run_index(
         )
     except sqlite3.Error:
         has_indexed_rows = True
-    seen: set[str] | None = set() if prune else None
     metadata_batch_size = 256
     heavy_window_size = 256
     position = 0
@@ -198,7 +206,7 @@ def run_index(
             ready = []
             for offset, entry in enumerate(batch):
                 file_position = batch_start + offset
-                if seen is not None:
+                if seen is not None and not scan_owns_seen:
                     seen.add(entry.path)
                 was_new = False
                 try:

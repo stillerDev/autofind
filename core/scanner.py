@@ -13,6 +13,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
+from .compact_paths import CompactPathSet
 from .config import MAX_FILE_BYTES
 from .ignore import IGNORE_FILES, IgnoreSet
 from .privacy import match_reason, sensitive_dirs
@@ -221,6 +222,7 @@ def iter_entries(
     categories: frozenset[str] | set[str] | None = None,
     extra_ignore: IgnoreSet | None = None,
     scan_errors: list[tuple[str, str]] | None = None,
+    seen_paths: set[str] | CompactPathSet | None = None,
 ) -> Iterator[FileEntry]:
     """Yield supported files under every root, skipping noise directories.
 
@@ -239,7 +241,9 @@ def iter_entries(
     every regular file (only a symlinked *file* would previously have resolved
     to its target; those never matched a supported extension anyway).
     """
-    seen: set[str] = set()
+    seen: set[str] | CompactPathSet = seen_paths if seen_paths is not None else (
+        CompactPathSet() if os.environ.get("AUTOFIND_COMPACT_SCAN_PATHS", "0") == "1" else set()
+    )
     blocked = sensitive_dirs(categories) if privacy else frozenset()
     for root in roots:
         base = Path(root).expanduser()
@@ -321,7 +325,12 @@ def iter_entries(
                 if dir_resolved is None:
                     dir_resolved = str(Path(dirpath).resolve())
                 full = os.path.join(dir_resolved, name)
-                if full in seen:
+                compact_prefix = (full[:-len(name)] if isinstance(seen, CompactPathSet)
+                                  and name and "/" not in name and "\\" not in name else None)
+                if compact_prefix is not None and isinstance(seen, CompactPathSet):
+                    if seen.contains_parts(full, compact_prefix, name):
+                        continue
+                elif full in seen:
                     continue
                 if not _passes_privacy(full, privacy, skipped, categories):
                     continue
@@ -330,7 +339,10 @@ def iter_entries(
                 kind = kind_for(path)
                 if kind != "other" and (stat.st_size < min_bytes or stat.st_size > max_bytes):
                     continue
-                seen.add(full)
+                if compact_prefix is not None and isinstance(seen, CompactPathSet):
+                    seen.add_parts(full, compact_prefix, name)
+                else:
+                    seen.add(full)
                 yield FileEntry(full, stat.st_size, stat.st_mtime, kind)
 
 
