@@ -122,3 +122,21 @@ test("editing an obsolete explicit chip does not select unrelated literal text",
   const q=editFixture('"literal type:pdf"',{kind:"type",source:"type:pdf"});
   assert.equal(q.selection,undefined);
 });
+
+
+test("mixed-case explicit filters retain source spelling while exposing canonical kind",()=>{
+  const f=tokenFixture('IN:"C:\\Fixture" Ext:PDF "literal TAG:wrong" TAG:Work');
+  const tokens=vm.runInContext("filterTokens($().value)",f.ctx);
+  assert.deepEqual(Array.from(tokens,token=>[token.kind,token.value,token.raw]),[
+    ["in","C:\\Fixture",'IN:"C:\\Fixture"'],["ext","PDF","Ext:PDF"],["tag","Work","TAG:Work"]
+  ]);
+});
+test("folder action recognizes mixed-case positive filter but ignores excluded folder",()=>{
+  const f=tokenFixture('-IN:"C:\\Excluded" PaTh:"C:\\Fixture"');
+  const a=source.indexOf("function folderFromQuery(");
+  vm.runInContext(source.slice(a,source.indexOf("function renderQueryChips(",a)),f.ctx);
+  f.ctx.state.query=f.q.value;
+  assert.equal(vm.runInContext("folderFromQuery()",f.ctx),"C:\\Fixture");
+  f.ctx.state.query='-IN:"C:\\Excluded"';
+  assert.equal(vm.runInContext("folderFromQuery()",f.ctx),"");
+});

@@ -195,7 +195,7 @@ function escapeRe(text) {
   return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-const FILTER_TOKEN_RE = /^((?:type|ext|in|path|name|content|modified|size|re|tag|collection|sym|from|subject|lang):)(.+)$/s;
+const FILTER_TOKEN_RE = /^((?:type|ext|in|path|name|content|modified|size|re|tag|collection|sym|from|subject|lang):)(.+)$/si;
 
 function quoteFilterValue(value) {
   // The query grammar recognizes \" and \\ inside quoted values. In
@@ -238,7 +238,7 @@ function filterTokens(raw) {
     } else if (value.startsWith("'") && value.endsWith("'")) {
       value = value.slice(1, -1);
     }
-    tokens.push({ kind: match[1].slice(0, -1), value, ...segment });
+    tokens.push({ kind: match[1].slice(0, -1).toLowerCase(), value, ...segment });
   }
   return tokens;
 }
