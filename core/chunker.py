@@ -126,6 +126,10 @@ def _hard_split_spans(
 
 
 def _trim(text: str, start: int, end: int) -> tuple[int, int]:
+    # Sentence separators already consume most surrounding whitespace. Avoid
+    # allocating and stripping a slice when both boundaries are non-space.
+    if start < end and not text[start].isspace() and not text[end - 1].isspace():
+        return start, end
     piece = text[start:end]
     stripped = piece.strip()
     if not stripped:

@@ -61,3 +61,21 @@ def test_dense_sentence_iterator_does_not_prebuffer_document():
         assert trim.call_count == 1
         assert next(spans) == (7, 14)
         assert trim.call_count == 2
+
+
+def test_trim_fast_path_matches_slice_strip_for_unicode_bounds():
+    rng = random.Random(2027)
+    whitespace = "".join(chr(i) for i in range(0x110000) if chr(i).isspace())
+    alphabet = "abc\u0410\u4e2d\U0001f600\ud800\u200b\x00" + whitespace
+    for _ in range(3000):
+        text = "".join(rng.choices(alphabet, k=rng.randrange(100)))
+        start = rng.randrange(len(text) + 1)
+        end = rng.randrange(start, len(text) + 1)
+        piece = text[start:end]
+        stripped = piece.strip()
+        if stripped:
+            leading = len(piece) - len(piece.lstrip())
+            expected = (start + leading, start + leading + len(stripped))
+        else:
+            expected = (start, start)
+        assert chunker._trim(text, start, end) == expected
