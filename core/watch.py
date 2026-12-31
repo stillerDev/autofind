@@ -37,6 +37,7 @@ from .store import Store
 from .store_metadata import iter_file_path_rows
 
 Snapshot = dict[str, tuple[int, float]]
+MAX_PENDING_EVENTS = 16_384
 
 
 @dataclass(slots=True)
@@ -217,6 +218,7 @@ class Watcher:
         resync = max(self.interval * 15, 60.0)
         last_resync = time.time()
         last_cycle = last_resync
+        overflow_due: float | None = None
         while not self._stop.wait(0.2):
             if self._deferred():
                 continue
@@ -225,6 +227,16 @@ class Watcher:
                 for path in fan.drain():
                     if self._owns(path):
                         pending[path] = now
+                overflow = fan.take_overflow()
+                if len(pending) > MAX_PENDING_EVENTS:
+                    # A lost event is recoverable from a snapshot. Do not retain
+                    # an ever-growing path dictionary during continuous writes.
+                    pending.clear()
+                    overflow = True
+                if overflow and overflow_due is None:
+                    # Allow an ordinary settling interval before repairing all
+                    # missed notifications, rather than waiting a full minute.
+                    overflow_due = now + max(self.settle, 0.2)
                 ready = [path for path, seen in pending.items() if now - seen >= self.settle]
                 for path in ready:
                     del pending[path]
@@ -233,13 +245,18 @@ class Watcher:
                 # Events are lossy: an overflow is reported instead of the
                 # missed names, and some editors write in ways the filters
                 # miss. A slow full diff catches whatever the stream dropped.
-                if now - last_resync >= resync:
+                if now - last_resync >= resync or (overflow_due is not None and now >= overflow_due):
+                    # Do not retry a failing full-tree scan every 200ms. A
+                    # pending overflow still gets a short retry after backoff.
                     last_resync = now
+                    if overflow_due is not None:
+                        overflow_due = now + max(self.settle, 2.0)
                     current = self._snapshot(previous)
                     changed, removed = self._diff(previous, current)
                     if changed or removed:
                         self._apply(store, embedder, visual, changed, removed)
                     previous = current
+                    overflow_due = None
                 # The event loop ticks every 0.2 s, but a "cycle" is one
                 # polling-sized pass. Counting every tick inflated the counter
                 # by ~1/interval (10x at the 2 s default). Deferred iterations
@@ -422,12 +439,14 @@ class EventFan:
         with self._lock:
             paths = list(self._events)
             self._events.clear()
-        if self._overflow.is_set():
-            self._overflow.clear()
-            # Signal the caller (via a reserved sentinel) that a full resync is
-            # wanted; the watcher's slow resync covers this anyway, so an
-            # overflow just nudges it by returning an empty batch.
         return paths
+
+    def take_overflow(self) -> bool:
+        """Atomically acknowledge a lossy notification burst."""
+        with self._lock:
+            overflow = self._overflow.is_set()
+            self._overflow.clear()
+            return overflow
 
     def stop(self, timeout: float = 1.0) -> None:
         """Wake blocked readers and join them instead of leaking one thread per root."""
@@ -456,7 +475,13 @@ class EventFan:
         with self._lock:
             # A root such as `C:/docs` must not produce `C:/docs\file.txt`:
             # that path never matches the indexed one. Let Path own the join.
-            self._events.add(str(Path(root) / name))
+            path = str(Path(root) / name)
+            if path not in self._events and len(self._events) >= MAX_PENDING_EVENTS:
+                # The resync after overflow repairs notifications that cannot
+                # fit in the bounded buffer; keep accepting subsequent paths.
+                self._events.clear()
+                self._overflow.set()
+            self._events.add(path)
 
     def _watch_root(self, root: str, stop: threading.Event) -> None:
         try:
@@ -506,7 +531,8 @@ class EventFan:
                         if stop.is_set() or error == 995:  # ERROR_OPERATION_ABORTED
                             return  # our own CancelIoEx, not a broken root
                         if error == 1022:  # ERROR_NOTIFY_ENUM_DIR: buffer overflow
-                            self._overflow.set()
+                            with self._lock:
+                                self._overflow.set()
                             continue
                         self.broken = True  # deleted root or dead handle
                         return

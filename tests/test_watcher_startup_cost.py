@@ -1,10 +1,11 @@
 """Watcher startup should not repeat scans or materialize the entire index."""
+import threading
 from unittest.mock import Mock, patch
 
 from core.config import IndexConfig
 from core.embed.hashing import HashingEmbedder
 from core.store import Store
-from core.watch import Watcher
+from core.watch import EventFan, Watcher
 
 
 def test_event_start_reuses_armed_snapshot(tmp_path):
@@ -16,6 +17,7 @@ def test_event_start_reuses_armed_snapshot(tmp_path):
     fan = Mock()
     fan.broken = True
     fan.drain.return_value = []
+    fan.take_overflow.return_value = False
     embedder = HashingEmbedder()
     with (
         patch("core.watch.make_event_fan", return_value=fan),
@@ -86,3 +88,41 @@ def test_store_prune_pages_only_remove_missing_paths_in_scope(tmp_path):
         assert store.prune(set(), []) == 0
     finally:
         store.close()
+
+def test_event_buffer_overflow_is_bounded_and_acknowledged(tmp_path):
+    fan = EventFan.__new__(EventFan)
+    fan._lock = threading.Lock()
+    fan._events = set()
+    fan._overflow = threading.Event()
+    with patch("core.watch.MAX_PENDING_EVENTS", 2):
+        fan._push(str(tmp_path), "a.txt")
+        fan._push(str(tmp_path), "b.txt")
+        fan._push(str(tmp_path), "a.txt")  # duplicate doesn't overflow
+        assert not fan.take_overflow()
+        fan._push(str(tmp_path), "c.txt")
+    assert fan.drain() == [str(tmp_path / "c.txt")]
+    assert fan.take_overflow()
+    assert not fan.take_overflow()
+
+
+def test_overflow_resyncs_after_settle_not_minute(tmp_path):
+    root = tmp_path / "corpus"
+    root.mkdir()
+    cfg = IndexConfig(home=tmp_path / "home")
+    watcher = Watcher([root], cfg, cfg.db_path, interval=2, settle=0.25)
+    previous = {str(root / "old.txt"): (10, 0)}
+    current = {str(root / "new.txt"): (20, 1)}
+    fan = Mock()
+    fan.broken = False
+    fan.drain.return_value = []
+    fan.take_overflow.side_effect = [True, False]
+    watcher._stop = Mock()
+    watcher._stop.wait.side_effect = [False, False, True]
+    with (
+        patch("core.watch.time.time", side_effect=[1000.0, 1000.2, 1000.6]),
+        patch.object(watcher, "_snapshot", return_value=current) as scan,
+        patch.object(watcher, "_apply") as apply,
+    ):
+        watcher._run_events(None, None, None, fan, previous)
+    scan.assert_called_once_with(previous)
+    apply.assert_called_once_with(None, None, None, [str(root / "new.txt")], [str(root / "old.txt")])
