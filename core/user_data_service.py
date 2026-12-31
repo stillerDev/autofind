@@ -203,8 +203,10 @@ def aliases(open_store) -> list[dict]:
 
 def set_note(write, file_id: int, text: str | None) -> dict:
     """Persist one note through the caller-owned write transaction."""
+    from .store_personal import normalize_note
+
     write(lambda store: store.set_note(file_id, text))
-    return {"id": file_id, "ok": True}
+    return {"id": file_id, "ok": True, "text": normalize_note(text)}
 
 
 def drop_note(write, file_id: int) -> dict:

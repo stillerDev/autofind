@@ -7,9 +7,14 @@ import time
 from collections.abc import Collection, Iterable, Sequence
 
 
+def normalize_note(text: str | None) -> str:
+    """The canonical persisted note representation."""
+    return " ".join((text or "").split())[:2000]
+
+
 def set_note(conn: sqlite3.Connection, file_id: int, text: str | None) -> bool:
     """Write or clear the human note on a file and preserve its commit point."""
-    clean = " ".join((text or "").split())[:2000]
+    clean = normalize_note(text)
     if clean:
         conn.execute(
             "INSERT INTO notes(file_id, text, added_at) VALUES (?, ?, ?) "

@@ -75,6 +75,16 @@ class NotesTagsMdTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_note_write_response_matches_persisted_normalized_text(self):
+        from core.user_data_service import set_note
+        store = self._store(False)
+        try:
+            for raw in ("   first   note  ", "x" * 1999 + " " + "y", "  "):
+                result = set_note(lambda action: action(store), self.file_id, raw)
+                self.assertEqual(result["text"], store.notes_for([self.file_id]).get(self.file_id, ""))
+        finally:
+            store.close()
+
     def test_tag_color_roundtrip_and_removal(self):
         store = self._store(False)
         try:

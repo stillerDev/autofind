@@ -2404,8 +2404,14 @@ async function saveNote(fileId) {
   const pending = previous ? previous.catch(() => {}).then(write) : write();
   writes.set(key, pending);
   try {
-    await pending;
-    if (seq === state.previewSeq && key === state.previewId) state.noteText = text;
+    const result = await pending;
+    if (seq === state.previewSeq && key === state.previewId) {
+      const confirmed = typeof result?.text === "string" ? result.text : text;
+      state.noteText = confirmed;
+      if (writes.get(key) === pending && area && area === $("note-input") && area.value === text) {
+        area.value = confirmed;
+      }
+    }
     toast(ui("notes.saved"));
   } catch (error) {
     toast(error.message);

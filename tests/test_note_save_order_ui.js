@@ -12,7 +12,7 @@ function fixture(){
       const body=JSON.parse(opts.body);
       let resolve,reject;
       const p=new Promise((ok,fail)=>{resolve=ok;reject=fail;});
-      requests.push({body,resolve(){notes[body.id]=body.text;resolve();},reject});
+      requests.push({body,resolve(saved=body.text){notes[body.id]=saved;resolve({text:saved});},reject});
       return p;
     }
   });
@@ -73,4 +73,21 @@ test("a reopened note still loads persisted content when its prior save fails",a
   f.requests[0].reject(new Error("not saved"));
   await Promise.all([save,reload]);
   assert.equal(f.area.value,"previous");
+});
+
+
+test("successful note save shows confirmed normalized text rather than unsaved original",async()=>{
+  const f=fixture();f.area.value="  first   note  ";
+  const save=vm.runInContext("saveNote(1)",f.ctx);
+  f.requests[0].resolve("first note");await save;
+  assert.equal(f.area.value,"first note");
+  assert.equal(f.ctx.state.noteText,"first note");
+});
+test("normalized save response does not overwrite next unsaved draft",async()=>{
+  const f=fixture();f.area.value="  first   note  ";
+  const save=vm.runInContext("saveNote(1)",f.ctx);
+  f.area.value="new draft";
+  f.requests[0].resolve("first note");await save;
+  assert.equal(f.area.value,"new draft");
+  assert.equal(f.ctx.state.noteText,"first note");
 });
