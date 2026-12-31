@@ -40,3 +40,19 @@ test("date conversion outside quoted text preserves exact quoted whitespace and 
   assert.equal(compile('"yesterday  meeting" today'),'"yesterday  meeting" modified:<1d');
   assert.equal(compile('tag:"last  week" today'),'tag:"last  week" modified:<1d');
 });
+
+
+test("date-like substrings inside filenames and ordinary words are not rewritten",()=>{
+  const compile=fixture();
+  for(const name of ["report_2026-01-10.txt","invoice-2026-01-10.pdf","yesterday-notes","todayish","10 marching orders"]){
+    assert.equal(compile(name),name);
+  }
+  assert.equal(compile("report_2026-01-10.txt yesterday"),"report_2026-01-10.txt modified:1d..2d");
+});
+test("invalid calendar dates are not silently rolled into another month",()=>{
+  const compile=fixture();
+  for(const query of ["notes after 31 february 2025","notes before 2025-02-29","notes after 0 january 2026"]){
+    assert.equal(compile(query),query);
+  }
+  assert.match(compile("notes after 29 february 2024"),/^notes modified:<\d+d$/);
+});

@@ -851,6 +851,25 @@ def _compile_time_travel(text: str, now: float, appends: list[str], chips: list[
     return text
 
 
+def _intent_literal_token(token: Token) -> bool:
+    if token.kind in ("phrase", "negated_phrase", "negated_word"):
+        return True
+    if token.kind != "word":
+        return False
+    value = token.text
+    # Joined filename/path segments are literal search text. A decimal amount
+    # (including attached size/duration units) must still reach the intent rules.
+    if not (any(char in "._-/\\" for char in value[1:-1])
+            or value.startswith((".", "/", "\\")) or value.endswith(("/", "\\"))):
+        return False
+    if not any(char.isalpha() for char in value):
+        return False
+    return re.fullmatch(r"\d+(?:[.,]\d+)?[^\W\d_]+", value) is None
+
+
+_INTENT_MARKER = re.compile(r"\ue000[\ue010-\ue01f]{8}\ue001")
+
+
 def compile_intent(raw: str, now: float | None = None) -> tuple[str, list[Chip]]:
     """Turn ordinary phrasing into grammar. Returns the rewritten query and chips."""
     now = time.time() if now is None else now
@@ -861,21 +880,27 @@ def compile_intent(raw: str, now: float | None = None) -> tuple[str, list[Chip]]
         return raw, []
 
     work = raw
-    protected = [token for token in tokens if token.kind in
-                 ("phrase", "negated_phrase", "negated_word")]
+    protected = [token for token in tokens if _intent_literal_token(token)]
     literals: dict[str, str] = {}
     if protected:
-        # Non-word, non-whitespace sentinels keep intent regexes from consuming
-        # quoted text or exclusions, even while the surrounding text is edited.
-        # Pick a prefix absent from this query to avoid colliding with user text.
-        prefix = "\ue000"
-        while prefix in raw:
-            prefix += "\ue000"
-        for index, token in reversed(list(enumerate(protected))):
+        # Fixed-width non-word, non-whitespace sentinels keep intent rules
+        # away from literals. Skip any marker already present in the input.
+        existing = set(_INTENT_MARKER.findall(raw))
+        parts: list[str] = []
+        cursor = index = 0
+        for token in protected:
             start, end = token.span
-            marker = prefix + "\ue001" * (index + 1) + prefix
+            while True:
+                encoded = "".join(chr(0xE010 + int(digit, 16)) for digit in f"{index:08x}")
+                marker = "\ue000" + encoded + "\ue001"
+                index += 1
+                if marker not in existing:
+                    break
             literals[marker] = raw[start:end]
-            work = work[:start] + marker + work[end:]
+            parts.extend((raw[cursor:start], marker))
+            cursor = end
+        parts.append(raw[cursor:])
+        work = "".join(parts)
 
     appends: list[str] = []
     chips: list[Chip] = []
@@ -929,8 +954,8 @@ def compile_intent(raw: str, now: float | None = None) -> tuple[str, list[Chip]]
     if chips:
         work = re.sub(r"(?i)\b(?:файл\w*|files?)\b", " ", work)
 
-    for marker, literal in literals.items():
-        work = work.replace(marker, literal)
+    if literals:
+        work = _INTENT_MARKER.sub(lambda match: literals.get(match.group(0), match.group(0)), work)
     rewritten = " ".join(part for part in [work.strip(), " ".join(appends)] if part)
     return rewritten, chips
 

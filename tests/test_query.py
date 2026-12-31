@@ -182,5 +182,35 @@ class IntentTests(unittest.TestCase):
         self.assertIn("oldest",query.not_contents)
 
 
+    def test_intent_preserves_filename_and_path_queries(self):
+        for name in ("invoice-2026-01-10.pdf", "yesterday-notes", "notes/photos.txt", "./photos"):
+            with self.subTest(name=name):
+                query = understand(name,self.now)
+                self.assertEqual(query.text,name)
+                self.assertFalse(query.has_filters)
+                self.assertIsNone(query.sort)
+        query = understand("report.pdf yesterday",self.now)
+        self.assertEqual(query.text,"report.pdf")
+        self.assertEqual(query.kinds,set())
+        self.assertIsNotNone(query.modified)
+
+    def test_intent_still_parses_decimal_size_phrase(self):
+        query = understand("files larger than 10.5 mb",self.now)
+        self.assertIsNotNone(query.size)
+        self.assertAlmostEqual(query.size.low, 10.5 * 1048576)
+
+
+    def test_existing_fixed_width_intent_marker_is_not_replaced(self):
+        marker = "\ue000" + "\ue010" * 8 + "\ue001"
+        query = understand(marker + ' "photos" yesterday',self.now)
+        self.assertEqual([term.text for term in query.terms],[marker,"photos"])
+        self.assertIsNotNone(query.modified)
+
+    def test_attached_decimal_size_intent_still_works(self):
+        query = understand("files larger than 10.5mb",self.now)
+        self.assertIsNotNone(query.size)
+        self.assertAlmostEqual(query.size.low, 10.5 * 1048576)
+
+
 if __name__ == "__main__":
     unittest.main()

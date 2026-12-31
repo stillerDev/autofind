@@ -328,10 +328,19 @@ function naturalDateCompile(raw) {
   const apply = (start, end, phrase, token) => {
     // Literal phrases, explicit filter values and exclusions are not intent.
     if (protectedSpans.some((part) => start < part.end && end > part.start)) return;
+    // A date-like fragment inside a filename or longer word is literal text.
+    if (/[\p{L}\p{N}_./\\-]$/u.test(text.slice(0, start))
+      || /^[\p{L}\p{N}_./\\-]/u.test(text.slice(end))) return;
     // A phrase like «\u043f\u043e\u0437\u0430\u0432\u0447\u0435\u0440\u0430» also contains «\u0432\u0447\u0435\u0440\u0430»: keep the first, longest
     // match rather than writing two overlapping tokens into the query.
     if (changes.some((item) => start < item.end && end > item.start)) return;
     changes.push({ start, end, phrase, token });
+  };
+  const calendarTime = (year, month, day) => {
+    const date = new Date(year, month - 1, day);
+    // JavaScript normalizes Feb 31 to March instead of rejecting it.
+    if (date.getFullYear() !== year || date.getMonth() + 1 !== month || date.getDate() !== day) return NaN;
+    return date.getTime();
   };
   // Day + month [+ year], optionally preceded by a direction word.
   const absRe = new RegExp(
@@ -343,7 +352,7 @@ function naturalDateCompile(raw) {
     const day = Number(match[2]);
     const month = MONTH_NUMBERS[match[3].toLowerCase()];
     const year = match[4] ? Number(match[4]) : new Date().getFullYear();
-    const target = new Date(year, month - 1, day).getTime();
+    const target = calendarTime(year, month, day);
     if (!Number.isFinite(target)) continue;
     const days = Math.max(0, Math.round((Date.now() - target) / 86400000));
     const direction = (match[1] || "").toLowerCase();
@@ -356,7 +365,8 @@ function naturalDateCompile(raw) {
   // ISO date with or without a direction word.
   const isoRe = /(?:(after|before|since|\u043f\u043e\u0441\u043b\u0435|\u0434\u043e|\u0441)\s+)?(\d{4}-\d{2}-\d{2})/gi;
   while ((match = isoRe.exec(text))) {
-    const target = Date.parse(`${match[2]}T00:00:00`);
+    const [year, month, day] = match[2].split("-").map(Number);
+    const target = calendarTime(year, month, day);
     if (!Number.isFinite(target)) continue;
     const days = Math.max(0, Math.round((Date.now() - target) / 86400000));
     const direction = (match[1] || "").toLowerCase();
