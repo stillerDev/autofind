@@ -106,6 +106,49 @@ class StaticEmbedderTests(PackCase):
         self.assertEqual(float(np.abs(empty).max()), 0.0)
 
 
+    def test_large_passage_tokenization_preserves_exact_vectors_and_bounds_batches(self):
+        rng = np.random.default_rng(42)
+        matrix = rng.normal(size=(4, 384)).astype(np.float32)
+        embedder = self.make(["alpha", "beta", "привет", "漢字"], matrix)
+        variants = ["alpha beta", "привет 漢字", "ZZZunknown", "", "alpha " * 600, "beta alpha beta"]
+        texts = [variants[i % len(variants)] for i in range(519)]
+        # Earlier implementation: all encoded objects retained at once,
+        # one output row per item, and one whole-matrix divide/copy.
+        original = embedder.tokenizer
+        batch = original.encode_batch(["passage: " + text for text in texts])
+        expected = np.zeros((len(batch), embedder.dim), dtype=np.float32)
+        for position, item in enumerate(batch):
+            ids = np.asarray(item.ids, dtype=np.int64)
+            keep = np.asarray(item.special_tokens_mask) == 0
+            if not keep.any():
+                continue
+            ids = ids[keep]
+            inside = ids < embedder.vocab
+            if not inside.any():
+                continue
+            ids = ids[inside]
+            vectors = embedder._rows[ids].astype(np.float32) * embedder._scales[ids, None]
+            expected[position] = vectors.mean(axis=0)
+        norms = np.linalg.norm(expected, axis=1, keepdims=True)
+        expected = (expected / np.clip(norms, 1e-6, None)).astype(np.float32)
+        calls = []
+
+        class RecordingTokenizer:
+            def encode_batch(self, texts):
+                calls.append(len(texts))
+                return original.encode_batch(texts)
+
+        embedder.tokenizer = RecordingTokenizer()
+        actual = embedder.encode_passages(text for text in texts)
+        self.assertEqual(calls, [256, 256, 7])
+        self.assertEqual(actual.tobytes(), expected.tobytes())
+        self.assertEqual(actual.dtype, np.dtype("float32"))
+        calls.clear()
+        small = embedder.encode_passages(texts[:64])
+        self.assertEqual(calls, [64])
+        self.assertEqual(small.tobytes(), expected[:64].tobytes())
+
+
 class FactoryOrderTests(unittest.TestCase):
     def test_static_pack_beats_e5_in_auto_but_flag_overrides(self):
         # No models here at all: auto falls through to hashing, and asking for

@@ -28,6 +28,8 @@ from ..lazynp import np
 MAX_TOKENS = 512
 QUERY_PREFIX = "query: "
 PASSAGE_PREFIX = "passage: "
+_TOKENIZE_BATCH = 256
+_TOKENIZE_BATCH_MIN = 2 * _TOKENIZE_BATCH
 
 HEADER = struct.Struct("<8sII")
 MAGIC = b"SFASTTBL"
@@ -128,8 +130,27 @@ class StaticEmbedder:
     def _encode(self, texts: list[str]) -> np.ndarray:
         if not texts:
             return np.zeros((0, self.dim), dtype=np.float32)
-        batch = self.tokenizer.encode_batch(texts)
-        out = np.zeros((len(batch), self.dim), dtype=np.float32)
+        # Each encoding owns token IDs, offsets, masks and strings. For a
+        # large document retain just one batch, not every encoded passage.
+        # Static tokenization has no padding; contexts are independent.
+        bounded = len(texts) >= _TOKENIZE_BATCH_MIN
+        if bounded:
+            out = np.zeros((len(texts), self.dim), dtype=np.float32)
+            for start in range(0, len(texts), _TOKENIZE_BATCH):
+                batch = self.tokenizer.encode_batch(texts[start:start + _TOKENIZE_BATCH])
+                self._pool_batch(batch, out, start)
+                del batch
+        else:
+            batch = self.tokenizer.encode_batch(texts)
+            out = np.zeros((len(batch), self.dim), dtype=np.float32)
+            self._pool_batch(batch, out, 0)
+        norms = np.linalg.norm(out, axis=1, keepdims=True)
+        if bounded:
+            out /= np.clip(norms, 1e-6, None)
+            return out
+        return (out / np.clip(norms, 1e-6, None)).astype(np.float32)
+
+    def _pool_batch(self, batch, out: np.ndarray, start: int) -> None:
         for position, item in enumerate(batch):
             ids = np.asarray(item.ids, dtype=np.int64)
             # Specials (<s>, </s>, padding) carry framing, not meaning; e5's
@@ -145,6 +166,4 @@ class StaticEmbedder:
             # Dequantise exactly the rows this text needs: int8 row -> float,
             # scaled back by the row's max-abs from distillation time.
             vectors = self._rows[ids].astype(np.float32) * self._scales[ids, None]
-            out[position] = vectors.mean(axis=0)
-        norms = np.linalg.norm(out, axis=1, keepdims=True)
-        return (out / np.clip(norms, 1e-6, None)).astype(np.float32)
+            out[start + position] = vectors.mean(axis=0)
