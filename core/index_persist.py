@@ -105,9 +105,15 @@ def _store_prepared(
     digest = prepared["digest"]
     # Identical bytes at a new path with the old path gone are a rename, not a
     # copy. Reuse the row so notes/tags/pins stay attached to the file id.
-    moved = store.relocate_stale(digest, entry.path) if allow_stale_rename else None
+    # The per-file savepoint already owns SQLite's write lock. When an
+    # existing destination is verified here, a relocation cannot succeed:
+    # it would overwrite that destination's ID. Avoid scanning every same-
+    # digest copy on disk (quadratic when many files adopt identical bytes).
+    existing = store.get_file(entry.path) if not fresh else None
+    moved = store.relocate_stale(digest, entry.path) if allow_stale_rename and existing is None else None
     if not force and (moved is not None or not fresh):
-        existing = store.get_file(entry.path)
+        if moved is not None:
+            existing = store.get_file(entry.path)
         if existing and existing["sha256"] == digest and (
             entry.kind != "image" or store.image_payload_available(entry.path)
         ):
