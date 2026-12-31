@@ -202,8 +202,12 @@ def ocr_boxes(open_store, file_id: int, query: str, config=None) -> dict:
     store = open_store()
     try:
         row = store.conn.execute(
-            "SELECT i.ocr_boxes, i.width, i.height, coalesce(f.path, i.path) AS path "
-            "FROM images i LEFT JOIN files f ON f.id=i.file_id WHERE i.file_id = ?",
+            # A LEFT JOIN to the compact files view materializes the whole
+            # index in SQLite. This correlated primary-key lookup preserves
+            # the canonical path (and orphan fallback) for just this image.
+            "SELECT i.ocr_boxes, i.width, i.height, "
+            "coalesce((SELECT f.path FROM files f WHERE f.id=i.file_id), i.path) AS path "
+            "FROM images i WHERE i.file_id = ?",
             (file_id,),
         ).fetchone()
         if not row:

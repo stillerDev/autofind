@@ -126,8 +126,12 @@ def notes(open_store, ids: list[int] | None, limit: int, text_value) -> dict:
         if ids:
             return {"notes": store.notes_for(ids)}
         rows = store.conn.execute(
-            "SELECT n.file_id, n.text, n.added_at, f.path, f.name "
-            "FROM notes n LEFT JOIN files f ON f.id = n.file_id "
+            # Scalar primary-key lookups preserve orphan-note metadata
+            # without materializing the entire files view for a short page.
+            "SELECT n.file_id, n.text, n.added_at, "
+            "(SELECT f.path FROM files f WHERE f.id=n.file_id) AS path, "
+            "(SELECT f.name FROM files f WHERE f.id=n.file_id) AS name "
+            "FROM notes n "
             "ORDER BY n.added_at DESC LIMIT ?", (limit,)
         ).fetchall()
         return {"notes": [
