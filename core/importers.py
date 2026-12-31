@@ -21,6 +21,7 @@ from __future__ import annotations
 import csv
 import json
 import re
+from collections.abc import Generator, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -64,7 +65,10 @@ def filetime_to_unix(ticks: int) -> float:
 
 def read_efu(path: str | Path) -> list[Entry]:
     """Everything's EFU export. Malformed rows are skipped, not fatal."""
-    entries: list[Entry] = []
+    return list(iter_efu(path))
+
+
+def iter_efu(path: str | Path) -> Generator[Entry, None, None]:
     with open(path, encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
         for row in reader:
@@ -96,13 +100,15 @@ def read_efu(path: str | Path) -> list[Entry]:
                         mtime = parsedate_to_datetime(raw_time).timestamp()
             except (TypeError, ValueError, IndexError):
                 mtime = 0.0
-            entries.append(Entry(path=filename, size=size, mtime=mtime))
-    return entries
+            yield Entry(path=filename, size=size, mtime=mtime)
 
 
 def read_listary(path: str | Path) -> list[Entry]:
     """A Listary exported list: one absolute Windows path per line."""
-    entries: list[Entry] = []
+    return list(iter_listary(path))
+
+
+def iter_listary(path: str | Path) -> Generator[Entry, None, None]:
     with open(path, encoding="utf-8", errors="replace") as handle:
         for line in handle:
             line = line.strip().strip('"')
@@ -110,10 +116,9 @@ def read_listary(path: str | Path) -> list[Entry]:
                 continue
             try:
                 stat = Path(line).stat()
-                entries.append(Entry(path=line, size=stat.st_size, mtime=stat.st_mtime))
+                yield Entry(path=line, size=stat.st_size, mtime=stat.st_mtime)
             except OSError:
-                entries.append(Entry(path=line, size=0, mtime=0.0))
-    return entries
+                yield Entry(path=line, size=0, mtime=0.0)
 
 
 def detect_format(path: str | Path) -> str:
@@ -133,7 +138,16 @@ def read_list(path: str | Path, fmt: str = "auto") -> list[Entry]:
     return read_listary(path)
 
 
-def seed_index(store, entries: list[Entry]) -> dict:
+def iter_list(path: str | Path, fmt: str = "auto") -> Generator[Entry, None, None]:
+    if fmt == "auto":
+        fmt = detect_format(path)
+    if fmt == "efu":
+        yield from iter_efu(path)
+    else:
+        yield from iter_listary(path)
+
+
+def seed_index(store, entries: Iterable[Entry]) -> dict:
     """Insert what the list knows into `files`; content extraction comes later.
 
     Rows already in the index keep their richer data — an upsert would only
