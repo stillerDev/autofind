@@ -598,14 +598,13 @@ def _simple_index_filters(parsed: ParsedQuery) -> bool:
         parsed.exts, parsed.not_exts, parsed.kinds, parsed.not_kinds, parsed.in_paths,
         parsed.modified, parsed.size, parsed.not_contents, parsed.not_content_phrases, parsed.not_paths,
         parsed.names, parsed.not_names, parsed.not_in_paths,
+        parsed.tags, parsed.collections, parsed.ocr_terms, parsed.email_from, parsed.email_subject,
     )):
         return False
     return not any((
         any(term.field != "name" for term in parsed.terms), parsed.masks,
         parsed.contents, parsed.regexes,
         parsed.not_regexes, parsed.symbols,
-        parsed.tags, parsed.collections, parsed.ocr_terms, parsed.email_from,
-        parsed.email_subject,
     ))
 
 
@@ -673,6 +672,12 @@ def _listing(
             if not len(scope_positions):
                 return [], {}
 
+    # Personal and content-metadata scopes already resolve exact file IDs.
+    # Intersect them before materializing any rows, without a new cache.
+    scope = _tag_collection_scope(store, parsed)
+    if scope is not None and not scope:
+        return [], {}
+
     if (
         keep is not None and sort in ("name", "newest", "oldest", "largest")
         and _simple_index_filters(parsed)
@@ -680,7 +685,7 @@ def _listing(
     ):
         only_date_bounds = (
             sort == "newest"
-            and scope_positions is None
+            and scope_positions is None and scope is None
             and not parsed.exts and not parsed.not_exts
             and not parsed.kinds and not parsed.not_kinds
             and parsed.size is None and not parsed.not_contents and not parsed.not_content_phrases
@@ -730,6 +735,9 @@ def _listing(
             scope_mask = np.zeros(len(index), dtype=bool)
             scope_mask[scope_positions] = True
             matched &= scope_mask
+        if scope is not None:
+            scope_ids = np.fromiter(scope, dtype=np.int64, count=len(scope))
+            matched &= np.isin(index.ids, scope_ids)
         if parsed.not_in_paths:
             _exclude_directory_scopes(index, matched, parsed.not_in_paths)
         if parsed.kinds:
@@ -816,9 +824,6 @@ def _listing(
 
     path_scope = None if scope_positions is None else set(index.ids[scope_positions].tolist())
     usage = store.usage_map()
-    scope = _tag_collection_scope(store, parsed)
-    if scope is not None and not scope:
-        return [], {}
     text_filter = _text_filter(parsed)
     hits: list[Hit] = []
     kinds: list[str] = []
