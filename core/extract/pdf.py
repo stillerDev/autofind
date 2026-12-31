@@ -23,6 +23,8 @@ import logging
 import re
 import zlib
 from pathlib import Path
+from types import ModuleType
+from typing import Any
 
 from ..config import MAX_FILE_BYTES
 
@@ -134,6 +136,7 @@ def _ocr_scanned(document, max_bytes: int) -> tuple[str, bool]:
 
 
 def extract_pdf(path: str | Path, max_bytes: int = MAX_FILE_BYTES, ocr: bool = True) -> str:
+    pymupdf: ModuleType | None
     try:
         import pymupdf  # type: ignore
     except ImportError:
@@ -184,14 +187,17 @@ def extract_pdf(path: str | Path, max_bytes: int = MAX_FILE_BYTES, ocr: bool = T
         except Exception:
             pass
 
+    pdf_reader_class: Any
     try:
-        from pypdf import PdfReader  # type: ignore
-    except ImportError:
-        PdfReader = None
+        from pypdf import PdfReader as reader_class  # type: ignore
 
-    if PdfReader is not None:
+        pdf_reader_class = reader_class
+    except ImportError:
+        pdf_reader_class = None
+
+    if pdf_reader_class is not None:
         try:
-            reader = PdfReader(str(path))
+            reader = pdf_reader_class(str(path))
             text = "\n".join((page.extract_text() or "") for page in reader.pages)
             if text.strip():
                 return text

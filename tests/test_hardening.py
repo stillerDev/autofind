@@ -22,6 +22,7 @@ from core import api
 from core import store as store_mod
 from core.nameindex import NameIndex
 from core.search import finalize_score, fuzzy_files
+from core.search_candidates import name_candidates
 from core.store import Store
 
 
@@ -98,9 +99,9 @@ class FuzzyBackendTests(unittest.TestCase):
         # Patch the module's `sys` reference, not sys.modules itself: replacing
         # the real dict breaks imports inside unrelated code.
         fake_sys = SimpleNamespace(modules={"numpy": object()})
-        with patch.dict(fuzzy_files.__globals__, {"sys": fake_sys}), \
-             patch("core.search.nameindex.load") as load, \
-             patch("core.search.nameindex.search_rows") as rows:
+        with patch.dict(name_candidates.__globals__, {"sys": fake_sys}), \
+             patch("core.search_candidates.nameindex.load") as load, \
+             patch("core.search_candidates.nameindex.search_rows") as rows:
             load.return_value.search.side_effect = lambda text, limit: calls.append("numpy") or []
             rows.side_effect = lambda store, text, limit: calls.append("sql") or []
             fuzzy_files(FakeStore(), "x", 5, fast=False)
@@ -300,6 +301,7 @@ class SealedBm25RebuildTests(unittest.TestCase):
                  "building_fp": (7, 9), "fp": (7, 9)}
         store = Store.__new__(Store)
         store.path = Path("C:////tmp////index.db")
+        cache["key"] = (str(store.path), 1, 2, 3, 4)
         store._ram_bm25 = True
         with patch.object(Store, "sealed", new_callable=PropertyMock, return_value=True), \
                 patch.object(store, "_stamps", return_value=(9, 9, 9, 9)), \
@@ -458,7 +460,9 @@ class ServerBootOrderTests(unittest.TestCase):
         # the socket: boot measured 14.1 s to /api/ready, of which the actual
         # warm-up was 0.4 s. The window cannot open until the port is up, so
         # the migration belongs behind it.
-        with patch.object(api.vault_mod, "try_autoload"), \
+        with patch("core.applock.try_acquire", return_value=object()), \
+                patch("core.applock.release"), \
+                patch.object(api.vault_mod, "try_autoload"), \
                 patch.object(api, "start_server", side_effect=RuntimeError("bound")), \
                 patch("core.store.reclassify_kinds") as reclassify, \
                 self.assertRaises(RuntimeError):

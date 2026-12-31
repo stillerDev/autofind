@@ -24,31 +24,33 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
 import time
 import uuid
+from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import replace
-from functools import lru_cache
+from functools import lru_cache, wraps
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import cast
-from urllib.parse import parse_qs, quote, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import numpy as np
 
 from . import (
     DEFAULT_PORT,  # one definition in core/__init__.py, re-exported
     autostart,
-    migrate,
-    transfer,
+    system_status,
+    vault_service,
 )
 from . import vault as vault_mod
 from .__version__ import __version__ as _APP_VERSION
 from .appstate import AppState
 from .config import (
-    MAX_FILE_BYTES,
     MAX_PATH_CHARS,
     MAX_TEXT_FIELD_CHARS,
     IndexConfig,
@@ -59,14 +61,11 @@ from .config import (
     portable_status,
     read_index_rules,
     reset_onboarding,
-    rules_for_roots,
     save_index_rules,
-    save_privacy_prefs,
 )
 from .connect import token as mcp_token
 from .custom_types import coerce_types, find_type, read_types, save_types
 from .embed import get_embedder, get_visual_embedder
-from .filevec import from_bits
 from .hotkeys import (
     DEFAULTS as HOTKEY_DEFAULTS,
 )
@@ -79,31 +78,69 @@ from .hotkeys import (
 from .hotkeys import (
     conflicts as hotkey_conflicts,
 )
-from .indexer import IndexStats, run_index
 from .logger import Logger
-from .mcp import McpServer
 from .memguard import SoftLimit
 from .nameindex import NAME_CACHE
-from .ocr import engine_report
 from .personal import expand_aliases
-from .privacy import describe as describe_privacy
-from .privacy import indexed_sensitive, purge_indexed
+from .privacy import indexed_sensitive
 from .query import Range, understand
 from .scanner import dedupe_roots
-from .search import search_page, similar_images, visual_text_search
-from .store import Store, VectorCache
-from .watch import Watcher
+from .search import search_page, visual_text_search
+from .server_lifetime import ManagedHTTPServer, ProfileRelease, ServerLifetime
+from .store import Store, VectorCache, clear_bm25_cache, clear_text_caches
+from .store_personal import save_search_query
 
-# Paranoid-mode job state: one (un)seal at a time, polled by /api/seal.
-_SEAL: dict = {"working": False, "action": None, "done": 0, "total": 0,
-              "stage": "", "error": None}
-_SEAL_LOCK = threading.Lock()
+# Keep the existing internal state handles available to local API tests while
+# the service owns their lifecycle.
+_SEAL = vault_service.SEAL_STATE
+_SEAL_LOCK = vault_service.SEAL_LOCK
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 ALLOWED_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
 # bind may fall back to a nearby free port; callers must use
 # server.server_address[1], never the DEFAULT_PORT constant.
 MCP_LOCK = threading.Lock()
+INDEX_OPERATIONS_LOCK = threading.Lock()
+SCREEN_MEMORY_LOCK = threading.Lock()
+_INDEX_ACCESS_LOCK = threading.Lock()
+_active_index_accesses = 0
+_seal_reserved = False
+_OWNER_LOCK = threading.Lock()
+_active_lifetime: ServerLifetime | None = None
+
+
+@contextmanager
+def _index_access():
+    """Track independent index users without serializing normal read requests."""
+    global _active_index_accesses
+    with _INDEX_ACCESS_LOCK, _SEAL_LOCK:
+        allowed = not (_seal_reserved or _SEAL["working"])
+        if allowed:
+            _active_index_accesses += 1
+    try:
+        yield allowed
+    finally:
+        if allowed:
+            with _INDEX_ACCESS_LOCK:
+                _active_index_accesses -= 1
+
+
+@contextmanager
+def _reserve_seal(*, require_idle: bool = False):
+    """Reserve exclusive index maintenance against ordinary readers/writers."""
+    global _seal_reserved
+    with _INDEX_ACCESS_LOCK, _SEAL_LOCK:
+        reserved = _active_index_accesses == 0 and not _seal_reserved and not (
+            require_idle and _SEAL["working"]
+        )
+        if reserved:
+            _seal_reserved = True
+    try:
+        yield reserved
+    finally:
+        if reserved:
+            with _INDEX_ACCESS_LOCK:
+                _seal_reserved = False
 # index.html needs one inline boot script (the wallpaper must be set before the
 # first paint). Its hash is the only script allowed inline; everything else must
 # come from the same origin. Inline styles stay allowed: the UI sets CSS custom
@@ -183,15 +220,13 @@ BACKGROUND_TYPES = {
     "image/avif": ".avif",
 }
 BACKGROUND_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif")
-# Last backup written through the UI, so /api/backup can report a destination
-# outside the home/Desktop even though the server never scans arbitrary drives.
-BACKUP_LAST_FILE = "backup-last.json"
 
 
 class IndexJob:
     """One indexing run at a time, with progress the UI can poll."""
 
-    def __init__(self) -> None:
+    def __init__(self, cancel_check: Callable[[], bool] | None = None) -> None:
+        self.cancel_check = cancel_check
         self.lock = threading.Lock()
         self.running = False
         self.position = 0
@@ -231,12 +266,19 @@ class IndexJob:
             self.result = None
             self.error = None
             self.thread = threading.Thread(
-                target=self._run, args=(roots, config, db_path, prune), daemon=True
+                target=self._run, args=(list(roots), replace(config), db_path, prune), daemon=True
             )
-            self.thread.start()
+            try:
+                self.thread.start()
+            except BaseException:
+                self.thread = None
+                self.running = False
+                raise
             return True
 
     def _run(self, roots: list[str], config: IndexConfig, db_path: Path, prune: bool) -> None:
+        from .indexer import IndexCancelled, run_index
+
         store = None
         try:
             embedder = get_embedder("auto", config.model_dir)
@@ -249,30 +291,32 @@ class IndexJob:
                 self.status = status
                 self.path = path
 
-            stats: IndexStats = run_index(
+            stats = run_index(
                 roots, config, store, embedder, visual, prune=prune, progress=progress,
                 # Started from the window, so the window keeps its cores: the
                 # extractors run below normal and the pool leaves headroom.
                 # `autofind index` from a terminal stays at full speed.
-                interactive=True,
+                interactive=True, cancel_check=self.cancel_check,
             )
             self.result = stats.as_dict()
             STATE.log.write(
                 f"index finished in {stats.seconds:.1f}s: "
                 f"{stats.indexed} indexed, {stats.skipped} skipped, {stats.pruned} pruned"
             )
+        except IndexCancelled:
+            self.status = "cancelled"
+            STATE.log.write("index stopped at the last committed checkpoint")
         except Exception as exc:
             self.error = f"{type(exc).__name__}: {exc}"
             STATE.log.write(f"index failed: {self.error}", level="error")
         finally:
-            if store is not None:
-                store.close()
-            # STATE.search_cache is keyed by the query string only. Without this the
-            # same query keeps returning pre-index hits until some unrelated
-            # write happens to clear it.
-            clear_search_cache()
-            self.running = False
-            self.finished_at = time.time()
+            try:
+                if store is not None:
+                    store.close()
+            finally:
+                clear_search_cache()
+                self.running = False
+                self.finished_at = time.time()
 
 
 
@@ -305,6 +349,51 @@ def clear_search_cache() -> None:
     """
     with STATE.search_lock:
         STATE.search_cache.clear()
+        STATE.search_cache_bytes = 0
+        STATE.search_revision += 1
+
+
+def _response_cache_stamp(store: Store) -> tuple | None:
+    """A cache entry belongs to a verified committed read connection generation.
+
+    A verified optional result-generation clock shares cache entries across
+    pooled readers without invalidating them on history-only writes. Legacy
+    or unverified databases fall back to connection-local data_version.
+    Sealed/locked indexes never share rendered plaintext responses.
+    """
+    from .packed_content import identity
+
+    if not store.readonly or store.conn.in_transaction or vault_mod.current() is not None:
+        return None
+    try:
+        file_id = identity(store.path)
+        if file_id is None or file_id != store._packed_file_identity:
+            return None
+        result_generation = getattr(store, "generation_token", None)
+        verified = result_generation("result") if result_generation is not None else None
+        before = store.conn.execute("PRAGMA data_version").fetchone()[0]
+        sealed = store.conn.execute("SELECT value FROM meta WHERE key='sealed'").fetchone()
+        if sealed is not None and sealed[0] != "0":
+            return None
+        if verified is not None and result_generation is not None:
+            if (result_generation("result") != verified or identity(store.path) != file_id
+                    or vault_mod.current() is not None or store.conn.in_transaction):
+                return None
+            return ("result-clock", file_id, verified)
+        after = store.conn.execute("PRAGMA data_version").fetchone()[0]
+        if before != after or identity(store.path) != file_id or vault_mod.current() is not None:
+            return None
+        nonce = store._response_cache_nonce
+        if nonce is None:
+            nonce = uuid.uuid4().hex
+            store._response_cache_nonce = nonce
+        return (file_id, nonce, after)
+    except (sqlite3.Error, OSError):
+        return None
+
+
+def _response_cache_key(query_key: str, stamp: tuple | None) -> str | None:
+    return None if stamp is None else repr(stamp) + "\x1f" + query_key
 
 
 def prune_search_cache(cache: dict[str, bytes] | None = None) -> None:
@@ -339,6 +428,9 @@ class _ReadStores:
         self._free: list[Store] = []
         self._in_use = 0
         self._limit = max(1, limit)
+        self._generation = 0
+        self._leases: dict[int, int] = {}
+        self._shutdown = False
 
     def acquire(self, factory) -> Store:
         """Lend at most `_limit` Stores; extra callers wait for a release.
@@ -349,8 +441,10 @@ class _ReadStores:
         whether the Store came from the pool or was just created.
         """
         with self._cond:
-            while self._in_use >= self._limit:
+            while self._in_use >= self._limit and not self._shutdown:
                 self._cond.wait()
+            if self._shutdown:
+                raise RuntimeError("read-store pool is shut down")
             if self._free:
                 store = self._free.pop()
             else:
@@ -358,21 +452,49 @@ class _ReadStores:
                 # permit or push the live count past the limit.
                 store = factory()
             self._in_use += 1
+            self._leases[id(store)] = self._generation
             return store
 
     def release(self, store: Store) -> None:
         with self._cond:
-            self._in_use -= 1
-            keep = len(self._free) < self._limit
+            generation = self._leases.pop(id(store), None)
+            if generation is not None:
+                self._in_use -= 1
+            keep = (
+                generation == self._generation
+                and not self._shutdown
+                and len(self._free) < self._limit
+            )
             if keep:
                 self._free.append(store)
-            self._cond.notify()
+            self._cond.notify_all()
         if not keep:
             store.close()
 
     def close_all(self) -> None:
         with self._cond:
+            self._generation += 1
             stores, self._free = self._free, []
+        for store in stores:
+            store.close()
+
+    def shutdown(self) -> None:
+        """Stop lending Stores and close active leases when they return."""
+        with self._cond:
+            self._shutdown = True
+            self._generation += 1
+            stores, self._free = self._free, []
+            self._cond.notify_all()
+        for store in stores:
+            store.close()
+
+    def reopen(self) -> None:
+        """Allow a new server lifecycle; older outstanding leases stay stale."""
+        with self._cond:
+            self._shutdown = False
+            self._generation += 1
+            stores, self._free = self._free, []
+            self._cond.notify_all()
         for store in stores:
             store.close()
 
@@ -398,15 +520,29 @@ def close_write_store() -> None:
             STATE.write_store = None
 
 
+def shutdown_read_stores() -> None:
+    """Stop read-store loans and close borrowed connections as requests finish."""
+    STATE.read_stores.shutdown()
+
+
 def evict_caches(reason: str) -> None:
     """Drop every rebuildable cache. Costs seconds on the next query, frees MB now."""
     STATE.cache.clear()
     NAME_CACHE.clear()
     clear_search_cache()
+    clear_text_caches()
     with STATE.dup_lock:
         STATE.dup_cache.clear()
     STATE.read_stores.close_all()
     close_write_store()
+    if reason in ("seal", "privacy purge"):
+        # No index request can borrow these during exclusive maintenance.
+        with MCP_LOCK:
+            if STATE.mcp is not None:
+                STATE.mcp.close()
+        if STATE.reader is not None:
+            STATE.reader.close()
+            STATE.reader = None
     STATE.soft_limit.mark_evicted(reason)
 
 
@@ -513,12 +649,17 @@ def _ensure_vault(config) -> None:
 
 def _maybe_evict() -> None:
     """Called between requests; eviction is skipped while a job is running."""
+    with _SEAL_LOCK:
+        if _SEAL["working"]:
+            return
     if not STATE.soft_limit.exceeded() or STATE.job.running:
         return
-    try:
-        evict_caches(f"rss over {STATE.soft_limit.limit_mb:.0f} MB")
-    except Exception:
-        pass  # a failed eviction must not fail the request that follows
+    with _index_access() as allowed:
+        if allowed:
+            try:
+                evict_caches(f"rss over {STATE.soft_limit.limit_mb:.0f} MB")
+            except Exception:
+                pass  # a failed eviction must not fail the request that follows
 # What the boot screen polls. The server answers requests from the first
 # millisecond, but "ready" means the vector pack has been faulted in — that is
 # the difference between a window that opens and a window that can search.
@@ -535,36 +676,40 @@ SERVER_STARTED = time.time()
 # All mutable server state in one place. Constants above are not state and
 # stay module-level; the fields here are reset by `start_server` and exposed
 # to tests as `api.STATE`.
-STATE = AppState(
-    job=IndexJob(),
-    job_lock=threading.Lock(),
-    watcher=None,
-    watch_lock=threading.Lock(),
-    cache=VectorCache(),
-    read_stores=_ReadStores(),
-    soft_limit=SoftLimit(),
-    log=Logger(default_home() / "autofind.log"),
-    ready={
-        "ready": False,
-        "stage": "boot",
-        "warm_ms": None,
-        "at": None,
-        "error": None,
-        "started": time.time(),
-    },
-    mcp=None,
-    mcp_token="",
-    session_token="",
-    reader=None,
-    vault_tried=False,
-    write_store=None,
-    write_store_lock=threading.Lock(),
-    dup_lock=threading.Lock(),
-    search_lock=threading.Lock(),
-    dup_cache={},
-    search_cache={},
-    search_cache_bytes=0,
-)
+def _new_state(home: Path, lifetime: ServerLifetime | None = None) -> AppState:
+    return AppState(
+        job=IndexJob(lifetime.stop.is_set if lifetime is not None else None),
+        job_lock=threading.Lock(),
+        watcher=None,
+        watch_lock=threading.Lock(),
+        cache=VectorCache(),
+        read_stores=_ReadStores(),
+        soft_limit=SoftLimit(),
+        log=Logger(home / "autofind.log"),
+        ready={
+            "ready": False,
+            "stage": "boot",
+            "warm_ms": None,
+            "at": None,
+            "error": None,
+            "started": time.time(),
+        },
+        mcp=None,
+        mcp_token="",
+        session_token="",
+        reader=None,
+        vault_tried=False,
+        write_store=None,
+        write_store_lock=threading.Lock(),
+        dup_lock=threading.Lock(),
+        search_lock=threading.Lock(),
+        dup_cache={},
+        search_cache={},
+        search_cache_bytes=0,
+    )
+
+
+STATE = _new_state(default_home())
 
 # Routes that answer before any token check. `/api/health` is a liveness
 # probe with no index data; everything else needs the token once the caller
@@ -590,6 +735,9 @@ GET_ROUTES: dict[str, tuple[str, str]] = {
     "/api/log": ("_log", "query"),
     "/api/onboarding": ("_onboarding", "none"),
     "/api/import/kensaku": ("_kensaku_scan", "none"),
+    "/api/compare/kensaku/status": ("_kensaku_compare_status", "none"),
+    "/api/compare/kensaku/search": ("_kensaku_compare_search", "query"),
+    "/api/compare/autofind/search": ("_autofind_compare_search", "query"),
     "/api/thumb": ("_thumb", "query"),
     "/api/ocr-boxes": ("_ocr_boxes", "query"),
     "/api/preview": ("_preview", "query"),
@@ -669,6 +817,8 @@ POST_ROUTES: dict[str, tuple[str, str]] = {
     "/api/onboarding/reset": ("_onboarding_reset", "none"),
     "/api/autostart": ("_autostart", "payload"),
     "/api/import/kensaku": ("_kensaku_import", "none"),
+    "/api/compare/kensaku/start": ("_kensaku_compare_start", "none"),
+    "/api/compare/kensaku/stop": ("_kensaku_compare_stop", "none"),
     "/api/focus": ("_post_focus", "none"),
     "/api/vault": ("_set_vault", "payload"),
     "/api/vault/passphrase": ("_set_vault", "payload"),
@@ -723,7 +873,7 @@ def _mcp_token_ok(header: str | None) -> bool:
     scheme, _, value = header.partition(" ")
     if scheme.lower() != "bearer" or not value:
         return False
-    return secrets.compare_digest(value.strip(), expected)
+    return value.strip().isascii() and secrets.compare_digest(value.strip(), expected)
 
 
 def _trash_path(path: Path) -> None:
@@ -732,6 +882,8 @@ def _trash_path(path: Path) -> None:
     A screenshot you delete by mistake is still recoverable where the OS has a
     recycle bin, which is the whole point of putting a bin icon on the button.
     """
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise OSError("refusing to trash a non-regular file")
     if sys.platform == "win32":
         import ctypes
         from ctypes import wintypes
@@ -771,15 +923,9 @@ def _trash_path(path: Path) -> None:
 
 def store_sealed(db_path) -> bool:
     """Paranoid mode on this index: meta flag `sealed`."""
-    try:
-        conn = sqlite3.connect(f"file:{quote(str(db_path))}?mode=ro", uri=True)
-        try:
-            row = conn.execute("SELECT value FROM meta WHERE key = 'sealed'").fetchone()
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return False
-    return bool(row) and row[0] == "1"
+    from .vault_service import store_sealed as read_sealed
+
+    return read_sealed(db_path)
 
 
 def _window_handles() -> set[int] | None:
@@ -902,6 +1048,22 @@ def _raise_opened_window(
         time.sleep(0.08)
 
 
+def _owned_request(method):
+    @wraps(method)
+    def dispatch(self, *args, **kwargs):
+        lifetime = getattr(getattr(self, "server", None), "lifetime", None)
+        if lifetime is None:  # standalone handler unit tests
+            return method(self, *args, **kwargs)
+        with lifetime.request() as admitted:
+            if not admitted:
+                self._replied = False
+                self.close_connection = True
+                self._error("server is stopping", 503)
+                return None
+            return method(self, *args, **kwargs)
+    return dispatch
+
+
 class Handler(BaseHTTPRequestHandler):
     # One version everywhere (health/status/openapi read the same constant).
     server_version = f"AutoFind/{_APP_VERSION}"
@@ -909,6 +1071,7 @@ class Handler(BaseHTTPRequestHandler):
     # which intermittently costs ~15 ms on Windows and wrecks p95 even when
     # the cached search itself takes under a millisecond.
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
     config: IndexConfig
     db_path: Path
     # Set by the desktop app so a second launch can raise the existing window
@@ -925,13 +1088,13 @@ class Handler(BaseHTTPRequestHandler):
         # urlparse handles [::1]:port; a plain split(":")[0] turned that into
         # "[" and rejected the IPv6 loopback the allow-list lists explicitly.
         raw_host = (self.headers.get("Host") or "").strip()
-        parsed_host = urlparse(f"//{raw_host}")
-        host = parsed_host.hostname or ""
-        if host not in ALLOWED_HOSTS:
-            return False
         try:
+            parsed_host = urlparse(f"//{raw_host}")
+            host = parsed_host.hostname or ""
             host_port = parsed_host.port
-        except ValueError:  # malformed "host:port"
+        except ValueError:  # malformed "host:port" or bracketed host
+            return False
+        if host not in ALLOWED_HOSTS or parsed_host.username is not None or parsed_host.path or parsed_host.query or parsed_host.fragment:
             return False
         # A Host pointing at a different port is DNS rebinding even when the
         # hostname is loopback: the browser can reach a server we did not bind.
@@ -945,7 +1108,10 @@ class Handler(BaseHTTPRequestHandler):
         # server on 8765, so the full http://Host (scheme + port) must match.
         origin = self.headers.get("Origin")
         if origin:
-            parsed_origin = urlparse(origin)
+            try:
+                parsed_origin = urlparse(origin)
+            except ValueError:
+                return False
             expected = f"http://{raw_host}"
             if origin.rstrip("/") != expected and (
                 parsed_origin.scheme != "http"
@@ -988,7 +1154,7 @@ class Handler(BaseHTTPRequestHandler):
             supplied = (parse_qs(urlparse(self.path).query).get("t") or [""])[0]
         if not STATE.session_token or not supplied:
             return False
-        return hmac.compare_digest(supplied, STATE.session_token)
+        return supplied.isascii() and hmac.compare_digest(supplied, STATE.session_token)
 
     def _api_gate(self, route: str) -> bool:
         """One gate for every /api and /mcp request. True means "carry on"."""
@@ -1039,6 +1205,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------------ GET
 
+    @_owned_request
     def do_GET(self) -> None:
         _maybe_evict()
         # One handler instance serves several keep-alive requests; reset the
@@ -1047,7 +1214,11 @@ class Handler(BaseHTTPRequestHandler):
         if not self._host_ok():
             self._error("bad host", 403)
             return
-        parsed = urlparse(self.path)
+        try:
+            parsed = urlparse(self.path)
+        except ValueError:
+            self._error("invalid request target")
+            return
         route = parsed.path
         query = parse_qs(parsed.query)
 
@@ -1080,10 +1251,25 @@ class Handler(BaseHTTPRequestHandler):
             return
         method, argument = entry
         handler = getattr(self, method)
-        if argument == "query":
-            handler(query)
+        def dispatch():
+            if argument == "query":
+                handler(query)
+            else:
+                handler()
+        if method == "_screen":
+            with SCREEN_MEMORY_LOCK:
+                dispatch()
+        elif method in {"_health", "_progress", "_ready", "_seal_status", "_vault_status",
+                        "_watch_get", "_background", "_openapi", "_post_only", "_log",
+                        "_autostart_get", "_rules_get", "_portable_get", "_onboarding"}:
+            # Progress and maintenance screens stay available while the index is sealed.
+            dispatch()
         else:
-            handler()
+            with _index_access() as allowed:
+                if not allowed:
+                    self._error("index encryption is changing; retry when it finishes", 409)
+                    return
+                dispatch()
 
     # ------------------------------------------------------- GET adapters
 
@@ -1100,6 +1286,8 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def _ocr_report(self) -> None:
+        from .ocr import engine_report
+
         self._json(engine_report(self.config.ocr_languages))
 
     def _log(self, query: dict) -> None:
@@ -1107,7 +1295,9 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"lines": _tail_lines(STATE.log.path, lines)})
 
     def _watch_get(self) -> None:
-        self._json(STATE.watcher.state.as_dict() if STATE.watcher else {"running": False})
+        from .indexing_service import watch_status
+
+        self._json(watch_status(STATE.watcher))
 
     def _pins_get(self) -> None:
         self._json({"pins": self._pins()})
@@ -1218,101 +1408,44 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------- tags / collections
 
     def _tags(self) -> None:
-        store = self._store()
-        try:
-            self._json({"tags": store.all_tags()})
-        finally:
-            store.close()
+        from .user_data_service import tags
+
+        self._json(tags(self._store))
 
     def _notes(self, query: dict) -> None:
-        """Notes on the hits of a page, or every note when no ids are given.
-
-        The original shape (`{"notes": {id: text}}`) stays untouched for
-        `?ids=...` callers. Without ids the drawer gets a bounded, most-recent
-        list with the file attached — the read side of notes CRUD.
-        """
         raw = query.get("ids") or []
         limit = _int_param(query, "limit", 100, 1, 500)
-        store = self._store()
-        try:
-            if raw:
-                try:
-                    ids = sorted({int(item) for item in raw})
-                except (TypeError, ValueError):
-                    self._error("ids must be integers")
-                    return
-                self._json({"notes": store.notes_for(ids)})
+        ids = None
+        if raw:
+            try:
+                ids = sorted({int(item) for item in raw})
+            except (TypeError, ValueError):
+                self._error("ids must be integers")
                 return
-            rows = store.conn.execute(
-                "SELECT n.file_id, n.text, n.added_at, f.path, f.name "
-                "FROM notes n LEFT JOIN files f ON f.id = n.file_id "
-                "ORDER BY n.added_at DESC LIMIT ?", (limit,)
-            ).fetchall()
-            self._json({"notes": [
-                {
-                    "file_id": int(row["file_id"]),
-                    "text": _json_text(row["text"]),
-                    "added_at": float(row["added_at"] or 0.0),
-                    "path": row["path"] or "",
-                    "name": row["name"] or "",
-                }
-                for row in rows
-            ]})
-        finally:
-            store.close()
+        from .user_data_service import notes
+
+        self._json(notes(self._store, ids, limit, _json_text))
 
     def _reindex_one(self, payload: dict) -> None:
-        """Re-read exactly one file: the right-click fix for a stale row."""
-        raw_id = payload.get("id")
-        try:
-            file_id = int(raw_id) if raw_id is not None else 0
-        except (TypeError, ValueError):
-            self._error("id required")
+        from .indexing_service import reindex_one
+
+        report = reindex_one(payload, lambda: self._store(readonly=False), self.config)
+        if "error" in report:
+            self._error(report["error"], report["status"])
             return
-        store = self._store(readonly=False)
-        try:
-            row = store.file_by_id(file_id)
-            if row is None:
-                self._error("no such file", 404)
-                return
-            path = Path(row["path"])
-            if not path.exists():
-                self._error("file is gone from disk", 410)
-                return
-            embedder = get_embedder("auto", self.config.model_dir)
-            from .indexer import index_single
-            count = index_single(store, embedder, path, self.config)
-            store.commit()
-        finally:
-            store.close()
         clear_search_cache()
-        self._json({"id": file_id, "chunks": count, "ok": True})
+        self._json(report)
 
     def _index_screenshot(self, payload: dict) -> None:
-        """Index a screenshot saved by the shell's Ctrl+Alt+S hotkey."""
-        raw = payload.get("path")
-        if not isinstance(raw, str) or not raw.strip():
-            self._error("path required")
-            return
-        try:
-            path = Path(raw).resolve()
-            shots = (self.config.home / "screenshots").resolve()
-            path.relative_to(shots)  # never index an arbitrary path from a POST
-            size = path.stat().st_size
-        except (OSError, ValueError):
-            self._error("path must be a file inside the screenshots folder")
-            return
-        if size > MAX_FILE_BYTES:
-            self._error("screenshot is too large", 413)
-            return
-        if STATE.job.running:
-            self._error("indexing is already running", 409)
-            return
-        embedder = get_embedder("auto", self.config.model_dir)
-        from .indexer import index_single
+        from .indexing_service import index_screenshot
 
-        count = self._write(lambda store: index_single(store, embedder, path, self.config))
-        self._json({"path": str(path), "chunks": count, "ok": True})
+        report = index_screenshot(
+            payload, self.config.home, self.config, lambda: STATE.job.running, self._write,
+        )
+        if "error" in report:
+            self._error(report["error"], report["status"])
+            return
+        self._json(report)
 
     def _set_note(self, payload: dict) -> None:
         raw_id = payload.get("id")
@@ -1322,15 +1455,20 @@ class Handler(BaseHTTPRequestHandler):
             self._error("id required")
             return
         text = payload.get("text")
-        self._write(lambda store: store.set_note(file_id, text))
-        self._json({"id": file_id, "ok": True})
+        if file_id <= 0 or file_id > 2**63 - 1:
+            self._error("id required")
+            return
+        if text is not None and not isinstance(text, str):
+            self._error("text must be a string or null")
+            return
+        from .user_data_service import set_note
+
+        self._json(set_note(self._write, file_id, text))
 
     def _tag_colors(self) -> None:
-        store = self._store()
-        try:
-            self._json({"colors": store.tag_colors()})
-        finally:
-            store.close()
+        from .user_data_service import tag_colors
+
+        self._json(tag_colors(self._store))
 
     def _set_tag_color(self, payload: dict) -> None:
         tag = " ".join(str(payload.get("tag") or "").split())[:64]
@@ -1338,8 +1476,12 @@ class Handler(BaseHTTPRequestHandler):
             self._error("tag required")
             return
         color = payload.get("color")
-        self._write(lambda store: store.set_tag_color(tag, color))
-        self._json({"tag": tag, "color": color, "ok": True})
+        if color not in (None, "") and (not isinstance(color, str) or re.fullmatch(r"#[0-9a-fA-F]{6}", color) is None):
+            self._error("color must be a six-digit hex color or null")
+            return
+        from .user_data_service import set_tag_color
+
+        self._json(set_tag_color(self._write, tag, color))
 
     def _collections(self) -> None:
         store = self._store()
@@ -1365,8 +1507,9 @@ class Handler(BaseHTTPRequestHandler):
             self._error("ids required")
             return
         on = payload.get("on", True) is not False
-        count = self._write(lambda store: store.set_tags(ids, tag, bool(on)))
-        self._json({"tag": tag, "on": bool(on), "changed": count, "ids": ids})
+        from .user_data_service import set_tags
+
+        self._json(set_tags(self._write, ids, tag, bool(on)))
 
     def _set_collections(self, payload: dict) -> None:
         action = str(payload.get("action") or "create")
@@ -1382,7 +1525,9 @@ class Handler(BaseHTTPRequestHandler):
             if not name:
                 self._error("name required")
                 return
-            created = self._write(lambda store: store.create_collection(name))
+            from .user_data_service import create_collection
+
+            created = create_collection(self._write, name)
             self._json({"id": created, "name": name, "collections": self._collection_list()})
             return
 
@@ -1394,27 +1539,22 @@ class Handler(BaseHTTPRequestHandler):
             self._error("id required")
             return
 
+        collection_name = None
         if action == "rename":
-            name = " ".join(str(payload.get("name") or "").split())[:96]
-            if not name:
+            collection_name = " ".join(str(payload.get("name") or "").split())[:96]
+            if not collection_name:
                 self._error("name required")
                 return
-            self._write(lambda store: store.rename_collection(collection_id, name))
-        elif action == "drop":
-            self._write(lambda store: store.drop_collection(collection_id))
-        elif action == "add":
+        elif action in ("add", "remove"):
             if not ids:
                 self._error("ids required")
                 return
-            self._write(lambda store: store.add_to_collection(collection_id, ids))
-        elif action == "remove":
-            if not ids:
-                self._error("ids required")
-                return
-            self._write(lambda store: store.remove_from_collection(collection_id, ids))
-        else:
+        elif action != "drop":
             self._error("unknown action")
             return
+        from .user_data_service import update_collection
+
+        update_collection(self._write, action, collection_id, ids, collection_name)
         self._json({"collections": self._collection_list()})
 
     def _collection_list(self) -> list[dict]:
@@ -1535,7 +1675,8 @@ class Handler(BaseHTTPRequestHandler):
             },
         })
 
-    def _run_search(self, query: dict, limit: int | None = None, visual: bool = True) -> dict:
+    def _run_search(self, query: dict, limit: int | None = None, visual: bool = True,
+                    comparison: bool = False) -> dict:
         """Parse the request and run one page.
 
         Both the window and the export button go through here, so an exported
@@ -1580,7 +1721,9 @@ class Handler(BaseHTTPRequestHandler):
         store = STATE.read_stores.acquire(self._store)
         started = time.perf_counter()
         suggestion = None
+        response_stamp = None
         try:
+            response_stamp = _response_cache_stamp(store)
             # The dictionary is expanded before parsing, so `cv` reaches the
             # parser as `резюме` and every filter the UI added stays intact.
             expanded, applied = expand_aliases(store, text)
@@ -1599,7 +1742,7 @@ class Handler(BaseHTTPRequestHandler):
                 parsed=parsed, usage=store.usage_map(), applied=applied,
                 doc_dates=docdate, fuzzy_fast=True,
             )
-            tags = store.tags_for(hit.file_id for hit in page.hits)
+            tags = {} if comparison else store.tags_for(hit.file_id for hit in page.hits)
             # Visual text search only makes sense when the query still has free
             # text and the corpus has images to match against; a pure filter
             # query would send nonsense to the image model, and loading a
@@ -1612,7 +1755,7 @@ class Handler(BaseHTTPRequestHandler):
                     if getattr(visual_embedder, "supports_text", False)
                     else []
                 )
-            if page.total == 0 and parsed.text:
+            if not comparison and page.total == 0 and parsed.text:
                 # Must run before the store goes back to the pool: a lent Store
                 # belongs to one request at a time, and using it after release
                 # would race the next request that acquires it.
@@ -1620,6 +1763,8 @@ class Handler(BaseHTTPRequestHandler):
                     suggestion = store.did_you_mean(parsed.text)
                 except Exception:
                     suggestion = None  # a broken suggestion must not fail the query
+            if response_stamp != _response_cache_stamp(store):
+                response_stamp = None  # external commit during computation
         finally:
             STATE.read_stores.release(store)
         elapsed = (time.perf_counter() - started) * 1000
@@ -1642,26 +1787,57 @@ class Handler(BaseHTTPRequestHandler):
             "elapsed": elapsed,
             "suggestion": suggestion,
             "translation": translation,
+            "response_stamp": response_stamp,
         }
 
-    def _search(self, query: dict) -> None:
-        cache_key = json.dumps(query, sort_keys=True, default=str)
-        with STATE.search_lock:
-            cached = STATE.search_cache.get(cache_key)
-        if cached is not None:
-            self._send(200, cached)
-            return
+    def _autofind_compare_search(self, query: dict) -> None:
+        self._search(query, comparison=True)
+
+    def _search(self, query: dict, *, comparison: bool = False) -> None:
+        query_key = ("compare:" if comparison else "") + json.dumps(
+            query, sort_keys=True, default=str
+        )
         text = (query.get("q") or [""])[0].strip()
-        # The boot warm-up replays searches on behalf of the app; those must
-        # not appear in the user's own recent-search history.
         warmup = (query.get("warmup") or [""])[0] in ("1", "true", "True")
-        if text and len(text) > 2 and not warmup:
+        record_history = bool(text and len(text) > 2 and not warmup and not comparison)
+        with STATE.search_lock:
+            has_cached = bool(STATE.search_cache)
+            cache_revision = STATE.search_revision
+        if has_cached:
+            # Borrow the same pool used by actual search. No extra permanent
+            # SQLite handle that might block Windows purge/restore operations.
+            stamp = None
             try:
-                # recent searches are a write; on a read-only connection the
-                # table would silently stay empty forever
-                self._write(lambda store: store.save_search_query(text), invalidate=False)
-            except Exception:
-                pass
+                reader = STATE.read_stores.acquire(self._store)
+                try:
+                    stamp = _response_cache_stamp(reader)
+                finally:
+                    STATE.read_stores.release(reader)
+            except (sqlite3.Error, OSError, RuntimeError):
+                pass  # a failed probe must not serve an unverified payload
+            cache_key = _response_cache_key(query_key, stamp)
+            with STATE.search_lock:
+                cached = STATE.search_cache.get(cache_key) if cache_key is not None else None
+                cache_revision = STATE.search_revision
+            if cached is not None:
+                # Legacy data_version hits already imply no intervening
+                # history mutation. A verified shared result-clock hit can
+                # replay a different query, so record only that new case.
+                if record_history and stamp is not None and stamp[0] == "result-clock":
+                    self._save_recent_query(text)
+                self._send(200, cached)
+                return
+        # Background warmup and comparison do not alter the user's history.
+        if record_history:
+            self._save_recent_query(text)
+        if comparison:
+            from .search_output import comparison_payload
+
+            result = self._run_search(query, visual=False, comparison=True)
+            payload = comparison_payload(result)
+            self._send_search_result(_response_cache_key(query_key, result.get("response_stamp")),
+                                     payload, cache_revision)
+            return
         result = self._run_search(query)
         text = result["text"]
         if not text:
@@ -1671,66 +1847,43 @@ class Handler(BaseHTTPRequestHandler):
                 "translation": {"translated": False, "by": None, "original": "", "rewritten": ""},
             })
             return
-        page = result["page"]
-        tags = result["tags"]
-        payload = {
-                "query": text,
-                "ms": round(result["elapsed"], 1),
-                "total": page.total,
-                "approx": page.approx,
-                "offset": page.offset,
-                "next_offset": page.next_offset,
-                "sort": page.sort,
-                "mode": page.mode,
-                "chips": page.chips,
-                "hints": page.hints,
-                "suggestion": result.get("suggestion"),
-                "translated": bool(result["translation"]["translated"]),
-                "translation": result["translation"],
-                "facets": page.facets,
-                "groups": page.groups,
-                "collapsed": page.collapsed,
-                "hits": [
-                    {
-                        "file_id": hit.file_id,
-                        "path": hit.path,
-                        "name": hit.name,
-                        "kind": hit.kind,
-                        "score": hit.score,
-                        "snippet": hit.snippet,
-                        "channels": list(hit.channels),
-                        "mtime": hit.mtime,
-                        "size": hit.size,
-                        "is_image": hit.is_image,
-                        "width": hit.width,
-                        "height": hit.height,
-                        "group_size": hit.group_size,
-                        "group_reason": hit.group_reason,
-                        "group_members": list(hit.group_members),
-                        "pinned": hit.pinned,
-                        "symbol": hit.symbol,
-                        "opens": hit.opens,
-                        "last_open": hit.last_open,
-                        "tags": tags.get(hit.file_id, []),
-                        "thumb": _thumb_url(hit.file_id) if hit.is_image else None,
-                    }
-                    for hit in page.hits
-                ],
-                "images": [
-                    {
-                        "file_id": image.file_id,
-                        "path": image.path,
-                        "name": image.name,
-                        "score": image.score,
-                        "thumb": _thumb_url(image.file_id),
-                    }
-                    for image in result["images"]
-                ],
-        }
+        from .search_output import results_payload
+
+        payload = results_payload(result, _thumb_url)
+        self._send_search_result(_response_cache_key(query_key, result.get("response_stamp")),
+                                 payload, cache_revision)
+
+    def _save_recent_query(self, text: str) -> None:
+        """History is optional: never make a search wait behind the index writer."""
+        # Do not wait on personal writes or open/upgrade a Store here. Search
+        # runs under _index_access, which excludes seal/restore transitions.
+        if not STATE.write_store_lock.acquire(blocking=False):
+            return
+        conn = None
+        try:
+            with _SEAL_LOCK:
+                if _SEAL["working"]:
+                    return
+            # Only open an existing index. SQLite permits WAL readers while
+            # another process writes; the 10 ms busy timeout preserves that
+            # benefit instead of serializing search behind optional history.
+            conn = sqlite3.connect(self.db_path.resolve().as_uri() + "?mode=rw", uri=True, timeout=0.010)
+            with conn:
+                save_search_query(conn, text)
+        except (sqlite3.Error, OSError):
+            pass
+        finally:
+            if conn is not None:
+                conn.close()
+            STATE.write_store_lock.release()
+
+    def _send_search_result(self, cache_key: str | None, payload: dict, cache_revision: int) -> None:
+        blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         with STATE.search_lock:
-            blob = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            STATE.search_cache[cache_key] = blob
-            prune_search_cache()
+            # A search already in flight must not repopulate the cache after a write.
+            if cache_key is not None and cache_revision == STATE.search_revision:
+                STATE.search_cache[cache_key] = blob
+                prune_search_cache()
         self._send(200, blob)
 
     def _export(self, query: dict) -> None:
@@ -1828,22 +1981,10 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"db": str(self.db_path), **stats})
 
     def _status(self) -> None:
-        text_embedder = get_embedder("auto", self.config.model_dir)
-        visual = get_visual_embedder(self.config.model_dir)
-        self._json(
-            {
-                "text_embedder": text_embedder.name,
-                "visual_embedder": visual.name,
-                "visual_supports_text": bool(getattr(visual, "supports_text", False)),
-                "ocr": engine_report(self.config.ocr_languages),
-                "privacy": {"enabled": self.config.privacy, "patterns": len(describe_privacy()["sensitive_dirs"])},
-                "watching": bool(STATE.watcher and STATE.watcher.state.running),
-                "db": str(self.db_path),
-                "default_roots": _default_roots(),
-                "portable": portable_status(self.config.home)["portable"],
-                "version": _APP_VERSION,
-            }
-        )
+        self._json(system_status.status_report(
+            self.config, self.db_path, _default_roots,
+            lambda: bool(STATE.watcher and STATE.watcher.state.running),
+        ))
 
     # ------------------------------------------------------------- onboarding
 
@@ -1859,57 +2000,71 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def _kensaku_scan(self) -> None:
-        """Report what a kensaku config would give us, without writing anything."""
+        from .migrate import scan_report
+
+        self._json(scan_report())
+
+    def _kensaku_compare_status(self) -> None:
+        """Whether the read-only Kensaku CLI and its local index are available."""
+        from . import kensaku_compare
+
         try:
-            sources = migrate.find_sources()
-        except Exception as exc:  # a broken foreign config must not break setup
-            self._error(f"{type(exc).__name__}: {exc}", 500)
+            self._json(kensaku_compare.COMPARISON.status())
+        except Exception:
+            self._json({"available": False, "running": False, "reason": "check_failed"})
+
+    def _kensaku_compare_start(self) -> None:
+        """Start the local Kensaku search bridge after an explicit UI opt-in."""
+        from . import kensaku_compare
+
+        try:
+            self._json(kensaku_compare.COMPARISON.start())
+        except kensaku_compare.KensakuCompareError as exc:
+            self._json({"available": False, "running": False, "error": exc.code}, 503)
+        except Exception:
+            self._json({"available": False, "running": False, "error": "start_failed"}, 503)
+
+    def _kensaku_compare_stop(self) -> None:
+        """Stop only the Kensaku CLI process started by this AutoFind session."""
+        from . import kensaku_compare
+
+        try:
+            self._json(kensaku_compare.COMPARISON.stop())
+        except Exception:
+            self._json({"running": False, "error": "stop_failed"}, 500)
+
+    def _kensaku_compare_search(self, query: dict) -> None:
+        """Proxy one read-only query to Kensaku's loopback HTTP search API."""
+        from . import kensaku_compare
+
+        text = (query.get("q") or [""])[0].strip()
+        if not text:
+            self._json({"results": [], "total": 0})
             return
-        pins = {path for source in sources for path in source.pins}
-        saved = [item for source in sources for item in source.saved]
-        aliases = {key: value for source in sources for key, value in source.aliases.items()}
-        self._json(
-            {
-                "found": bool(sources),
-                "sources": [source.as_dict() for source in sources],
-                "pins": len(pins),
-                "saved": len(saved),
-                "aliases": len(aliases),
-            }
-        )
+        if len(text) > 2048:
+            self._json({"error": "query_too_long"}, 400)
+            return
+        try:
+            limit = int((query.get("limit") or [12])[0])
+        except (TypeError, ValueError):
+            limit = 12
+        try:
+            self._json(kensaku_compare.COMPARISON.search(text, limit))
+        except kensaku_compare.KensakuCompareError as exc:
+            self._json({"error": exc.code}, 502)
+        except Exception:
+            self._json({"error": "search_failed"}, 502)
 
     def _kensaku_import(self) -> None:
-        """Copy pins, saved searches and dictionary words from a kensaku install."""
         if STATE.job.running:
             self._error("indexing is running; try again when it finishes", 409)
             return
-        try:
-            sources = migrate.find_sources()
-        except Exception as exc:
-            self._error(f"{type(exc).__name__}: {exc}", 500)
-            return
-        if not sources:
-            self._json({"found": False, "pins": 0, "saved": 0, "aliases": 0, "missing": []})
-            return
-        embedder = get_embedder("auto", self.config.model_dir)
-        store = Store(
-            self.db_path, embedder.name, embedder.dim,
-            readonly=False, vector_backend=self.config.vector_backend,
-        )
-        try:
-            report = migrate.apply(store, sources, write=True)
-        finally:
-            store.close()
-        clear_search_cache()
-        missing = report.get("missing") or []
-        self._json({
-            "found": True,
-            **report,
-            "missing_count": len(missing),
-            # A six-thousand-file config must not send a six-thousand-line list
-            # into the setup screen; the count is the useful part.
-            "missing": missing[:20],
-        })
+        from .migrate import import_discovered
+
+        report = import_discovered(self.db_path, self.config)
+        if report["found"]:
+            clear_search_cache()
+        self._json(report)
 
     def _onboarding_done(self) -> None:
         mark_onboarding_done(self.config.home)
@@ -2021,51 +2176,19 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def _pins(self) -> list[dict]:
-        store = self._store()
-        try:
-            rows = store.pinned_rows()
-        finally:
-            store.close()
-        return [
-            {
-                "file_id": int(row["id"]),
-                "path": row["path"],
-                "name": row["name"],
-                "kind": row["kind"],
-                "size": int(row["size"] or 0),
-                "mtime": float(row["mtime"] or 0.0),
-                "added_at": float(row["added_at"] or 0.0),
-                "is_image": row["kind"] == "image",
-                "thumb": _thumb_url(row["id"]) if row["kind"] == "image" else None,
-            }
-            for row in rows
-        ]
+        from .user_data_service import pinned_files
+
+        return pinned_files(self._store, _thumb_url)
 
     def _saved(self) -> list[dict]:
-        store = self._store()
-        try:
-            rows = store.saved_searches()
-        finally:
-            store.close()
-        return [
-            {
-                "id": int(row["id"]),
-                "query": row["query"],
-                "label": row["label"] or row["query"],
-                "created": float(row["created"] or 0.0),
-                "used": int(row["used"] or 0),
-                "last_used": float(row["last_used"] or 0.0),
-            }
-            for row in rows
-        ]
+        from .user_data_service import saved_searches
+
+        return saved_searches(self._store)
 
     def _aliases(self) -> list[dict]:
-        store = self._store()
-        try:
-            table = store.aliases()
-        finally:
-            store.close()
-        return [{"alias": alias, "expand": expand} for alias, expand in sorted(table.items())]
+        from .user_data_service import aliases
+
+        return aliases(self._store)
 
     def _types(self) -> None:
         self._json(
@@ -2123,6 +2246,9 @@ class Handler(BaseHTTPRequestHandler):
         allocation churn on the 100k corpus.
         """
         with STATE.write_store_lock:
+            with _SEAL_LOCK:
+                if _SEAL["working"]:
+                    raise RuntimeError("index encryption is changing; retry when it finishes")
             if STATE.write_store is None:
                 embedder = get_embedder("auto", self.config.model_dir)
                 STATE.write_store = Store(
@@ -2235,153 +2361,63 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"types": [item.as_dict() for item in catalog]})
 
     def _ocr_boxes(self, query: dict) -> None:
-        """Return OCR bounding boxes that match the search term for a given
-        screenshot. The frontend overlays these as highlight boxes on the
-        thumbnail image — the same visual kensaku gives."""
-        # No lower clamp here: an absent id must not silently become file 1.
         file_id = _int_param(query, "id", 0)
         if file_id < 1:
             self._error("id required")
             return
-        q = (query.get("q") or [""])[0].lower()
-        store = self._store()
-        try:
-            # Callers hold a file id from /api/search or /api/preview. images.id
-            # is a separate primary key, so looking the row up by it returns
-            # nothing for every real screenshot and the overlay stays empty.
-            row = store.conn.execute(
-                "SELECT i.ocr_boxes, i.width, i.height FROM images i WHERE i.file_id = ?",
-                (file_id,)
-            ).fetchone()
-        finally:
-            store.close()
-        if not row:
-            self._json({"boxes": [], "width": 0, "height": 0})
-            return
-        if not row["ocr_boxes"]:
-            self._json({"boxes": [], "width": row["width"], "height": row["height"]})
-            return
-        import json as _json
-        try:
-            boxes = _json.loads(store._unseal_text(row["ocr_boxes"]))
-        except (ValueError, TypeError):
-            self._json({"boxes": [], "width": row["width"], "height": row["height"]})
-            return
-        matching = []
-        for box in boxes:
-            if q and q in box.get("text", "").lower():
-                matching.append(box)
-        self._json({
-            "boxes": matching if q else boxes,
-            "width": row["width"],
-            "height": row["height"],
-        })
+        from .image_service import ocr_boxes
+
+        self._json(ocr_boxes(
+            self._store, file_id, (query.get("q") or [""])[0].lower(),
+        ))
 
     def _thumb(self, query: dict) -> None:
-        file_id = _int_param(query, "id", 0, 0)
-        store = self._store()
-        try:
-            data = store.thumb(file_id)
-        finally:
-            store.close()
+        from .image_service import thumbnail
+
+        data = thumbnail(self._store, _int_param(query, "id", 0, 0), self.config,
+                         preview=(query.get("preview") or [""])[0] == "1",
+                         native=(query.get("native") or [""])[0] == "1")
         if not data:
             self._error("no thumbnail", 404)
             return
-        self._send(200, data, "image/jpeg")
+        self._send(200, data, "image/png" if data.startswith(b"\x89PNG\r\n\x1a\n") else "image/jpeg")
 
     def _images(self, query: dict) -> None:
+        from .image_service import image_page
+
         limit = _int_param(query, "limit", 60, 1, 200)
         offset = _int_param(query, "offset", 0, 0)
-        store = self._store()
-        try:
-            rows = store.image_rows(limit, offset)
-        finally:
-            store.close()
-        self._json(
-            {
-                "images": [
-                    {
-                        "file_id": row["file_id"],
-                        "path": row["path"],
-                        "name": row["path"].rsplit("\\", 1)[-1].rsplit("/", 1)[-1],
-                        "width": row["width"],
-                        "height": row["height"],
-                        "thumb": _thumb_url(row["file_id"]),
-                        "ocr": _json_text(row["ocr_text"])[:180],
-                    }
-                    for row in rows
-                    if row["file_id"] is not None
-                ]
-            }
-        )
+        self._json(image_page(self._store, limit, offset, _thumb_url))
 
     def _similar(self, query: dict) -> None:
         file_id = _int_param(query, "id", 0, 0)
         visual = get_visual_embedder(self.config.model_dir)
-        store = self._store()
-        try:
-            hits = similar_images(store, visual, file_id, limit=12)
-        finally:
-            store.close()
-        self._json(
-            {
-                "images": [
-                    {
-                        "file_id": hit.file_id,
-                        "path": hit.path,
-                        "name": hit.name,
-                        "score": hit.score,
-                        "thumb": _thumb_url(hit.file_id),
-                    }
-                    for hit in hits
-                ]
-            }
-        )
+        from .image_service import similar_image_page
+
+        self._json(similar_image_page(self._store, visual, file_id, _thumb_url))
 
     def _health(self) -> None:
-        """Liveness for scripts and monitors: uptime, version, index freshness."""
-        store = self._store()
-        try:
-            files = int(store.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0])
-            newest = store.conn.execute(
-                "SELECT MAX(indexed_at) FROM files").fetchone()[0]
-        finally:
-            store.close()
-        self._json({
-            "ok": True,
-            "version": _APP_VERSION,
-            "uptime_s": round(time.time() - SERVER_STARTED, 1),
-            "files": files,
-            "last_index_age_s": round(time.time() - newest, 1) if newest else None,
-            "working": STATE.job.running,
-        })
+        with _index_access() as allowed:
+            if allowed:
+                report = system_status.health_report(self._store, SERVER_STARTED, lambda: STATE.job.running)
+                STATE.health = report
+            else:
+                # Health is a liveness probe, not permission to open a reader
+                # during VACUUM/encryption/erasure. Preserve the last snapshot.
+                report = {"ok": True, "version": _APP_VERSION,
+                          "uptime_s": round(time.time() - SERVER_STARTED, 1),
+                          "files": STATE.health.get("files", 0),
+                          "last_index_age_s": STATE.health.get("last_index_age_s"), "working": True}
+            self._json(report)
 
     def _self_test(self) -> None:
-        store = self._store()
-        try:
-            report = store.self_test()
-        finally:
-            store.close()
-        self._json(report)
+        self._json(system_status.index_self_test(self._store))
 
     def _seal_status(self) -> None:
         """Paranoid-mode state plus live progress of a running (un)seal."""
-        vault_ok = vault_mod.is_enabled(self.config.home)
-        # The worker updates _SEAL under this lock; reading the live dict field
-        # by field can mix values from two different progress ticks.
-        with _SEAL_LOCK:
-            seal = dict(_SEAL)
-        payload = {
-            "sealed": store_sealed(str(self.db_path)),
-            "key_present": vault_ok,
-            "working": seal["working"],
-            "action": seal["action"],
-            "done": seal["done"],
-            "total": seal["total"],
-            "stage": seal["stage"],
-            "error": seal["error"],
-        }
-        self._json(payload)
+        from .vault_service import seal_status
+
+        self._json(seal_status(self.config.home, self.db_path))
 
     def _set_seal(self, payload: dict) -> None:
         """Start (or reject) an index (un)seal in a background thread.
@@ -2396,71 +2432,20 @@ class Handler(BaseHTTPRequestHandler):
         if STATE.job.running:
             self._error("indexing is running; try again when it finishes", 409)
             return
-        # A seal rewrites blobs and VACUUMs; stale cache entries and open
-        # read/write handles would either show pre-seal data or lock the file.
-        evict_caches("seal")
-        with _SEAL_LOCK:
-            if _SEAL["working"]:
-                self._json({"working": True, "action": _SEAL["action"]}, 409)
-                return
-            _SEAL.update({
-                "working": True, "action": action, "done": 0, "total": 0,
-                "stage": "", "error": None,
-            })
+        if STATE.watcher is not None and STATE.watcher.state.running:
+            self._error("stop live watching before changing index encryption", 409)
+            return
+        from .vault_service import start_seal
 
-        def _worker(db_path=self.db_path, config=self.config, action=action) -> None:
-            store = None
-            try:
-                vault_mod.load(config.home)
-                embedder = get_embedder("auto", config.model_dir)
-                store = Store(db_path, embedder.name, embedder.dim, readonly=False,
-                              vector_backend=config.vector_backend)
-
-                def _progress(done, total, stage) -> None:
-                    with _SEAL_LOCK:
-                        _SEAL["done"], _SEAL["total"], _SEAL["stage"] = done, total, stage
-
-                if action == "on":
-                    store.seal_index(progress=_progress)
-                else:
-                    store.unseal_index(progress=_progress)
-            except Exception as exc:
-                with _SEAL_LOCK:
-                    _SEAL["error"] = str(exc)
-            finally:
-                if store is not None:
-                    try:
-                        store.close()
-                    except Exception:
-                        pass
-                with _SEAL_LOCK:
-                    _SEAL["working"] = False
-
-        threading.Thread(target=_worker, daemon=True, name="af-seal").start()
-        self._json({"working": True, "action": action}, 202)
+        report, status = start_seal(action, self.db_path, self.config, evict_caches)
+        self._json(report, status)
 
     def _privacy(self) -> None:
-        store = self._store()
-        try:
-            found = indexed_sensitive(
-                store, limit=50, categories=self.config.privacy_categories
-            )
-        finally:
-            store.close()
-        active = self.config.privacy_categories
-        catalog = describe_privacy()["categories"]
-        self._json(
-            {
-                "enabled": self.config.privacy,
-                "patterns": len(describe_privacy()["sensitive_dirs"]),
-                "count": len(found),
-                "files": found,
-                "categories": [
-                    {"id": item["id"], "enabled": item["id"] in active}
-                    for item in catalog
-                ],
-            }
-        )
+        from .privacy_service import privacy_report
+
+        self._json(privacy_report(
+            self._store, self.config.privacy, self.config.privacy_categories,
+        ))
 
     def _screen(self, query: dict) -> None:
         """Screen memory: status, search and guaranteed erase (plan 1.6).
@@ -2473,7 +2458,7 @@ class Handler(BaseHTTPRequestHandler):
 
         action = (query.get("action") or ["status"])[0]
         # A status poll must never resurrect a key that `erase` destroyed.
-        memory = ScreenMemory(self.config.home, create=action in ("search", "recent"))
+        memory = ScreenMemory(self.config.home, create=False)
         if action == "erase" or action == "capture":
             # Destructive and acting operations use POST only: a prefetching
             # browser must never be able to erase the vault with a GET.
@@ -2499,47 +2484,30 @@ class Handler(BaseHTTPRequestHandler):
         keeping a password store searchable after "turn it on" would be the
         worst possible reading of this setting.
         """
-        if isinstance(payload.get("enabled"), bool):
-            self.config.privacy = payload["enabled"]
-        if isinstance(payload.get("categories"), list):
-            known = {item["id"] for item in describe_privacy()["categories"]}
-            self.config.privacy_categories = frozenset(
-                name for name in (str(item) for item in payload["categories"])
-                if name in known
-            )
-        save_privacy_prefs(self.config)
+        from .privacy_service import update_privacy
+
+        update_privacy(self.config, payload.get("enabled"), payload.get("categories"))
         self._privacy()
 
     # -------------------------------------------------- settings / status views
 
     def _vault_status(self) -> None:
         """Read-only vault state. Never returns key bytes or a passphrase."""
-        home = self.config.home
-        mode = vault_mod.key_mode(home)
-        key = vault_mod.key_path(home)
-        payload = {
-            "mode": mode,
-            "present": bool(mode),
-            "key": str(key),
-            "loaded": vault_mod.current() is not None,
-            "passphrase_env": bool(os.environ.get(vault_mod.PASSPHRASE_ENV)),
-            "sealed": store_sealed(str(self.db_path)),
-            "kdf": None,
-        }
-        if mode == "passphrase":
-            # The header is a compact JSON object before the space; read a
-            # bounded prefix so a damaged/oversized key file cannot stall GET.
-            try:
-                with open(key, "rb") as handle:
-                    head = handle.read(256)
-                raw_header = head[len(vault_mod.KEY_MAGIC_V2):].partition(b" ")[0]
-                payload["kdf"] = json.loads(raw_header.decode("utf-8")).get("kdf")
-            except (OSError, ValueError, UnicodeDecodeError):
-                pass
-        self._json(payload)
+        from .vault_service import status_report
+
+        self._json(
+            status_report(
+                self.config.home,
+                self.db_path,
+                bool(os.environ.get(vault_mod.PASSPHRASE_ENV)),
+            )
+        )
 
     def _set_vault(self, payload: dict) -> None:
         """Enable the portable passphrase vault, if the vault API allows it."""
+        if STATE.job.running or (STATE.watcher is not None and STATE.watcher.state.running):
+            self._error("stop indexing and live watching before changing the vault", 409)
+            return
         if str(payload.get("action") or "passphrase") != "passphrase":
             self._error("action must be passphrase")
             return
@@ -2559,67 +2527,13 @@ class Handler(BaseHTTPRequestHandler):
         self._vault_status()
 
     def _backup_status(self) -> None:
-        """Index presence and the bounded set of local backup archives."""
-        from .cli import _default_backup_dir
+        from .transfer import backup_status
 
-        db = Path(self.db_path)
-        try:
-            size = db.stat().st_size if db.is_file() else 0
-        except OSError:
-            size = 0
-        seen: set[str] = set()
-        archives: list[dict] = []
-        for folder in (self.config.home, _default_backup_dir()):
-            try:
-                candidates = sorted(
-                    folder.glob("autofind-backup-*.zip"),
-                    key=lambda path: path.stat().st_mtime, reverse=True,
-                )[:20]
-            except OSError:
-                continue
-            for path in candidates:
-                resolved = str(path.resolve())
-                if resolved in seen:
-                    continue
-                seen.add(resolved)
-                try:
-                    stat = path.stat()
-                except OSError:
-                    continue
-                archives.append({
-                    "name": path.name,
-                    "path": str(path),
-                    "bytes": stat.st_size,
-                    "mtime": stat.st_mtime,
-                })
-        last = None
-        try:
-            pointer = json.loads(
-                (self.config.home / BACKUP_LAST_FILE).read_text(encoding="utf-8")
-            )
-            if isinstance(pointer, dict) and Path(pointer.get("archive") or "").is_file():
-                last = pointer
-                if not any(item["path"] == last["archive"] for item in archives):
-                    archives.insert(0, {
-                        "name": Path(last["archive"]).name,
-                        "path": last["archive"],
-                        "bytes": Path(last["archive"]).stat().st_size,
-                        "mtime": float(last.get("at") or 0.0),
-                    })
-        except (OSError, ValueError):
-            pass
-        archives.sort(key=lambda item: item["mtime"], reverse=True)
-        self._json({
-            "db": str(db),
-            "exists": db.is_file(),
-            "bytes": size,
-            "home": str(self.config.home),
-            "last": last,
-            "archives": archives[:40],
-        })
+        self._json(backup_status(self.db_path, self.config.home))
 
     def _run_backup(self, payload: dict) -> None:
-        """Export the live index to a caller-chosen directory."""
+        from .transfer import BackupDestinationError, create_backup
+
         raw = payload.get("to") or payload.get("destination") or payload.get("to_dir")
         if not isinstance(raw, str) or not raw.strip():
             self._error("destination (to) required")
@@ -2629,174 +2543,41 @@ class Handler(BaseHTTPRequestHandler):
             self._error("destination must be an absolute path")
             return
         try:
-            if destination.exists() and not destination.is_dir():
-                self._error("destination is not a directory")
-                return
-            destination.mkdir(parents=True, exist_ok=True)
-            archive = destination / (
-                f"autofind-backup-{time.strftime('%Y%m%d-%H%M%S')}"
-                f"-{secrets.token_hex(2)}.zip"
-            )
-            manifest = transfer.export_index(self.db_path, archive)
-            archive_size = archive.stat().st_size
+            report = create_backup(self.db_path, self.config.home, destination)
+        except BackupDestinationError as exc:
+            self._error(str(exc))
+            return
         except (OSError, ValueError) as exc:
             self._error(f"{type(exc).__name__}: {exc}", 500)
             return
-        try:
-            pointer = self.config.home / BACKUP_LAST_FILE
-            pointer.parent.mkdir(parents=True, exist_ok=True)
-            pointer.write_text(json.dumps({
-                "archive": str(archive), "bytes": archive_size, "at": time.time(),
-            }), encoding="utf-8")
-        except OSError:
-            pass  # the archive exists; a missing pointer only hides a status hint
-        self._json({
-            "archive": str(archive),
-            "bytes": archive_size,
-            "entries": len(manifest.get("entries", {})),
-            "files": manifest.get("files", 0),
-            "chunks": manifest.get("chunks", 0),
-            "sealed": bool(manifest.get("sealed")),
-        })
+        self._json(report)
 
     def _similar_files(self, query: dict) -> None:
-        """Documents near one indexed file, via its stored file-level vector."""
         file_id = _int_param(query, "id", 0, 0)
         limit = _int_param(query, "limit", 12, 1, 50)
         if not file_id:
             self._error("id required")
             return
-        store = self._store()
-        try:
-            row = store.conn.execute(
-                "SELECT bits FROM file_vectors WHERE file_id = ? AND dim = ?",
-                (file_id, store.dim),
-            ).fetchone()
-            if row is None:
-                self._json({"file_id": file_id, "files": [], "reason": "no file vector"})
-                return
-            vector = from_bits(row["bits"], store.dim)
-            neighbours = store.knn(vector, limit + 1)
-            files: list[dict] = []
-            for other_id, score in neighbours:
-                other_id = int(other_id)
-                if other_id == file_id:
-                    continue
-                info = store.file_by_id(other_id)
-                if info is None:
-                    continue
-                files.append({
-                    "file_id": other_id,
-                    "path": info["path"],
-                    "name": info["name"],
-                    "kind": info["kind"],
-                    "score": round(float(score), 4),
-                    "thumb": _thumb_url(other_id) if info["kind"] == "image" else None,
-                })
-                if len(files) >= limit:
-                    break
-        finally:
-            store.close()
-        self._json({"file_id": file_id, "files": files})
+        from .search_output import similar_files
+
+        self._json(similar_files(self._store, file_id, limit, _thumb_url))
 
     def _history(self, query: dict) -> None:
-        """Recent searches joined with how often each query was used.
-
-        The recent table holds the last ten distinct runs; repeats inside that
-        window and saved-search counters are the two usage signals available
-        without running a search per row.
-        """
         limit = _int_param(query, "limit", 10, 1, 50)
-        store = self._store()
-        try:
-            rows = store.conn.execute(
-                "SELECT q, MAX(at) AS at, MAX(rowid) AS rid, COUNT(*) AS repeats "
-                "FROM recent_searches GROUP BY q "
-                "ORDER BY at DESC, rid DESC LIMIT ?", (limit,)
-            ).fetchall()
-            saved = {
-                str(row["query"]): row
-                for row in store.conn.execute(
-                    "SELECT query, label, used, last_used FROM saved"
-                ).fetchall()
-            }
-        except sqlite3.Error:
-            rows, saved = [], {}
-        finally:
-            store.close()
-        history = []
-        for row in rows:
-            text = str(row["q"])
-            at = float(row["at"] or 0.0)
-            entry = saved.get(text)
-            used = int(row["repeats"]) + (int(entry["used"]) if entry else 0)
-            history.append({
-                "query": text,
-                "at": at,
-                "uses": used,
-                "saved": bool(entry),
-                "label": (entry["label"] or text) if entry else text,
-                "last_used": float(entry["last_used"] or at) if entry else at,
-            })
-        self._json({"history": history})
+        from .user_data_service import search_history
+
+        self._json(search_history(self._store, limit))
 
     def _recent(self, query: dict) -> None:
-        """Bounded recent-file feed for the minimal menu.
-
-        A real open is the strongest recency signal; a file that was never
-        opened still has its index timestamp. Both live in the index already,
-        so this stays read-only and needs no second store. The quick filter
-        chips narrow the feed (`kind`) and can flip the direction (`order`).
-        """
         limit = _int_param(query, "limit", 20, 1, 60)
         kind_key = (query.get("kind") or [""])[0]
         ascending = (query.get("order") or [""])[0] == "asc"
-        kinds = KIND_MAP.get(kind_key)
-        want_screenshots = not kinds and kind_key == "screenshot"
-        store = self._store()
-        try:
-            where = ""
-            params: list = []
-            if kinds:
-                marks = ",".join("?" for _ in kinds)
-                where = f" WHERE f.kind IN ({marks})"
-                params = list(kinds)
-            elif want_screenshots:
-                where = " WHERE f.kind = 'image'"
-            # Screenshots are name-matched in Python (see SCREENSHOT_MASKS), so
-            # a wider page is fetched and trimmed after the filter.
-            fetch = max(limit * 4, 60) if want_screenshots else limit
-            rows = store.conn.execute(
-                "SELECT f.id AS file_id, f.path, f.name, f.kind, f.size, f.mtime, "
-                "COALESCE(NULLIF(u.last_open, 0), f.indexed_at, 0) AS seen_at "
-                "FROM files f LEFT JOIN usage u ON u.file_id = f.id "
-                f"{where} "
-                f"ORDER BY seen_at {'ASC' if ascending else 'DESC'}, "
-                f"f.id {'ASC' if ascending else 'DESC'} LIMIT ?",
-                (*params, fetch),
-            ).fetchall()
-        finally:
-            store.close()
-        recent = []
-        for row in rows:
-            name = row["name"] or ""
-            if want_screenshots and not _looks_like_screenshot(name):
-                continue
-            suffix = name.rsplit(".", 1)[-1].lower() if "." in name else ""
-            recent.append({
-                "file_id": int(row["file_id"]),
-                "path": row["path"],
-                "name": name,
-                "kind": row["kind"],
-                "size": int(row["size"] or 0),
-                "mtime": float(row["mtime"] or 0.0),
-                "seen_at": float(row["seen_at"] or 0.0),
-                "ext": suffix[:12],
-                "thumb": _thumb_url(row["file_id"]) if row["kind"] == "image" else None,
-            })
-            if len(recent) >= limit:
-                break
-        self._json({"recent": recent})
+        from .user_data_service import recent_files
+
+        self._json(recent_files(
+            self._store, limit, kind_key, ascending, KIND_MAP,
+            _looks_like_screenshot, _thumb_url,
+        ))
 
     def _rules(self) -> None:
         self._json(read_index_rules(self.config.home))
@@ -2831,56 +2612,32 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"exclusions": saved["exclusions"]})
 
     def _privacy_categories(self) -> None:
-        active = self.config.privacy_categories
-        self._json({
-            "enabled": self.config.privacy,
-            "available": [item["id"] for item in describe_privacy()["categories"]],
-            "categories": [
-                {"id": item["id"], "enabled": item["id"] in active}
-                for item in describe_privacy()["categories"]
-            ],
-        })
+        from .privacy_service import categories_report
+
+        self._json(categories_report(self.config.privacy, self.config.privacy_categories))
 
     def _set_privacy_categories(self, payload: dict) -> None:
         raw = payload.get("categories")
         if not isinstance(raw, list):
             self._error("categories must be a list")
             return
-        known = {item["id"] for item in describe_privacy()["categories"]}
-        unknown = sorted({str(item) for item in raw if str(item) not in known})
+        from .privacy_service import update_categories
+
+        unknown = update_categories(self.config, payload.get("enabled"), raw)
         if unknown:
             self._error("unknown categories: " + ", ".join(unknown))
             return
-        if isinstance(payload.get("enabled"), bool):
-            self.config.privacy = payload["enabled"]
-        self.config.privacy_categories = frozenset(str(item) for item in raw)
-        save_privacy_prefs(self.config)
         self._privacy_categories()
 
     def _reindex_folder(self, payload: dict) -> None:
-        if STATE.job.running:
-            self._error("indexing is running; try again when it finishes", 409)
+        from .indexing_service import start_folder_reindex
+
+        result = start_folder_reindex(payload, self.config, self.db_path, STATE.job)
+        status = result.pop("status")
+        if "error" in result:
+            self._error(result["error"], status)
             return
-        raw = payload.get("folders")
-        if raw is None:
-            single = payload.get("folder") or payload.get("path")
-            raw = [single] if isinstance(single, str) else []
-        if not isinstance(raw, list) or not raw or len(raw) > 50:
-            self._error("folder or folders required (at most 50)")
-            return
-        roots: list[str] = []
-        for item in raw:
-            if not isinstance(item, str) or not item.strip():
-                self._error("folders must be non-empty strings")
-                return
-            folder = Path(item.strip()).expanduser()
-            if not folder.is_dir():
-                self._error(f"not a folder: {item}", 400)
-                return
-            roots.append(str(folder))
-        roots = dedupe_roots(roots)
-        started = STATE.job.start(roots, self.config, self.db_path, bool(payload.get("prune")))
-        self._json({"started": started, "roots": roots}, 202 if started else 409)
+        self._json({"started": result["started"], "roots": result["roots"]}, status)
 
     def _drop_note(self, payload: dict) -> None:
         raw_id = payload.get("id")
@@ -2889,97 +2646,31 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             self._error("id required")
             return
-        self._write(lambda store: store.set_note(file_id, None), invalidate=False)
-        self._json({"id": file_id, "ok": True, "deleted": True})
+        from .user_data_service import drop_note
+
+        self._json(drop_note(self._write, file_id))
 
     def _preview(self, query: dict) -> None:
-        """Quick Look: the first chunks of a file, plus image geometry.
-
-        The index already holds extracted text for every kind, so a PDF or DOCX
-        preview costs one query instead of re-parsing the file. Images get their
-        thumbnail and OCR text instead of a body.
-        """
         file_id = _int_param(query, "id", 0, 0)
         limit = _int_param(query, "chars", 1600, 1, 8000)
-        store = self._store()
-        try:
-            row = store.file_by_id(file_id)
-            if row is None:
-                self._error("unknown file", 404)
-                return
-            image = store.image_by_file_id(file_id) if row["kind"] == "image" else None
-            usage = store.conn.execute(
-                "SELECT opens FROM usage WHERE file_id = ?", (file_id,)
-            ).fetchone()
-            try:
-                text = store.file_text(file_id)[:limit]
-            except vault_mod.VaultError:
-                # A sealed text row without a loaded key must not kill the
-                # whole Quick Look: meta, thumbnail and actions stay usable.
-                text = ""
-            # Older indexes have no extracted body for files that used to be
-            # "other". Parse on demand so Quick Look shows what is inside even
-            # before the next full index run.
-            if not text and row["kind"] != "image":
-                from .extract import extract_text
-                path = Path(row["path"])
-                if path.is_file():
-                    try:
-                        text = extract_text(path, row["kind"], max_bytes=max(limit * 4, 8192))[:limit]
-                    except Exception:
-                        text = ""
-        finally:
-            store.close()
+        requested_query = (query.get("q") or [""])[0][:512]
+        from .image_service import file_preview
 
-        self._json(
-            {
-                "file_id": file_id,
-                "path": row["path"],
-                "name": row["path"].rsplit("\\", 1)[-1].rsplit("/", 1)[-1],
-                "kind": row["kind"],
-                "size": row["size"],
-                "mtime": row["mtime"],
-                "opens": int(usage["opens"]) if usage else 0,
-                "exists": Path(row["path"]).exists(),
-                "text": text,
-                "truncated": len(text) >= limit,
-                "image": None
-                if image is None
-                else {
-                    "width": image["width"],
-                    "height": image["height"],
-                    "thumb": _thumb_url(file_id),
-                    "ocr": _json_text(image["ocr_text"])[:limit],
-                },
-            }
-        )
+        report = file_preview(self._store, file_id, limit, requested_query, _thumb_url, self.config)
+        if report is None:
+            self._error("unknown file", 404)
+            return
+        self._json(report)
 
     def _open_file(self, query: dict, reveal: bool) -> None:
         file_id = _int_param(query, "id", 0, 0)
-        if not file_id:
-            self._error("id required")
+        from .file_service import resolve_open_target
+
+        target = resolve_open_target(self._store, file_id, reveal)
+        if "error" in target:
+            self._error(target["error"], target["status"])
             return
-        store = self._store()
-        try:
-            row = store.file_by_id(file_id)
-        finally:
-            store.close()
-        if row is None:
-            self._error("unknown file", 404)
-            return
-        path = row["path"]
-        if not Path(path).exists():
-            self._error("file is gone from disk", 410)
-            return
-        # "Reveal in folder" uses explorer and is safe; "Open" uses the OS
-        # shell association, which would execute a .bat/.exe from a search
-        # result. An index entry is not proof that the user meant to run it.
-        if not reveal and Path(path).suffix.lower() in {
-            ".bat", ".cmd", ".exe", ".msi", ".scr", ".ps1", ".vbs",
-            ".js", ".jar", ".lnk", ".url", ".reg", ".hta",
-        }:
-            self._error("refusing to launch an executable file; use 'show in folder'")
-            return
+        path = target["path"]
         # Snapshot the windows before the spawn: the one that appears next is the
         # one to bring forward. This is why the open endpoint knows the HWND at
         # all — Windows gives the foreground to the browser it already had.
@@ -3032,6 +2723,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ----------------------------------------------------------------- POST
 
+    @_owned_request
     def do_POST(self) -> None:
         # Unlike GET, POST used to let any handler exception escape: the client
         # got a reset connection instead of a JSON error. Keep the transport
@@ -3090,10 +2782,42 @@ class Handler(BaseHTTPRequestHandler):
             return
         method, argument = entry
         handler = getattr(self, method)
-        if argument == "payload":
-            handler(payload)
+        if parsed.path != "/mcp" and not isinstance(payload, dict):
+            self._error("object body required")
+            return
+        def dispatch():
+            if argument == "payload":
+                handler(payload)
+            else:
+                handler()
+        # Serialize starts of index-changing operations against the seal worker.
+        if method in {"_set_seal", "_post_index", "_reindex", "_reindex_folder",
+                      "_reindex_one", "_index_screenshot", "_watch", "_delete_files",
+                      "_purge", "_kensaku_import", "_set_vault"}:
+            with INDEX_OPERATIONS_LOCK:
+                if method in {"_set_seal", "_purge", "_set_vault"}:
+                    with _reserve_seal(require_idle=method != "_set_seal") as reserved:
+                        if not reserved:
+                            self._error("index is in use; retry when the current request finishes", 409)
+                            return
+                        dispatch()
+                else:
+                    with _index_access() as allowed:
+                        if not allowed:
+                            self._error("index encryption is changing; retry when it finishes", 409)
+                            return
+                        dispatch()
+        elif method == "_post_screen":
+            with SCREEN_MEMORY_LOCK:
+                dispatch()
+        elif method == "_post_focus":
+            dispatch()
         else:
-            handler()
+            with _index_access() as allowed:
+                if not allowed:
+                    self._error("index encryption is changing; retry when it finishes", 409)
+                    return
+                dispatch()
 
     # ------------------------------------------------------- POST adapters
 
@@ -3120,7 +2844,13 @@ class Handler(BaseHTTPRequestHandler):
         from .screen_memory import ScreenMemory
 
         action = str(payload.get("action") or "status")
-        memory = ScreenMemory(self.config.home)
+        if action not in ("erase", "capture", "capture_text"):
+            self._error("unknown screen action")
+            return
+        if action == "capture_text" and not str(payload.get("text") or "").strip():
+            self._error("text required")
+            return
+        memory = ScreenMemory(self.config.home, create=action != "erase")
         if action == "erase":
             self._json(memory.erase_all())
         elif action == "capture":
@@ -3135,28 +2865,14 @@ class Handler(BaseHTTPRequestHandler):
             self._error("unknown screen action")
 
     def _post_index(self, payload) -> None:
-        roots = dedupe_roots(payload.get("roots") or [])
-        if not roots:
-            self._error("roots required")
+        from .indexing_service import start_index
+
+        result = start_index(payload, self.config, self.db_path, STATE.job)
+        status = 202 if result["started"] else result.get("status", 409)
+        if result.get("error"):
+            self._error(result["error"], status)
             return
-        # Per-root rules are real, not decorative: a disabled root is not
-        # walked and its extra excluded_dirs travel with this job only.
-        rules = rules_for_roots(self.config.home, roots)
-        roots = list(rules)
-        if not roots:
-            self._error("all requested roots are disabled by indexing rules", 409)
-            return
-        extra_dirs: set[str] = set()
-        for rule in rules.values():
-            extra_dirs.update(rule["excluded_dirs"])
-        config = self.config
-        if extra_dirs:
-            config = replace(
-                config, excluded_dirs=config.excluded_dirs | frozenset(extra_dirs)
-            )
-        prune = bool(payload.get("prune"))
-        started = STATE.job.start(roots, config, self.db_path, prune)
-        self._json({"started": started, "roots": roots}, 202 if started else 409)
+        self._json({"started": result["started"], "roots": result["roots"]}, status)
 
     def _post_focus(self) -> None:
         # A second launch asks the running app to come forward instead of
@@ -3180,25 +2896,25 @@ class Handler(BaseHTTPRequestHandler):
         if not _mcp_token_ok(self.headers.get("Authorization")):
             self._json({"error": "unauthorized"}, 401)
             return
-        if STATE.mcp is None:
-            self._json({"error": "mcp not enabled"}, 503)
-            return
 
-        messages = payload if isinstance(payload, list) else [payload]
+        is_batch = isinstance(payload, list) and bool(payload)
+        messages = payload if is_batch else [payload]
         responses = []
         for message in messages:
-            if not isinstance(message, dict):
-                continue
             try:
                 # McpServer keeps one Store for its lifetime; check_same_thread
                 # is off, but that removes the error, not the race. Serialize
                 # tool calls so two HTTP requests cannot use it at once.
                 with MCP_LOCK:
+                    if STATE.mcp is None:
+                        from .mcp import McpServer
+
+                        STATE.mcp = McpServer(self.db_path, self.config)
                     response = STATE.mcp.handle(message)
             except Exception as exc:  # a bad call must not drop the session
                 response = {
                     "jsonrpc": "2.0",
-                    "id": message.get("id"),
+                    "id": message.get("id") if isinstance(message, dict) else None,
                     "error": {"code": -32603, "message": f"{type(exc).__name__}: {exc}"},
                 }
             if response is not None:
@@ -3211,7 +2927,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        body = json.dumps(responses if isinstance(payload, list) else responses[0],
+        body = json.dumps(responses if is_batch else responses[0],
                           ensure_ascii=False).encode("utf-8")
         accept = (self.headers.get("Accept") or "").lower()
         if "text/event-stream" in accept:
@@ -3232,43 +2948,15 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _watch(self, payload: dict) -> None:
-        if not payload.get("enabled", True):
-            with STATE.watch_lock:
-                if STATE.watcher is not None:
-                    STATE.watcher.stop()
-                    STATE.watcher = None
-            self._json({"running": False, "roots": []})
-            return
+        from .indexing_service import configure_watcher
 
-        roots = [str(root) for root in (payload.get("roots") or []) if str(root).strip()]
-        if not roots:
-            roots = _default_roots()
-        if not roots:
-            self._error("no folders to watch")
+        snapshot, error = configure_watcher(
+            payload, self.config, self.db_path, STATE, _default_roots, STATE.log.write,
+            on_batch=lambda *_: clear_search_cache(),
+        )
+        if error:
+            self._error(error)
             return
-        wanted = dedupe_roots(roots)
-        # Idle-only: defer watcher cycles while the user is actively typing;
-        # the UI sends {"enabled": true, "roots": [...], "idle_only": true}.
-        idle_only = bool(payload.get("idle_only"))
-        allow_remote = bool(payload.get("allow_remote"))
-
-        with STATE.watch_lock:
-            if STATE.watcher is not None and STATE.watcher.state.running and STATE.watcher.roots == wanted \
-                    and STATE.watcher.idle_only == idle_only \
-                    and STATE.watcher.allow_remote == allow_remote:
-                self._json(STATE.watcher.state.as_dict())
-                return
-            if STATE.watcher is not None:
-                STATE.watcher.stop()
-            STATE.watcher = Watcher(
-                wanted, self.config, self.db_path,
-                pause_when=lambda: STATE.job.running,
-                idle_only=idle_only,
-                allow_remote=allow_remote,
-            )
-            STATE.watcher.log = STATE.log.write  # type: ignore[assignment]
-            STATE.watcher.start()
-            snapshot = STATE.watcher.state.as_dict()
         self._json(snapshot)
 
     def _delete_files(self, payload: dict) -> None:
@@ -3281,12 +2969,11 @@ class Handler(BaseHTTPRequestHandler):
         if STATE.job.running:
             self._error("indexing is running; try again when it finishes", 409)
             return
-        raw = payload.get("ids") or []
-        try:
-            ids = sorted({int(item) for item in raw})
-        except (TypeError, ValueError):
-            self._error("ids must be integers")
+        raw = payload.get("ids")
+        if not isinstance(raw, list) or any(type(item) is not int or item <= 0 or item > 2**63 - 1 for item in raw):
+            self._error("ids must be a list of positive integers")
             return
+        ids = sorted(set(raw))
         if not ids:
             self._error("ids required")
             return
@@ -3303,7 +2990,15 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 path = Path(row["path"])
                 try:
-                    if path.exists():
+                    try:
+                        metadata = path.lstat()
+                    except FileNotFoundError:
+                        metadata = None
+                    if metadata is not None:
+                        # A stale index row must never authorize deleting a directory
+                        # or a symlink substituted for the scanned regular file.
+                        if not stat.S_ISREG(metadata.st_mode):
+                            raise OSError("indexed path is no longer a regular file")
                         _trash_path(path)
                 except OSError as exc:
                     failed.append({"id": file_id, "error": str(exc)})
@@ -3320,31 +3015,32 @@ class Handler(BaseHTTPRequestHandler):
         if STATE.job.running:
             self._error("indexing is running; try again when it finishes", 409)
             return
+        if STATE.watcher is not None and STATE.watcher.state.running:
+            self._error("stop live watching before privacy purge", 409)
+            return
+        from .privacy_service import purge
+
+        evict_caches("privacy purge")
         embedder = get_embedder("auto", self.config.model_dir)
-        store = Store(self.db_path, embedder.name, embedder.dim, vector_backend=self.config.vector_backend)
-        try:
-            result = purge_indexed(store, categories=self.config.privacy_categories)
-        finally:
-            store.close()
+        result = purge(
+            lambda: Store(
+                self.db_path, embedder.name, embedder.dim,
+                vector_backend=self.config.vector_backend,
+            ),
+            self.config.privacy_categories,
+        )
         clear_search_cache()
         self._json(result)
 
     def _reindex(self) -> None:
-        store = self._store()
-        try:
-            rows = store.conn.execute("SELECT DISTINCT path FROM files").fetchall()
-        finally:
-            store.close()
-        # Parent folders of every indexed file; dedupe_roots also folds a
-        # folder into its parent, so a rebuilt run walks each subtree once.
-        roots = dedupe_roots({str(Path(row["path"]).parent) for row in rows})
-        roots = sorted(roots, key=str.casefold)
-        if not roots:
-            self._error("index is empty", 409)
-            return
-        started = STATE.job.start(roots, self.config, self.db_path, False)
-        self._json({"started": started, "roots": roots}, 202 if started else 409)
+        from .indexing_service import reindex_index
 
+        result = reindex_index(self._store, self.config, self.db_path, STATE.job)
+        status = result["status"]
+        if "error" in result:
+            self._error(result["error"], status)
+            return
+        self._json({"started": result["started"], "roots": result["roots"]}, status)
 
 # FOLDERID_* for the four roots a fresh install offers. English names alone
 # fail on a localized Windows ("Документы", "Загрузки", ...); the Known Folder
@@ -3420,58 +3116,118 @@ def _default_roots() -> list[str]:
     return dedupe_roots(str(path) for path in candidates if path.is_dir())
 
 
+def _retire_server(lifetime: ServerLifetime, state: AppState, db_path: Path, home: Path, port: int) -> None:
+    # The listener is closed even when a job still holds the profile lock.
+    # Do not advertise a dead port to the warm CLI during retirement.
+    port_file = home / "app.port"
+    try:
+        if port_file.read_text(encoding="utf-8").strip() == str(port):
+            port_file.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+    def external_idle() -> bool:
+        watcher = state.watcher
+        if watcher is not None:
+            watcher.stop(timeout=0)
+            if watcher._thread is not None and watcher._thread.is_alive():
+                return False
+            state.watcher = None
+        if state.job.thread is not None and state.job.thread.is_alive():
+            return False
+        with _INDEX_ACCESS_LOCK, _SEAL_LOCK:
+            return not (_active_index_accesses or _seal_reserved or _SEAL["working"])
+
+    def cleanup() -> None:
+        # Arrival is closed and all handlers, background threads, watcher,
+        # indexing job and seal worker are drained. Retire global data only now.
+        if STATE is not state:
+            raise RuntimeError("server profile changed before retirement")
+        shutdown_read_stores()
+        evict_caches("shutdown")
+        with MCP_LOCK:
+            if state.mcp is not None:
+                state.mcp.close()
+                state.mcp = None
+        if state.reader is not None:
+            state.reader.close()
+            state.reader = None
+        from . import vectors
+        vectors.PACKS.drop(db_path)
+        clear_bm25_cache()
+        vault_mod.install(None)
+        Handler.focus_hook = None
+        state.log.write("server stopped")
+
+    lifetime.retire(external_idle, cleanup)
+
+
 def start_server(
     db_path: Path,
     config: IndexConfig,
     host: str = "127.0.0.1",
     port: int = DEFAULT_PORT,
 ) -> tuple[ThreadingHTTPServer, str]:
-    """Bind the UI server without serving yet, and return it with its URL.
+    """Bind exactly one process-owned index profile and its HTTP listener.
 
-    Split out from `serve()` so the desktop window can run the same server on a
-    background thread and shut it down when the window closes. Two processes
-    would mean two ports, two caches and two copies of the index open — the
-    window must own the server, not sit next to it.
+    Store, vault and native caches are process-wide. Multiple profiles may
+    run in separate processes, but a second listener here cannot safely own
+    the same state. Refuse even a partially retired owner until all work ends.
     """
-    Handler.config = config
-    Handler.db_path = db_path
-    STATE.ready.update(
-        {
-            "ready": False,
-            "stage": "boot",
-            "warm_ms": None,
-            "at": None,
-            "error": None,
-            "started": time.time(),
-        }
-    )
-
-    server = None
-    for candidate in range(port, port + 20):
+    global STATE, SERVER_STARTED, _active_lifetime
+    with _OWNER_LOCK:
+        if _active_lifetime is not None and not _active_lifetime.closed.is_set():
+            raise RuntimeError("AutoFind already has an active or retiring server in this process")
+        lifetime = ServerLifetime()
+        state = _new_state(config.home, lifetime)
+        state.mcp_token = mcp_token(config)
+        state.session_token = _new_session_token()
+        # A listener's handler class cannot be rebound by another start.
+        bound_handler = type("ProfileHandler", (Handler,), {"config": config, "db_path": db_path})
+        server = None
+        retire_port = port
+        for candidate in range(port, port + 20):
+            try:
+                server = ManagedHTTPServer((host, candidate), bound_handler, lifetime,
+                                           lambda: _retire_server(lifetime, state, db_path, config.home, retire_port))
+                break
+            except OSError:
+                continue
+        if server is None:
+            raise RuntimeError("no free port in range")
         try:
-            server = ThreadingHTTPServer((host, candidate), Handler)
-            break
-        except OSError:
-            continue
-    if server is None:
-        raise RuntimeError("no free port in range")
-    # The OS picks the port when `port=0`, and a busy 8765 silently moves the
-    # bind. Either way the URL must describe the socket we actually own.
-    bound_port = server.server_address[1]
-
-    STATE.mcp = McpServer(db_path, config)
-    STATE.mcp_token = mcp_token(config)
-    # A fresh CSRF token per boot: a stale page from a previous run (or one
-    # left open across a restart) must not keep working.
-    STATE.session_token = _new_session_token()
-    return server, f"http://{host}:{bound_port}/"
+            # A key may already be loaded for this exact profile (portable
+            # passphrase UI). Never carry another profile's key across binds.
+            if vault_mod.current_for(config.home) is None:
+                vault_mod.install(None)
+                try:
+                    vault_mod.try_autoload(config.home)
+                except vault_mod.VaultError:
+                    pass
+            with _SEAL_LOCK:
+                _SEAL.update(working=False, action=None, done=0, total=0, stage="", error=None)
+            STATE = state
+            SERVER_STARTED = time.time()
+            _active_lifetime = lifetime
+            Handler.focus_hook = None
+        except BaseException:
+            # No owner published or request admitted: release only the bound
+            # socket, not global state from a previous server.
+            ThreadingHTTPServer.server_close(server)
+            raise
+        bound_port = retire_port = server.server_address[1]
+        return server, f"http://{host}:{bound_port}/"
 
 
 def prewarm(db_path: Path, config: IndexConfig) -> None:
-    """Touch the index in the background so the first search is not the slow one."""
-    threading.Thread(
-        target=_prewarm, args=(db_path, config), name="autofind-prewarm", daemon=True
-    ).start()
+    """Start a cancellable, server-owned background warm-up."""
+    lifetime = _active_lifetime
+    if lifetime is not None:
+        lifetime.spawn("autofind-prewarm", _prewarm, (db_path, config))
+    else:
+        # Only the server uses this entry in production; retain standalone
+        # compatibility without leaving a background task to cross profiles.
+        _prewarm(db_path, config)
 
 
 def _startup_self_test(db_path: Path) -> None:
@@ -3497,13 +3253,19 @@ def _startup_self_test(db_path: Path) -> None:
         pass  # the self-test must never block the app from starting
 
 
+# Importing the self-test's doctor/OCR stack competes with the first search.
+# Keep the check on every launch, but let startup and the first request finish.
+STARTUP_SELF_TEST_DELAY_S = 1.0
+
+
 # Evergreen warm-up terms only: no dates, no machine-specific paths, and a
 # bounded number of HTTP requests on every boot.
 PREWARM_COMMON_QUERIES = ("invoice", "config", "README", "auth", "report", "search", "test", "договор")
 PREWARM_RECENT_QUERIES = 5
+PREWARM_QUERY_CACHE_DELAY_S = 0.25
 
 
-def _prewarm_query_cache(port: int) -> None:
+def _prewarm_query_cache(port: int, lifetime: ServerLifetime | None = None) -> None:
     """Re-run a few likely searches behind the boot screen.
 
     The result cache is keyed by query and safe to fill from a local request;
@@ -3518,6 +3280,8 @@ def _prewarm_query_cache(port: int) -> None:
             stats = json.loads(response.read())
         recent = [item.get("q") or "" for item in stats.get("recent_searches", [])[:PREWARM_RECENT_QUERIES]]
         for query in dict.fromkeys(list(PREWARM_COMMON_QUERIES) + recent):
+            if lifetime is not None and lifetime.stop.is_set():
+                return
             query = query.strip()
             if not query:
                 continue
@@ -3531,6 +3295,8 @@ def _prewarm_query_cache(port: int) -> None:
         # Folder scope is a separate cache key. Use this machine's real roots
         # instead of a hardcoded developer path (which also leaked a username).
         for folder in _default_roots()[:2]:
+            if lifetime is not None and lifetime.stop.is_set():
+                return
             params = {"q": "report", "limit": "12", "folder": folder, "warmup": "1"}
             try:
                 url = f"{base}/api/search?" + urllib.parse.urlencode(params)
@@ -3542,6 +3308,24 @@ def _prewarm_query_cache(port: int) -> None:
         pass
 
 
+def _prewarm_query_cache_after_ready(port: int, lifetime: ServerLifetime | None = None) -> None:
+    """Keep optional query-cache searches off the readiness path."""
+    deadline = time.monotonic() + 60.0
+    while not STATE.ready.get("ready"):
+        if time.monotonic() >= deadline:
+            return
+        if lifetime is not None and lifetime.stop.wait(.01):
+            return
+        if lifetime is None:
+            time.sleep(.01)
+    if lifetime is not None:
+        if lifetime.stop.wait(PREWARM_QUERY_CACHE_DELAY_S):
+            return
+    else:
+        time.sleep(PREWARM_QUERY_CACHE_DELAY_S)
+    _prewarm_query_cache(port, lifetime)
+
+
 def _reclassify_kinds_quietly(db_path: Path) -> None:
     """Apply new extension rules to files indexed last week.
 
@@ -3549,14 +3333,27 @@ def _reclassify_kinds_quietly(db_path: Path) -> None:
     cannot open until the socket is bound, so doing it first made every start
     feel like a hang. A locked or read-only database must not stop the server.
     """
-    try:
-        from .store import reclassify_kinds
+    with _index_access() as allowed:
+        if not allowed:
+            return
+        try:
+            from .store import reclassify_kinds
 
-        changed = reclassify_kinds(db_path)
-        if changed:
-            STATE.log.write(f"reclassified {changed} file(s) with current extractors")
-    except Exception:
-        pass
+            changed = reclassify_kinds(db_path)
+            if changed:
+                clear_search_cache()
+                STATE.log.write(f"reclassified {changed} file(s) with current extractors")
+        except Exception:
+            pass
+
+
+STARTUP_RECLASSIFY_DELAY_S = 0.25
+
+
+def _reclassify_kinds_after_startup_delay(db_path: Path) -> None:
+    """Let the first full search finish before background reclassification."""
+    time.sleep(STARTUP_RECLASSIFY_DELAY_S)
+    _reclassify_kinds_quietly(db_path)
 
 
 def serve(
@@ -3567,77 +3364,85 @@ def serve(
     open_browser: bool = False,
     url_path: str = "/",
 ) -> None:
-    try:
-        vault_mod.try_autoload(config.home)
-    except vault_mod.VaultError:
-        pass  # not sealed, or the key is gone - search surfaces it on demand
-    server, url = start_server(db_path, config, host=host, port=port)
-    bound_port = server.server_address[1]
-    # flush: when stdout is a log file or a pipe, block buffering would hide
-    # the address until the process exits — which is exactly when nobody needs
-    # to know it any more.
-    print(f"AutoFind UI  ->  {url}", flush=True)
-    print(f"index       ->  {db_path}", flush=True)
-    print(
-        f"mcp (http)  ->  {url}mcp  "
-        f"(bearer token in {config.home / 'mcp_token'})",
-        flush=True,
-    )
-    prewarm(db_path, config)
-    threading.Thread(
-        target=_reclassify_kinds_quietly, args=(db_path,),
-        name="autofind-reclassify", daemon=True,
-    ).start()
-    threading.Thread(
-        target=_prewarm_query_cache, args=(bound_port,),
-        name="autofind-query-cache", daemon=True,
-    ).start()
-    STATE.log.write(f"server started at {url}, index {db_path}")
-    threading.Thread(
-        target=_startup_self_test, args=(db_path,), name="autofind-selftest", daemon=True
-    ).start()
-    # Search writes (recent searches, usage, pins) keep the WAL growing in a
-    # long-lived server; without a checkpoint a week of typing can leave a
-    # WAL as large as the index itself. PASSIVE never blocks readers.
-    def _checkpoint_loop() -> None:
-        while True:
-            time.sleep(WAL_CHECKPOINT_INTERVAL_S)
-            try:
-                with STATE.write_store_lock:
-                    if STATE.write_store is not None:
-                        STATE.write_store.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
-            except Exception:
-                pass
+    # Native WebView2 launches this server (not run_app), so it must hold the
+    # same profile lock as the Python GUI. Restore and a second server cannot
+    # then replace files under live SQLite/mmap handles.
+    from .applock import release, try_acquire
 
-    threading.Thread(
-        target=_checkpoint_loop, name="autofind-wal-checkpoint", daemon=True
-    ).start()
-    if open_browser:
-        target = url.rstrip("/") + "/" + str(url_path).lstrip("/")
-        threading.Timer(0.6, lambda: _open_browser(target)).start()
+    lock = try_acquire(config.home)
+    if lock is None:
+        raise RuntimeError("AutoFind is already running for this data directory")
+    lease = ProfileRelease(lambda: release(lock))
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nstopping")
+        _serve_locked(db_path, config, host, port, open_browser, url_path, lease)
     finally:
-        STATE.log.write("server stopped")
-        STATE.read_stores.close_all()
+        lease.release_if_unclaimed()
+
+
+def _serve_locked(
+    db_path: Path,
+    config: IndexConfig,
+    host: str,
+    port: int,
+    open_browser: bool,
+    url_path: str,
+    lease: ProfileRelease | None = None,
+) -> None:
+    server, url = start_server(db_path, config, host=host, port=port)
+    lifetime = cast(ManagedHTTPServer, server).lifetime
+    try:
+        if lease is not None:
+            lifetime.adopt(lease)
+        bound_port = server.server_address[1]
+        port_file = config.home / "app.port"
+        try:
+            if db_path.resolve() == config.db_path.resolve():
+                port_file.write_text(str(bound_port), encoding="utf-8")
+            else:
+                port_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+        print(f"AutoFind UI  ->  {url}", flush=True)
+        print(f"index       ->  {db_path}", flush=True)
+        print(f"mcp (http)  ->  {url}mcp  (bearer token in {config.home / 'mcp_token'})", flush=True)
+        prewarm(db_path, config)
+        lifetime.spawn("autofind-reclassify", _reclassify_kinds_quietly, (db_path,), STARTUP_RECLASSIFY_DELAY_S)
+        lifetime.spawn("autofind-query-cache", _prewarm_query_cache_after_ready, (bound_port, lifetime))
+        lifetime.spawn("autofind-selftest-delay", _startup_self_test, (db_path,), STARTUP_SELF_TEST_DELAY_S)
+        STATE.log.write(f"server started at {url}, index {db_path}")
+
+        def checkpoint_loop() -> None:
+            while not lifetime.stop.wait(WAL_CHECKPOINT_INTERVAL_S):
+                with _index_access() as allowed:
+                    if allowed:
+                        try:
+                            with STATE.write_store_lock:
+                                if STATE.write_store is not None:
+                                    STATE.write_store.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                        except Exception:
+                            pass
+
+        lifetime.spawn("autofind-wal-checkpoint", checkpoint_loop)
+        if open_browser:
+            target = url.rstrip("/") + "/" + str(url_path).lstrip("/")
+            lifetime.spawn("autofind-browser", _open_browser, (target,), .6)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\nstopping")
+    finally:
         server.server_close()
-        if STATE.mcp is not None:
-            STATE.mcp.close()
-        # `_prewarm` keeps this reader open for the life of the server so the
-        # pack matrix stays mapped; without closing it the index file stays
-        # locked on Windows after shutdown.
-        if STATE.reader is not None:
-            try:
-                STATE.reader.close()
-            except Exception:
-                pass
-            STATE.reader = None
-        close_write_store()
 
 
 def _prewarm(db_path: Path, config: IndexConfig) -> None:
+    with _index_access() as allowed:
+        if not allowed:
+            STATE.ready.update({"ready": True, "stage": "ready", "at": time.time()})
+            return
+        _prewarm_index(db_path, config)
+
+
+def _prewarm_index(db_path: Path, config: IndexConfig) -> None:
     """Touch the vector store before the first user query.
 
     With the pack backend this is an mmap plus one warm-up scan, not a 2.6 s
@@ -3648,6 +3453,9 @@ def _prewarm(db_path: Path, config: IndexConfig) -> None:
     next query would fault the pages in again.
     """
     started = time.perf_counter()
+    backfill_symbols_needed = True
+    store = None
+    retained = False
     STATE.ready["stage"] = "vectors"
     try:
         embedder = get_embedder("auto", config.model_dir)
@@ -3679,10 +3487,17 @@ def _prewarm(db_path: Path, config: IndexConfig) -> None:
         # replace the file. The pack itself stays cached and warm — the checkout
         # only protected it from being closed mid-search.
         store.release_pack()
-        STATE.reader = store  # held, never closed: the resident reader
+        STATE.reader = store  # resident reader retired with the owning server
+        retained = True
+        try:
+            backfill_symbols_needed = not bool(store.get_meta("symbols_backfilled"))
+        except Exception:
+            pass  # preserve the legacy backfill attempt if metadata is unreadable
     except Exception as exc:
         STATE.ready["error"] = str(exc)[:MAX_TEXT_FIELD_CHARS]
     finally:
+        if store is not None and not retained:
+            store.close()
         STATE.ready["stage"] = "ready"
         STATE.ready["warm_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
         STATE.ready["at"] = time.time()
@@ -3692,7 +3507,8 @@ def _prewarm(db_path: Path, config: IndexConfig) -> None:
     # An index built before the `symbols` table existed would otherwise answer
     # `sym:` with nothing until the next re-index, which looks like a broken
     # feature rather than a migration that has not run yet.
-    _backfill_symbols(db_path, config)
+    if backfill_symbols_needed:
+        _backfill_symbols(db_path, config)
 
 
 def _backfill_symbols(db_path: Path, config: IndexConfig) -> None:

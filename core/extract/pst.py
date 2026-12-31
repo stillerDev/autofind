@@ -105,7 +105,8 @@ def _scan_real(data: bytes) -> list[str]:
 
 def extract_pst(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
     """Read message subjects and bodies from a PST or PST-like stream."""
-    data = Path(path).read_bytes()[:max_bytes]
+    with open(path, "rb") as handle:
+        data = handle.read(max_bytes)
     if data.startswith(MAGIC):
         parts = _tagged_records(data, len(MAGIC))
     elif data.startswith(REAL_MAGIC):

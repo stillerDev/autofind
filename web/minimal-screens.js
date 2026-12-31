@@ -60,7 +60,7 @@ function showScreen(name) {
   $("setup-screen").querySelector(".setup-page").hidden = name !== "setup";
   syncThemeControls();
   syncMenuStyle();
-  if (name === "settings") syncScreenSettings();
+  if (name === "settings") { syncScreenSettings(); loadCompareAvailability(); }
   if (name === "setup") syncSetup();
 }
 
@@ -149,6 +149,16 @@ function remember(key, value) {
   try { localStorage.setItem(key, value); } catch (error) { /* session only */ }
 }
 
+function syncCloseControl(mode) {
+  const button = document.getElementById("win-quit");
+  if (!button) return;
+  const key = mode === "launcher" ? "win.hide" : "win.quit";
+  const label = t(key);
+  button.dataset.closeAction = mode === "launcher" ? "hide" : "quit";
+  button.title = label;
+  button.setAttribute("aria-label", label);
+}
+
 function selectOpenMode(mode) {
   document.querySelectorAll("[data-mode]").forEach((node) => {
     node.classList.toggle("on", node.dataset.mode === mode);
@@ -157,6 +167,7 @@ function selectOpenMode(mode) {
     node.classList.toggle("selected", node.dataset.openMode === mode);
   });
   remember("autofind.minimal.openMode", mode);
+  syncCloseControl(mode);
 }
 
 document.querySelectorAll("[data-mode], [data-open-mode]").forEach((node) => {
@@ -174,6 +185,9 @@ selectOpenMode(openMode);
    that translates this page and the classic window. */
 function applyMinimalLanguage() {
   applyStaticText();
+  let mode = "launcher";
+  try { mode = localStorage.getItem("autofind.minimal.openMode") || "launcher"; } catch (error) { /* default */ }
+  syncCloseControl(mode);
   document.title = t("minimal.title");
   refreshMinimalText();
   syncThemeControls();

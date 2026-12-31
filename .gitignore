@@ -1,5 +1,6 @@
 __pycache__/
 *.py[cod]
+*.pyd
 .venv/
 venv/
 build/
@@ -25,6 +26,7 @@ mcp_token
 # Personal editor settings and machine-specific build artifacts.
 .vscode/
 *-debug.spec
+!AutoFind-debug.spec
 # _diag.py and afdiag*.spec are build inputs (the specs compile _diag.py), so
 # they are versioned rather than ignored — an ignored entry point makes the
 # diagnostic build irreproducible on a fresh checkout.
@@ -42,6 +44,7 @@ shell-relaunch-*.txt
 shell-app/target/
 shell-app/target-verify/
 native/target/
+native/afmask/target/
 .workbuddy-ai/
 .tastemaker/
 
@@ -53,3 +56,11 @@ htmlcov/
 
 # release signing key must never be committed
 release-key.pem
+
+# Local QA isolation and test output
+.qa-*/
+QA-*.log
+work/edge-svg-render/
+# Optional native warm CLI build output (source/lockfile stay tracked).
+native/quickquery/target/
+AutoFind-query.exe

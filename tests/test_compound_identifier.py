@@ -38,6 +38,7 @@ class CompoundIdentifierTests(unittest.TestCase):
         self.tmp = self._tmp.name
 
     def tearDown(self):
+        vault_mod.install(None)  # temporary test key must not leak into other profiles
         store_mod.clear_bm25_cache()
         self._tmp.cleanup()
 

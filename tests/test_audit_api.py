@@ -101,6 +101,62 @@ class SearchCacheLockTests(unittest.TestCase):
 
 
 class ReadStoresPoolTests(unittest.TestCase):
+    def test_return_after_close_all_closes_invalidated_lease(self):
+        pool = api._ReadStores(limit=1)
+        store = SimpleNamespace(closed=False)
+        store.close = lambda: setattr(store, "closed", True)
+        leased = pool.acquire(lambda: store)
+        pool.close_all()
+        pool.release(leased)
+        self.assertTrue(store.closed)
+
+    def test_shutdown_wakes_waiters_and_late_release_is_closed(self):
+        pool = api._ReadStores(limit=1)
+        stores = []
+
+        def factory():
+            store = SimpleNamespace(closed=False)
+            store.close = lambda: setattr(store, "closed", True)
+            stores.append(store)
+            return store
+
+        first = pool.acquire(factory)
+        outcome = []
+        done = threading.Event()
+
+        def late():
+            try:
+                outcome.append(pool.acquire(factory))
+            except RuntimeError as exc:
+                outcome.append(str(exc))
+            finally:
+                done.set()
+
+        thread = threading.Thread(target=late, daemon=True)
+        thread.start()
+        self.assertFalse(done.wait(0.1))
+        pool.shutdown()
+        self.assertTrue(done.wait(2.0))
+        self.assertEqual(outcome, ["read-store pool is shut down"])
+        pool.release(first)
+        self.assertTrue(first.closed)
+        self.assertEqual(len(stores), 1)
+
+    def test_reopen_after_shutdown_issues_a_new_store(self):
+        pool = api._ReadStores(limit=1)
+        first = SimpleNamespace(closed=False)
+        first.close = lambda: setattr(first, "closed", True)
+        borrowed = pool.acquire(lambda: first)
+        pool.shutdown()
+        pool.release(borrowed)
+        pool.reopen()
+        second = SimpleNamespace(closed=False)
+        second.close = lambda: setattr(second, "closed", True)
+        self.assertIs(pool.acquire(lambda: second), second)
+        pool.release(second)
+        self.assertTrue(first.closed)
+        self.assertFalse(second.closed)
+
     def test_loan_count_is_bounded(self):
         pool = api._ReadStores(limit=2)
         created: list[int] = []

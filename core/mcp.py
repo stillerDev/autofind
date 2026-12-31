@@ -903,9 +903,23 @@ class McpServer:
         raw = _path_arg(value)
         return self._id_to_path.get(raw, raw)
 
-    def handle(self, request: dict) -> dict | None:
+    def handle(self, request: object) -> dict | None:
+        if (not isinstance(request, dict) or not isinstance(request.get("method"), str)
+                or request.get("jsonrpc", "2.0") != "2.0"):
+            return {"jsonrpc": "2.0", "id": None,
+                    "error": {"code": -32600, "message": "invalid request"}}
+        request_id = request.get("id")
+        if request_id is not None and (isinstance(request_id, bool)
+                                       or not isinstance(request_id, (int, float, str))):
+            return {"jsonrpc": "2.0", "id": None,
+                    "error": {"code": -32600, "message": "invalid request id"}}
+        # Valid notifications have no id and must not send a reply.
+        notification = "id" not in request
+        if request.get("params") is not None and not isinstance(request["params"], dict):
+            return None if notification else _bad_params(request_id, "params must be an object")
         with self._lock:
-            return self._handle(request)
+            response = self._handle(request)
+        return None if notification else response
 
     def _handle(self, request: dict) -> dict | None:
         method = request.get("method")
@@ -914,7 +928,7 @@ class McpServer:
 
         if method == "initialize":
             requested = params.get("protocolVersion")
-            version = requested if requested in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
+            version = requested if isinstance(requested, str) and requested in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
             return self._result(request_id, {
                 "protocolVersion": version,
                 "capabilities": {
@@ -963,7 +977,7 @@ class McpServer:
             return self._result(request_id, {"resourceTemplates": RESOURCE_TEMPLATES})
         if method == "resources/read":
             return self._resource(request_id, params)
-        if request_id is None:
+        if "id" not in request:
             return None
         return {
             "jsonrpc": "2.0",
@@ -1025,7 +1039,7 @@ class McpServer:
 
     def _call(self, params: dict) -> dict:
         name = params.get("name")
-        arguments = params.get("arguments") or {}
+        arguments = params.get("arguments", {})
         handlers = {
             "search": self._search,
             "answer": self._answer,
@@ -1047,6 +1061,8 @@ class McpServer:
             "find_similar_image": self._similar_images,
             "summarize_recent": self._summarize_recent,
         }
+        if not isinstance(name, str) or not isinstance(arguments, dict):
+            return _error("tool name must be a string and arguments must be an object")
         handler = handlers.get(name)
         if handler is None:
             return _error(f"unknown tool: {name}")
@@ -1845,6 +1861,10 @@ class McpServer:
             # A JSON-RPC batch is an array of requests; answer with an array
             # of responses in the same order (notifications produce none).
             batch = isinstance(request, list)
+            if batch and not request:
+                print(json.dumps({"jsonrpc": "2.0", "id": None,
+                                  "error": {"code": -32600, "message": "invalid request"}}), flush=True)
+                continue
             items = request if batch else [request]
             responses = []
             for item in items:
@@ -1863,7 +1883,7 @@ class McpServer:
                     }
                 if response is not None:
                     responses.append(response)
-            if batch:
+            if batch and responses:
                 print(json.dumps(responses, ensure_ascii=False), flush=True)
             else:
                 for response in responses:

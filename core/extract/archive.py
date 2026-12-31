@@ -13,7 +13,9 @@ import gzip
 import lzma
 import tarfile
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
+from typing import BinaryIO, cast
 
 MAX_ENTRIES = 400
 MAX_ENTRY_BYTES = 2 * 1024 * 1024
@@ -104,7 +106,10 @@ def extract_tar(path: str | Path, max_bytes: int = MAX_TOTAL_BYTES) -> str:
 def extract_single(path: str | Path, max_bytes: int = MAX_TOTAL_BYTES) -> str:
     """A `.gz`/`.bz2`/`.xz` that is not a tar: one stream, decoded as text."""
     suffix = Path(path).suffix.lower()
-    opener = {".gz": gzip.open, ".bz2": bz2.open, ".xz": lzma.open}.get(suffix)
+    opener = cast(
+        Callable[..., BinaryIO] | None,
+        {".gz": gzip.open, ".bz2": bz2.open, ".xz": lzma.open}.get(suffix),
+    )
     if opener is None:
         return ""
     try:

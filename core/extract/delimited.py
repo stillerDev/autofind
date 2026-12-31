@@ -14,6 +14,7 @@ multi-gigabyte export costs about as much as a small one.
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import os
 from pathlib import Path
@@ -136,10 +137,44 @@ def extract_delimited(
         # Read a bounded prefix straight from the handle: read_bytes() would
         # materialise a 10 GB export before the slice ever saw max_bytes.
         with open(path, "rb") as handle:
-            data = handle.read(max_bytes)
+            file_size = os.fstat(handle.fileno()).st_size
+            data = handle.read(min(max_bytes, file_size))
+            file_size = os.fstat(handle.fileno()).st_size
+            if file_size > len(data) and len(data) < max_bytes:
+                # Preserve the cap if the file grew during the first read.
+                data += handle.read(max_bytes - len(data))
             truncated = os.fstat(handle.fileno()).st_size > len(data)
     except OSError:
         return ""
+    return _extract_delimited_data(path, data, truncated, max_bytes, head_rows)
+
+
+def extract_delimited_with_digest(
+    path: str | Path, max_bytes: int = MAX_FILE_BYTES, head_rows: int = HEAD_ROWS
+) -> tuple[bytes, str]:
+    """Hash the complete file and extract its bounded prefix in one open pass."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        file_size = os.fstat(handle.fileno()).st_size
+        data = handle.read(min(max_bytes, file_size))
+        digest.update(data)
+        file_size = os.fstat(handle.fileno()).st_size
+        if file_size > len(data) and len(data) < max_bytes:
+            remainder = handle.read(max_bytes - len(data))
+            data += remainder
+            digest.update(remainder)
+        while True:
+            block = handle.read(1 << 20)
+            if not block:
+                break
+            digest.update(block)
+        truncated = os.fstat(handle.fileno()).st_size > len(data)
+    return digest.digest(), _extract_delimited_data(path, data, truncated, max_bytes, head_rows)
+
+
+def _extract_delimited_data(
+    path: str | Path, data: bytes, truncated: bool, max_bytes: int, head_rows: int
+) -> str:
     text = _decode(data)
     if not text.strip():
         return ""

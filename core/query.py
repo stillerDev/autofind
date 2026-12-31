@@ -242,6 +242,7 @@ class ParsedQuery:
     not_in_paths: list[str] = field(default_factory=list)
     not_names: list[str] = field(default_factory=list)
     not_contents: list[str] = field(default_factory=list)
+    not_content_phrases: list[str] = field(default_factory=list)
     not_regexes: list[str] = field(default_factory=list)
     # `sym:name` — a definition, not a mention. Served by the symbols table.
     symbols: list[str] = field(default_factory=list)
@@ -280,7 +281,7 @@ class ParsedQuery:
             self.kinds or self.exts or self.masks or self.in_paths or self.not_paths
             or self.names or self.contents or self.regexes or self.symbols
             or self.not_kinds or self.not_exts or self.not_in_paths or self.not_names
-            or self.not_contents or self.not_regexes
+            or self.not_contents or self.not_content_phrases or self.not_regexes
             or self.tags or self.collections
             or self.ocr_terms or self.email_from or self.email_subject
             or self.modified or self.size
@@ -293,7 +294,7 @@ class ParsedQuery:
     # -- row predicate ---------------------------------------------------
     def matches(
         self, path: str, kind: str, size: int, mtime: float,
-        skip_modified: bool = False,
+        skip_modified: bool = False, skip_in_paths: bool = False,
     ) -> bool:
         if self.kinds and kind not in self.kinds:
             return False
@@ -302,10 +303,11 @@ class ParsedQuery:
         # Lowercasing the path was unconditional, but a kind/size/date-only
         # filter never reads it. A full-corpus listing calls this 52k times.
         needs_path = bool(
-            self.exts or self.not_exts or self.masks or self.in_paths
+            self.exts or self.not_exts or self.masks
+            or (self.in_paths and not skip_in_paths)
             or self.not_in_paths or self.not_paths or self.not_names or self.names
         )
-        lowered = path.lower() if needs_path else None
+        lowered = path.lower() if needs_path else ""
         if self.exts or self.not_exts:
             dot = lowered.rfind(".")
             slash = max(lowered.rfind("\\"), lowered.rfind("/"))
@@ -318,7 +320,7 @@ class ParsedQuery:
             base = _basename(lowered)
             if not any(fnmatchcase(base, mask) for mask in self.masks):
                 return False
-        for prefix in self.in_paths:
+        for prefix in (() if skip_in_paths else self.in_paths):
             prefix = prefix.lower().rstrip("\\/")
             if not prefix:
                 continue
@@ -342,8 +344,9 @@ class ParsedQuery:
             if fragment.lower() in _basename(lowered):
                 return False
         for pattern in self.not_regexes:
-            if len(pattern) > 256:
-                continue  # same cap the SQL regex scanner applies
+            from .store import _regex_is_unsafe
+            if _regex_is_unsafe(pattern):
+                continue  # share the guard used by the document scanner
             try:
                 if re.search(pattern, path, re.IGNORECASE):
                     return False
@@ -564,7 +567,14 @@ def _apply_key(query: ParsedQuery, token: Token, now: float | None) -> None:
         elif key == "name":
             query.not_names.append(value)
         elif key == "content":
-            query.not_contents.append(value.lower())
+            if token.quoted:
+                # Quotation means ordered word prefixes for positive content
+                # terms; negate that exact predicate, not a literal substring.
+                query.not_content_phrases.append(value)
+                escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+                literal = f'-{token.key}:"{escaped}"'
+            else:
+                query.not_contents.append(value.lower())
         else:
             # No typed predicate for tags, dates and the like: keep the value
             # as a path exclusion rather than silently turning it into a
@@ -691,7 +701,7 @@ def _apply_key(query: ParsedQuery, token: Token, now: float | None) -> None:
         query.terms.append(Term(literal))
         return
 
-    if key == "modified":
+    if key in ("modified", "since"):
         window = parse_modified(value, now)
         if window is None:
             query.hints.append(Hint("bad_modified", value))

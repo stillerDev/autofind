@@ -12,6 +12,7 @@ import json
 import platform
 import sys
 from pathlib import Path
+from typing import NotRequired, TypedDict
 
 from .__version__ import __version__
 from .config import IndexConfig
@@ -22,6 +23,14 @@ from .store import Store
 from .vectors import pack_path as vector_pack_path
 
 BUDGET_MB = 150
+
+
+class BundlePart(TypedDict):
+    part: str
+    mb: float
+    kind: str
+    download_mb: NotRequired[float]
+    note: NotRequired[str]
 
 # Rough sizes of the parts that always ship. The Python runtime is an embedded
 # distribution (~15 MB zipped), numpy and Pillow are wheels, onnxruntime is the
@@ -65,7 +74,7 @@ def _model_files(model_dir: Path) -> dict:
 
 
 def estimate_bundle(config: IndexConfig, include_onnx: bool = True) -> dict:
-    parts = []
+    parts: list[BundlePart] = []
     for name, size, kind in RUNTIME_PARTS:
         if name == "onnxruntime" and not include_onnx:
             continue
@@ -125,7 +134,12 @@ def _app_report() -> dict:
     from .app import available
 
     window = available()
-    out = {"window": window, "tray": False, "hotkey": False, "version": None}
+    out: dict[str, bool | str | None] = {
+        "window": window,
+        "tray": False,
+        "hotkey": False,
+        "version": None,
+    }
     try:
         import importlib.metadata as metadata
 

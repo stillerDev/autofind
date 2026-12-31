@@ -27,12 +27,17 @@ UI server picks up an index run without a restart.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import sqlite3
 import threading
 import time
+from array import array
 from collections.abc import Sequence
+from itertools import chain
 from pathlib import Path
 
+from . import store_generation
 from .lazynp import np
 from .store import char_mask
 
@@ -61,6 +66,12 @@ ALPHABET_FIRST = 0x20
 ALPHABET_CHARS = frozenset(chr(code) for code in range(0x20, 0x7F))
 # Bumped whenever the alpha table's byte range changes: a sidecar saved under
 # a different table must not be read by code whose column math assumes this one.
+SCOPE_ORDER_BUILD_BUDGET = 64 * 1024 * 1024
+
+def scope_index_enabled() -> bool:
+    return os.environ.get("AUTOFIND_SCOPE_INDEX", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
 ALPHA_VERSION = 3  # v3: blobs carry the trailing NUL that closes the last record
 
 
@@ -129,8 +140,13 @@ class NameIndex:
     __slots__ = (
         "_kinds_view",
         "_lowered_view",
+        "_name_order",
         "_names_view",
+        "_newest_order",
+        "_newest_times",
         "_paths_view",
+        "_scope_lock",
+        "_scope_order",
         "alpha_positions",
         "alpha_starts",
         "blob",
@@ -174,8 +190,13 @@ class NameIndex:
         self.mtimes = mtimes
         self.build_seconds = build_seconds
         self._names_view = None
+        self._name_order = None
+        self._newest_order = None
+        self._newest_times = None
         self._lowered_view = None
         self._paths_view = None
+        self._scope_order = None
+        self._scope_lock = threading.Lock()
         self._kinds_view = None
 
         count = len(ids)
@@ -287,7 +308,7 @@ class NameIndex:
         # keeps a FIPS-mode build from refusing to name its own sidecar.
         return hashlib.sha1("|".join(parts).encode(), usedforsecurity=False).hexdigest()[:10]
 
-    def save_sidecar(self, path, stamps: tuple[int, int]) -> None:
+    def save_sidecar(self, path, stamps: tuple[int, ...] | tuple[int, int, float, float, int]) -> None:
         """Persist every build product to `<db>.nameidx` so the next process
         can `np.load` it instead of re-encoding 100k rows (~450 ms). Best
         effort by design: a failed save just costs the next process a rebuild.
@@ -348,12 +369,12 @@ class NameIndex:
                 except OSError:
                     pass
         with open(bin_path, "wb") as fh:
-            fh.write(self.blob_array.tobytes())
-            fh.write(self.name_blob_array.tobytes())
-            fh.write(self.path_blob_array.tobytes())
-            fh.write(self.path_lower_array.tobytes())
+            fh.write(memoryview(self.blob_array).cast("B"))
+            fh.write(memoryview(self.name_blob_array).cast("B"))
+            fh.write(memoryview(self.path_blob_array).cast("B"))
+            fh.write(memoryview(self.path_lower_array).cast("B"))
             for _, arr in NUMERIC_ORDER:
-                fh.write(np.ascontiguousarray(arr).tobytes())
+                fh.write(memoryview(np.ascontiguousarray(arr)).cast("B"))
         with open(path, "wb") as fh:
             np.savez_compressed(fh, **payload)
 
@@ -372,8 +393,13 @@ class NameIndex:
         index.mtimes = arrays["mtimes"]
         index.build_seconds = build_seconds
         index._names_view = None
+        index._name_order = None
+        index._newest_order = None
+        index._newest_times = None
         index._lowered_view = None
         index._paths_view = None
+        index._scope_order = None
+        index._scope_lock = threading.Lock()
         index._kinds_view = None
         if blobs is not None:
             index.blob, index.name_blob, index.path_blob, index.path_lower_blob = blobs
@@ -446,6 +472,39 @@ class NameIndex:
         if self._paths_view is None:
             self._paths_view = [self.path(i) for i in range(len(self))]
         return self._paths_view
+
+    @property
+    def name_order(self) -> Sequence[int]:
+        """Positions in the exact order used by ``sort:name`` listings.
+
+        The file index is immutable for its lifetime, so paying for this sort
+        once lets filter-only name listings avoid sorting every matching Hit
+        on every request.  The tie-break matches ``_order_key("name")``.
+        """
+        if self._name_order is None:
+            names, paths = self.names, self.paths
+            self._name_order = array(
+                "I", sorted(range(len(self)), key=lambda i: (names[i].lower(), paths[i]))
+            )
+        return self._name_order
+
+    @property
+    def newest_order(self) -> Sequence[int]:
+        """Positions in the exact order used by newest-first listings."""
+        if self._newest_order is None:
+            paths = self.paths
+            self._newest_order = array(
+                "I", sorted(range(len(self)), key=lambda i: (-self.mtimes[i], paths[i]))
+            )
+        return self._newest_order
+
+    @property
+    def newest_times(self) -> np.ndarray:
+        """Modification times aligned with ``newest_order`` for range queries."""
+        if self._newest_times is None:
+            positions = np.frombuffer(self.newest_order, dtype=np.uint32)
+            self._newest_times = self.mtimes[positions]
+        return self._newest_times
 
     @property
     def kinds(self) -> list[str]:
@@ -527,16 +586,10 @@ class NameIndex:
         return sorted(best.items(), key=lambda item: -item[1])[:limit]
 
     @staticmethod
-    def _literal_positions(buf, offsets, needle: str) -> set[int]:
-        """File positions whose record in `buf` contains `needle` verbatim.
-
-        One C-level regex scan over the joined blob plus one searchsorted per
-        hit; the same primitive the literal tier uses, reused for paths so a
-        folder token can satisfy one word of a multi-word query.
-        """
-        encoded = needle.encode("utf-8", "surrogatepass")
+    def _literal_positions(matches, offsets) -> set[int]:
+        """Map byte positions in the joined blob to file positions."""
         starts = np.fromiter(
-            (match.start() for match in re.finditer(re.escape(encoded), memoryview(buf))),
+            (match.start() for match in matches),
             dtype=np.int64,
         )
         if not len(starts):
@@ -547,16 +600,30 @@ class NameIndex:
 
     def _all_tokens(self, tokens: Sequence[str], limit: int) -> list[tuple[int, float]]:
         """Names/paths containing every token, ranked above single-token hits."""
-        name_hits: list[set[int]] = []
-        path_hits: list[set[int]] = []
-        matched: set[int] | None = None
+        names = memoryview(self.blob)
+        paths = memoryview(self.path_lower_array)
+        probes = []
+        # If any token is absent, skip expanding the other tokens into
+        # positions. Their first matches also seed the real scan on success.
         for token in tokens:
             if len(token) < 2:
                 return []
-            in_name = self._literal_positions(self.blob, self.offsets, token)
-            in_path = self._literal_positions(
-                self.path_lower_array, self.path_lower_offsets, token
-            )
+            pattern = re.compile(re.escape(token.encode("utf-8", "surrogatepass")))
+            name_matches, path_matches = pattern.finditer(names), pattern.finditer(paths)
+            first_name, first_path = next(name_matches, None), next(path_matches, None)
+            if first_name is None and first_path is None:
+                return []
+            probes.append((
+                chain((first_name,), name_matches) if first_name is not None else (),
+                chain((first_path,), path_matches) if first_path is not None else (),
+            ))
+
+        name_hits: list[set[int]] = []
+        path_hits: list[set[int]] = []
+        matched: set[int] | None = None
+        for name_matches, path_matches in probes:
+            in_name = self._literal_positions(name_matches, self.offsets)
+            in_path = self._literal_positions(path_matches, self.path_lower_offsets)
             name_hits.append(in_name)
             path_hits.append(in_path)
             union = in_name | in_path
@@ -592,6 +659,11 @@ class NameIndex:
             return []
 
         positions = np.searchsorted(self.offsets, starts, side="right") - 1
+        # One file must earn at most one literal rank. `_score` uses the
+        # first occurrence, and starts are already in ascending file order.
+        first = np.r_[True, positions[1:] != positions[:-1]]
+        positions = positions[first]
+        starts = starts[first]
         offset_in_name = starts - self.offsets[positions]
 
         score = np.full(len(starts), 120.0)
@@ -635,6 +707,15 @@ class NameIndex:
             candidates = candidates[keep]
             if not len(candidates):
                 return []
+
+        # Experimental native scorer borrows the same candidates/arrays. It
+        # cannot change ranking, limits or filters; unsupported inputs fall back.
+        if os.environ.get("AUTOFIND_NATIVE_FUZZY") == "1" and len(candidates) >= 256:
+            from .native_fuzzy import rank_candidates
+
+            native = rank_candidates(self, needle, candidates, limit)
+            if native is not None:
+                return native
 
         if needle.isascii() and ALPHABET_CHARS.issuperset(needle):
             positions, scores = self._vectorised_scores(needle, candidates)
@@ -770,6 +851,62 @@ class NameIndex:
 
     # ------------------------------------------------------------ path scopes
 
+    def _scope_key(self, position: int) -> bytes:
+        start = int(self.path_lower_offsets[position])
+        end = int(self.path_lower_offsets[position + 1]) - 1
+        return bytes(self.path_lower_array[start:end])
+
+    def _ordered_scope_positions(self, prefixes: Sequence[str]) -> np.ndarray | None:
+        # Only the int32 position order persists; the existing immutable blob
+        # is the key store. Budget the transient Python sort keys/list too.
+        count = len(self)
+        if count < 512 or count >= 2**31 or len(self.path_lower_array) + count * 128 > SCOPE_ORDER_BUILD_BUDGET:
+            return None
+        if any(not prefix for prefix in prefixes):
+            return np.arange(count, dtype=np.int64)
+        with self._scope_lock:
+            if self._scope_order is None:
+                try:
+                    self._scope_order = np.asarray(
+                        sorted(range(count), key=self._scope_key), dtype=np.int32
+                    )
+                except MemoryError:
+                    return None
+            order = self._scope_order
+
+        def lower_bound(target: bytes) -> int:
+            lo, hi = 0, count
+            while lo < hi:
+                mid = (lo + hi) // 2
+                if self._scope_key(int(order[mid])) < target:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            return lo
+
+        ranges = []
+        for prefix in prefixes:
+            encoded = prefix.encode("utf-8", "surrogatepass")
+            # Exact file name, plus both valid directory separators. Do not
+            # normalize internal separators or reinterpret relative paths.
+            for low, high in ((encoded, encoded + b"\x00"),
+                              (encoded + b"/", encoded + b"0"),
+                              (encoded + b"\\", encoded + b"]")):
+                lo, hi = lower_bound(low), lower_bound(high)
+                if lo < hi:
+                    ranges.append((lo, hi))
+        if not ranges:
+            return np.empty(0, dtype=np.int64)
+        merged: list[tuple[int, int]] = []
+        for lo, hi in sorted(ranges):
+            if merged and lo <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(hi, merged[-1][1]))
+            else:
+                merged.append((lo, hi))
+        # Disjoint ranges bound materialized positions by corpus size. Existing
+        # callers depend on unique ascending original positions.
+        return np.sort(np.concatenate([order[lo:hi] for lo, hi in merged])).astype(np.int64, copy=False)
+
     def scope_positions(self, prefixes: Sequence[str]) -> np.ndarray:
         """Positions whose path is `prefix` itself or inside it.
 
@@ -780,6 +917,10 @@ class NameIndex:
         count = len(self)
         if not prefixes or not count:
             return np.empty(0, dtype=np.int64)
+        if scope_index_enabled():
+            ordered = self._ordered_scope_positions(prefixes)
+            if ordered is not None:
+                return ordered
         mask = np.zeros(count, dtype=bool)
         separators = np.frombuffer(b"/\\", dtype=np.uint8)
         lengths = self.path_lower_offsets[1:] - self.path_lower_offsets[:-1] - 1
@@ -808,6 +949,32 @@ class NameIndex:
             ok &= (lengths == length) | np.isin(next_byte, separators)
             mask |= ok
         return np.nonzero(mask)[0]
+
+    def extension_positions(self, extensions: Sequence[str]) -> np.ndarray:
+        """Positions whose lowercased basename ends with any extension.
+
+        Compare suffix bytes in the flat, NUL-separated name buffer. This
+        keeps extension-only listings out of a Python path.lower()/rfind loop.
+        """
+        count = len(self)
+        if not extensions or not count:
+            return np.empty(0, dtype=np.int64)
+        lengths = self.offsets[1:] - self.offsets[:-1] - 1
+        ends = self.offsets[1:] - 1  # points at each trailing NUL
+        found = np.zeros(count, dtype=bool)
+        safe = len(self.blob_array) - 1
+        for extension in extensions:
+            encoded = extension.lower().encode("utf-8", "surrogatepass")
+            if not encoded:
+                continue
+            matched = lengths >= len(encoded)
+            for offset, byte in enumerate(encoded):
+                positions = np.minimum(
+                    np.maximum(ends - len(encoded) + offset, 0), safe
+                )
+                matched &= self.blob_array[positions] == byte
+            found |= matched
+        return np.nonzero(found)[0]
 
     # ------------------------------------------------------------- accessors
 
@@ -856,6 +1023,7 @@ class NameIndex:
                 self.ids.nbytes + self.masks.nbytes + self.sizes.nbytes
                 + self.mtimes.nbytes + len(self.blob) + len(self.path_lower_blob)
                 + self.alpha_positions.nbytes
+                + (0 if self._scope_order is None else self._scope_order.nbytes)
             ),
             "build_ms": round(self.build_seconds * 1000.0, 1),
         }
@@ -879,24 +1047,109 @@ class _NameCache:
         self._lock = threading.Lock()
         self._key: tuple | None = None
         self._index: NameIndex | None = None
+        self._verified_fp: tuple | None = None
+        self._epoch = 0
 
     def get(self, store, loader) -> NameIndex:
-        key = (str(store.path), _stamps(store.path))
+        clock = store.generation_token("names") if hasattr(store, "generation_token") else None
+        if clock is not None:
+            key = (str(store.path), "clock", clock)
+            with self._lock:
+                if key == self._key and self._index is not None:
+                    return self._index
+                epoch = self._epoch
+            index = loader()
+            # Never publish a build from a different generation, or after an
+            # explicit eviction/seal cleared the cache during construction.
+            if store.generation_token("names") == clock:
+                with self._lock:
+                    if self._epoch == epoch:
+                        self._key, self._index = key, index
+                        self._verified_fp = None
+            return index
+        if store_generation.enabled() and hasattr(store, "conn") and store_generation.tracking_present(store.conn):
+            # A tracked DB whose proof failed is not the same as a legacy DB.
+            # Resolve current rows without trusting stale legacy cache stamps.
+            return loader()
+        reuse = scope_index_enabled()
+
+        def key_now() -> tuple:
+            identity = _file_identity(store.path) if reuse else None
+            # Windows can keep the same WAL mtime across two quick commits.
+            # SQLite data_version is reliable per connection; total_changes
+            # covers this connection's own writes, a nonce covers reopen.
+            try:
+                nonce = getattr(store, "_name_cache_nonce", None)
+                if nonce is None:
+                    nonce = object()
+                    store._name_cache_nonce = nonce
+                token = (nonce, int(store.conn.execute("PRAGMA data_version").fetchone()[0]),
+                         int(store.conn.total_changes), bool(store.conn.in_transaction))
+            except (sqlite3.Error, AttributeError, TypeError, ValueError):
+                token = object()  # cannot certify the same connection generation
+            return (str(store.path), _stamps(store.path), identity, token)
+
+        key = key_now()
         with self._lock:
             if key == self._key and self._index is not None:
                 return self._index
+            old_key, old_index, old_fp = self._key, self._index, self._verified_fp
+            epoch = self._epoch
+
+        # Query history changes WAL stamps without changing names/paths. Reuse
+        # only a previously verified unsealed generation on the same DB file.
+        # Do not hold the cache lock while waiting for SQLite or the seal lock.
+        before_fp = None
+        if reuse and key[2] is not None:
+            from .store import _BM25_LOCK
+
+            with _BM25_LOCK:
+                before_fp = _verified_name_fingerprint(store)
+                if (before_fp is not None and before_fp == old_fp
+                        and old_index is not None and old_key is not None
+                        and old_key[0] == key[0] and old_key[2] == key[2]
+                        and key_now() == key):
+                    with self._lock:
+                        if self._epoch == epoch and self._index is old_index and self._key == old_key:
+                            self._key = key
+                            return old_index
+
         index = loader()
+        verified_fp = None
+        publication_key = key
+        if before_fp is not None:
+            # Independently recheck identity, file facts and seal flag after a
+            # load/build. A concurrent mutation cannot certify an old index.
+            with _BM25_LOCK:
+                after_fp = _verified_name_fingerprint(store)
+                after_key = key_now()
+                if after_fp == before_fp and after_key == key:
+                    verified_fp = before_fp
+                    publication_key = after_key
+                # The local seal/unseal path also holds _BM25_LOCK while it
+                # clears the name cache. Publish before releasing that lock.
+                with self._lock:
+                    if self._epoch == epoch:
+                        self._key, self._index = publication_key, index
+                        self._verified_fp = verified_fp
+                return index
         with self._lock:
-            self._key, self._index = key, index
+            if self._epoch == epoch:
+                self._key, self._index = publication_key, index
+                self._verified_fp = None
         return index
 
     def clear(self) -> None:
         with self._lock:
             self._key = None
             self._index = None
+            self._verified_fp = None
+            self._epoch += 1
 
 
 NAME_CACHE = _NameCache()
+# Tiny corpora gain little from mmap; heap arrays leave no Windows file lock.
+MMAP_MIN_FILES = 4096
 
 # Above this many files the vectorised index costs more than it saves on a
 # cold start: measured at 1M rows it takes ~15 s and ~1.5 GB to build, while
@@ -941,6 +1194,15 @@ def file_count(store) -> int:
     except Exception:
         pass
     return count
+
+
+def _file_identity(path: Path) -> tuple[int, int] | None:
+    """Filesystem identity, not merely a path which may be replaced."""
+    try:
+        stat = path.stat()
+        return (int(stat.st_dev), int(stat.st_ino)) if stat.st_ino else None
+    except (OSError, AttributeError):
+        return None
 
 
 def _stamps(path: Path) -> tuple[int, int]:
@@ -998,19 +1260,26 @@ def search_rows(store, text: str, limit: int = 50) -> list[tuple[int, float]]:
         score = _score(needle, name)
         if score is not None:
             candidates.append((int(row[0]), name, score))
+    best = {file_id: score for file_id, _, score in candidates}
     if multi and all(len(token) >= 2 for token in tokens):
-        paths = _paths_for(store, [file_id for file_id, _, _ in candidates])
-        scored: list[tuple[float, int]] = []
-        for file_id, name, score in candidates:
-            path = paths.get(file_id, "")
-            if all(token in name or token in path for token in tokens):
-                token_score = 200.0 if all(token in name for token in tokens) else 170.0
-                token_score += 6.0 * sum(token in name for token in tokens)
-                token_score += 2.0 * sum(token in path for token in tokens)
-                score = max(score, token_score)
-            scored.append((score, file_id))
-    else:
-        scored = [(score, file_id) for file_id, _, score in candidates]
+        # The full subsequence (including spaces) is not required by the
+        # multi-token tier. Look beyond the basename bloom: a token may be
+        # present only in a parent folder. SQLite's lower() is ASCII-only, so
+        # use Python lower() for non-ASCII queries.
+        sql = "SELECT id, name, path FROM files"
+        ascii_tokens = [token for token in tokens if token.isascii()]
+        if ascii_tokens:
+            sql += " WHERE " + " AND ".join("instr(lower(path), ?) > 0" for _ in ascii_tokens)
+        for row in store.conn.execute(sql, ascii_tokens):
+            file_id = int(row[0])
+            name, path = str(row[1] or "").lower(), str(row[2] or "").lower()
+            if not all(token in name or token in path for token in tokens):
+                continue
+            score = 200.0 if all(token in name for token in tokens) else 170.0
+            score += 6.0 * sum(token in name for token in tokens)
+            score += 2.0 * sum(token in path for token in tokens)
+            best[file_id] = max(score, best.get(file_id, 0.0))
+    scored = [(score, file_id) for file_id, score in best.items()]
     scored.sort(key=lambda item: item[0], reverse=True)
     return [(file_id, score) for score, file_id in scored[:limit]]
 
@@ -1039,7 +1308,7 @@ def _paths_for(store, ids: list[int]) -> dict[int, str]:
     return found
 
 
-def _fingerprint(store) -> tuple[int, int, float, float]:
+def _fingerprint(store) -> tuple[int, int, float, float, int]:
     """Content stamp of the files table. File mtimes are not usable here: even
     a read-only WAL open can touch the -wal file's clock, which would make the
     sidecar look stale after every process start. Row facts cannot lie."""
@@ -1047,14 +1316,68 @@ def _fingerprint(store) -> tuple[int, int, float, float]:
         "SELECT COUNT(*), COALESCE(MAX(id), 0), COALESCE(MAX(mtime), 0.0), "
         "COALESCE(MAX(indexed_at), 0.0) FROM files"
     ).fetchone()
-    return (int(row[0]), int(row[1]), float(row[2]), float(row[3]))
+    from .store_metadata import get_meta_if_available
+    revision = int(get_meta_if_available(store.conn, "name_path_revision") or 0)
+    return (int(row[0]), int(row[1]), float(row[2]), float(row[3]), revision)
+
+
+def _can_persist_sidecar(store) -> bool:
+    """The persisted seal flag matters even before a vault key is installed."""
+    from . import vault as _vault_mod
+
+    if _vault_mod.current() is not None:
+        return False
+    try:
+        row = store.conn.execute("SELECT value FROM meta WHERE key = 'sealed'").fetchone()
+        return row is None or row[0] == "0"
+    except sqlite3.Error:
+        return False  # unable to prove plaintext is safe
+
+
+def _verified_name_fingerprint(store) -> tuple[int, int, float, float, int] | None:
+    if not _can_persist_sidecar(store):
+        return None
+    try:
+        before = _fingerprint(store)
+        # _fingerprint tolerates legacy/missing meta reads. For reuse, verify
+        # the revision explicitly without swallowing a failed read.
+        row = store.conn.execute("SELECT value FROM meta WHERE key = 'name_path_revision'").fetchone()
+        if before[-1] != int(row[0] if row is not None else 0):
+            return None
+    except (sqlite3.Error, ValueError, TypeError):
+        return None
+    return before if _can_persist_sidecar(store) else None
+
+
+def _discard_sidecars(store) -> None:
+    base = Path(str(store.path) + NameIndex.SIDE_SUFFIX)
+    for path in [base, *base.parent.glob(base.name + ".*.bin")]:
+        try:
+            if path.exists():
+                path.unlink()
+        except OSError:
+            pass
 
 
 def _build(store) -> NameIndex:
-    fingerprint = _fingerprint(store)
-    index = _load_sidecar(store, fingerprint)
-    if index is not None:
-        return index
+    from .store import _BM25_LOCK  # also held by local seal/unseal publication
+
+    clock = store.generation_token("names") if hasattr(store, "generation_token") else None
+    tracked = store_generation.enabled() and hasattr(store, "conn") and store_generation.tracking_present(store.conn)
+    fingerprint = store_generation.fingerprint_words(clock) if clock is not None else _fingerprint(store)
+
+    def current_clock() -> bool:
+        return (store.generation_token("names") == clock if clock is not None else not tracked)
+
+    with _BM25_LOCK:
+        if _can_persist_sidecar(store) and current_clock():
+            index = _load_sidecar(store, fingerprint)
+            if index is not None:
+                if _can_persist_sidecar(store) and current_clock():
+                    return index
+                del index
+        if not _can_persist_sidecar(store):
+            _discard_sidecars(store)
     started = time.perf_counter()
     try:
         rows = store.conn.execute(
@@ -1063,30 +1386,29 @@ def _build(store) -> NameIndex:
     except Exception:
         rows = []
     index = NameIndex.from_rows(rows, time.perf_counter() - started)
-    from . import vault as _vault_mod
-
-    if _vault_mod.current() is not None:
-        # Paranoid mode: the sidecar's blobs are file names and paths in
-        # plaintext, which is exactly what seal promises not to store. The
-        # index is rebuilt in RAM on each server start (~0.5 s at 100k), and
-        # any sidecar left on disk by a pre-seal run is removed here.
-        base = Path(str(store.path) + NameIndex.SIDE_SUFFIX)
-        for path in [base, *base.parent.glob(base.name + ".*.bin")]:
+    del rows  # The packed index has no references to source SQLite rows.
+    with _BM25_LOCK:
+        if _can_persist_sidecar(store) and current_clock():
             try:
-                if path.exists():
-                    path.unlink()
-            except OSError:
-                pass
-        NAME_CACHE.clear()
-        return index
-    try:
-        index.save_sidecar(Path(str(store.path) + NameIndex.SIDE_SUFFIX), fingerprint)
-    except Exception:
-        pass  # the sidecar is a cache, never a requirement
+                index.save_sidecar(Path(str(store.path) + NameIndex.SIDE_SUFFIX), fingerprint)
+                # Publish the file-backed representation rather than retaining
+                # the equivalent heap allocations until the next process start.
+                if len(index.ids) >= MMAP_MIN_FILES and _can_persist_sidecar(store) and current_clock():
+                    mapped = _load_sidecar(store, fingerprint)
+                    if mapped is not None:
+                        if _can_persist_sidecar(store) and current_clock():
+                            return mapped
+                        del mapped  # release the new mapping before purge (Windows)
+            except Exception:
+                pass  # the sidecar is a cache, never a requirement
+        # Recheck after publication in case an external process sealed during
+        # the file write. A subsequent seal also evicts these sidecars itself.
+        if not _can_persist_sidecar(store):
+            _discard_sidecars(store)
     return index
 
 
-def _load_sidecar(store, fingerprint: tuple[int, int, float, float]) -> NameIndex | None:
+def _load_sidecar(store, fingerprint: tuple[int, ...] | tuple[int, int, float, float, int]) -> NameIndex | None:
     """Restore the persisted index when the files table has not moved. ~456 ms
     of row decoding becomes one ~40 MB sequential read, and the four text
     blobs are mmapped from the companion file instead of becoming ~25 MB of
@@ -1097,10 +1419,8 @@ def _load_sidecar(store, fingerprint: tuple[int, int, float, float]) -> NameInde
             return None
         with np.load(path, allow_pickle=False) as data:
             saved = tuple(data["stamps"].tolist())
-            if len(saved) == 2:
-                saved = (saved[0], saved[1], 0.0, 0.0)  # sidecar predates the fingerprint switch
-            elif len(saved) != 4:
-                return None
+            if len(saved) != len(fingerprint):
+                return None  # a legacy stamp cannot certify a durable generation
             if "alpha_version" not in data.files or \
                     int(data["alpha_version"][0]) != ALPHA_VERSION:
                 return None  # tables from a different byte range: rebuild
@@ -1123,7 +1443,11 @@ def _load_sidecar(store, fingerprint: tuple[int, int, float, float]) -> NameInde
                     numeric_order = [str(n) for n in data["numeric_order"].tolist()]
                     expected += sum(numeric_sizes)
                 if bin_path.exists() and bin_path.stat().st_size == expected:
-                    view = np.memmap(bin_path, dtype=np.uint8, mode="r")
+                    if fingerprint[0] >= MMAP_MIN_FILES:
+                        view = np.memmap(bin_path, dtype=np.uint8, mode="r")
+                    else:
+                        view = np.fromfile(bin_path, dtype=np.uint8)
+                        view.flags.writeable = False
                     edges = np.concatenate(([0], np.cumsum(sizes)))
                     blobs = tuple(view[edges[i]:edges[i + 1]] for i in range(4))
                     if numeric_sizes is not None:

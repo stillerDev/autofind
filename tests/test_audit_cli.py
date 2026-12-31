@@ -225,6 +225,7 @@ class VaultCliTests(unittest.TestCase):
     def test_passphrase_vault_can_be_enabled_from_the_cli(self):
         import core.cli as cli
         from core import vault as vault_mod
+        self.addCleanup(vault_mod.install, None)
 
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.dict(os.environ, {"AUTOFIND_HOME": tmp}), \

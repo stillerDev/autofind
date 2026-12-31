@@ -1,0 +1,3 @@
+include native/afmask/Cargo.toml
+include native/afmask/Cargo.lock
+recursive-include native/afmask/src *.rs

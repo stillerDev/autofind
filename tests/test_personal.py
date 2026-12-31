@@ -230,6 +230,16 @@ class PinTests(PersonalBase):
         finally:
             store.close()
 
+    def test_set_pin_returns_the_requested_state(self):
+        store = self.store(readonly=False)
+        try:
+            file_id = self.file_id("notes.txt")
+            self.assertTrue(store.set_pin(file_id, True))
+            self.assertIn(file_id, store.pinned_ids())
+            self.assertFalse(store.set_pin(file_id, False))
+            self.assertNotIn(file_id, store.pinned_ids())
+        finally:
+            store.close()
     def test_a_pin_is_a_bonus_not_a_filter(self):
         # Pinning one file must not hide the others: a pin says "I care about
         # this", not "show me only this".

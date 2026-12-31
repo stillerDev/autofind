@@ -1,12 +1,12 @@
 // Undo/redo must move the stack cursor, not append the old query as a new entry.
-// The four small history functions are extracted from the real app.js source
+// The four small history functions are extracted from the real app-filters.js source
 // and run with stubs; runSearch is stubbed to mirror its pushFilterHistory call.
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
 
 const root = path.resolve(__dirname, "..");
-const source = fs.readFileSync(path.join(root, "web", "app.js"), "utf8");
+const source = fs.readFileSync(path.join(root, "web", "app-filters.js"), "utf8");
 
 function extract(name) {
   const marker = `function ${name}(`;

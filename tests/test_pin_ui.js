@@ -5,7 +5,7 @@ const path = require("path");
 const vm = require("vm");
 
 const root = path.resolve(__dirname, "..");
-const source = fs.readFileSync(path.join(root, "web", "app.js"), "utf8");
+const source = fs.readFileSync(path.join(root, "web", "app-user-data.js"), "utf8");
 
 function extract(name) {
   const start = source.indexOf(`async function ${name}(`);

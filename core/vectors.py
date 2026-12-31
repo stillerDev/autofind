@@ -53,6 +53,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import Any, cast
 
 from .lazynp import np
 
@@ -462,11 +463,11 @@ class Pack:
         # Dropping the ndarray views first is what makes `mmap.close()` legal on
         # Windows; otherwise it raises (BufferError for a writable map, OSError
         # for a read-only one) and the caller's cleanup is skipped.
-        self.ids = None
-        self.matrix = None
-        self.sketches = None
-        self.inverse = None
-        self.orig_ids = None
+        self.ids = cast(Any, None)
+        self.matrix = cast(Any, None)
+        self.sketches = cast(Any, None)
+        self.inverse = cast(Any, None)
+        self.orig_ids = cast(Any, None)
         try:
             self._map.close()
         except (BufferError, OSError, ValueError, AttributeError):
@@ -916,7 +917,7 @@ class CompositePack:
 
     def close(self) -> None:
         # The delta is RAM; only the base holds a file mapping to let go of.
-        self.hot = None
+        self.hot = cast(Any, None)
         self.base.close()
 
     def stats(self) -> dict[str, int]:

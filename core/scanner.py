@@ -121,6 +121,8 @@ class FileEntry:
     size: int
     mtime: float
     kind: str
+    # Scanner metadata carries an optional advisory digest for changed files.
+    indexed_digest: bytes | str | None = None
 
 
 def _is_probably_text(path: str | Path) -> bool:
@@ -136,10 +138,12 @@ def _is_probably_text(path: str | Path) -> bool:
             head = handle.read(4096)
     except OSError:
         return False
-    if not head or b"\x00" in head:
+    if not head:
         return False
     if head.startswith((b"\xff\xfe", b"\xfe\xff")):
         return True
+    if b"\x00" in head:
+        return False
     from .extract.plain import extract_plain_bytes
 
     text = extract_plain_bytes(head)
@@ -151,7 +155,7 @@ def _is_probably_text(path: str | Path) -> bool:
 
 
 def kind_for(path: str | Path) -> str:
-    ext = Path(path).suffix.lower()
+    ext = os.path.splitext(os.fspath(path))[1].lower()
     # Known kinds come first: `.ts` is both TypeScript and an MPEG transport
     # stream, and the source-code meaning is the one the index has always used.
     known = KIND_BY_EXT.get(ext)
@@ -216,6 +220,7 @@ def iter_entries(
     respect_ignore: bool = True,
     categories: frozenset[str] | set[str] | None = None,
     extra_ignore: IgnoreSet | None = None,
+    scan_errors: list[tuple[str, str]] | None = None,
 ) -> Iterator[FileEntry]:
     """Yield supported files under every root, skipping noise directories.
 
@@ -238,15 +243,21 @@ def iter_entries(
     blocked = sensitive_dirs(categories) if privacy else frozenset()
     for root in roots:
         base = Path(root).expanduser()
+        try:
+            base.stat()
+        except OSError as exc:
+            if scan_errors is not None:
+                scan_errors.append((str(base), f"{type(exc).__name__}: {exc}"))
+            continue
         if base.is_file():
+            if not _passes_privacy(str(base.resolve()), privacy, skipped, categories):
+                continue
             if extra_ignore is not None and extra_ignore.is_ignored(str(base), False):
                 continue
-            entry = _entry_for(base, max_bytes, min_bytes)
-            if entry and entry.path not in seen and _passes_privacy(
-                entry.path, privacy, skipped, categories
-            ):
-                seen.add(entry.path)
-                yield entry
+            root_entry = _entry_for(base, max_bytes, min_bytes)
+            if root_entry and root_entry.path not in seen:
+                seen.add(root_entry.path)
+                yield root_entry
             continue
         if not base.is_dir():
             continue
@@ -258,7 +269,9 @@ def iter_entries(
                 ignore.add_directory(dirpath)
             try:
                 listing = list(os.scandir(dirpath))
-            except OSError:
+            except OSError as exc:
+                if scan_errors is not None:
+                    scan_errors.append((dirpath, f"{type(exc).__name__}: {exc}"))
                 continue
             dir_resolved: str | None = None  # resolved once per directory
             for entry in listing:
@@ -269,6 +282,10 @@ def iter_entries(
                 if name in IGNORE_FILES:
                     continue
                 if entry.is_dir(follow_symlinks=False):
+                    # Windows junctions may report as directories while
+                    # redirecting back up the tree or to sensitive locations.
+                    if getattr(entry, "is_junction", lambda: False)():
+                        continue
                     if name in excluded_dirs:
                         continue
                     subdir = os.path.join(dirpath, name)
@@ -290,14 +307,13 @@ def iter_entries(
                 # Same classification as the single-file path: an unknown
                 # extension is sniffed here too, instead of being labelled
                 # "other" by the walk and "text" when passed in directly.
-                kind = kind_for(path)
                 try:
                     stat = entry.stat()
-                except OSError:
-                    continue
-                if not entry.is_file():
-                    continue
-                if kind != "other" and (stat.st_size < min_bytes or stat.st_size > max_bytes):
+                    if not entry.is_file():
+                        continue
+                except OSError as exc:
+                    if scan_errors is not None:
+                        scan_errors.append((path, f"{type(exc).__name__}: {exc}"))
                     continue
                 if dir_resolved is None:
                     dir_resolved = str(Path(dirpath).resolve())
@@ -305,6 +321,11 @@ def iter_entries(
                 if full in seen:
                     continue
                 if not _passes_privacy(full, privacy, skipped, categories):
+                    continue
+                if entry.is_symlink() and not _passes_privacy(str(Path(full).resolve()), privacy, skipped, categories):
+                    continue
+                kind = kind_for(path)
+                if kind != "other" and (stat.st_size < min_bytes or stat.st_size > max_bytes):
                     continue
                 seen.add(full)
                 yield FileEntry(full, stat.st_size, stat.st_mtime, kind)
@@ -336,6 +357,6 @@ def _entry_for(path: Path, max_bytes: int, min_bytes: int) -> FileEntry | None:
         return None
     if not path.is_file():
         return None
-    if stat.st_size < min_bytes or stat.st_size > max_bytes:
+    if kind != "other" and (stat.st_size < min_bytes or stat.st_size > max_bytes):
         return None
     return FileEntry(str(path.resolve()), stat.st_size, stat.st_mtime, kind)

@@ -71,7 +71,7 @@ def find_doc_date(text: str) -> str | None:
     lowered = head.lower()
     for match in WORD_RE.finditer(lowered):
         day, name, year = int(match.group(1)), match.group(2), int(match.group(3))
-        month = next((value for key, value in MONTHS if re.match(key, name)), None)
-        if month is not None and _valid(year, month, day):
-            return f"{year:04d}-{month:02d}-{day:02d}"
+        word_month = next((value for key, value in MONTHS if re.match(key, name)), None)
+        if word_month is not None and _valid(year, word_month, day):
+            return f"{year:04d}-{word_month:02d}-{day:02d}"
     return None

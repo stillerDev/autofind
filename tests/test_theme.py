@@ -3,9 +3,9 @@
 The interesting part of this feature is not the file handling — that is covered
 over the socket in `test_background.py`. It is the contract between three files
 that never import each other: `index.html` paints the stored background before
-the first frame, `app.js` owns the presets and the measurement, `style.css`
-derives every surface from `--hue`. A rename in any one of them is silent in the
-browser and obvious here.
+the first frame, the classic app scripts own the presets and measurement, and
+`style.css` derives every surface from `--hue`. A rename in any one of them is
+silent in the browser and obvious here.
 """
 
 from __future__ import annotations
@@ -16,11 +16,15 @@ from pathlib import Path
 
 from core import api
 from tests.test_i18n import keys
+from tests.web_script_sources import local_page_script_source
 
 WEB = Path(__file__).resolve().parents[1] / "web"
-APP = WEB / "app.js"
 PAGE = WEB / "index.html"
 STYLE = WEB / "style.css"
+
+
+def app_source() -> str:
+    return local_page_script_source(WEB, PAGE.read_text(encoding="utf-8"))
 
 PRESET = re.compile(
     r'\{\s*id:\s*"([\w-]+)",\s*wall:\s*(?:"([^"]*)"|\'([^\']*)\'),\s*hue:\s*(\d+),\s*sat:\s*(\d+)'
@@ -28,10 +32,10 @@ PRESET = re.compile(
 
 
 def presets() -> list[dict]:
-    source = APP.read_text(encoding="utf-8")
+    source = app_source()
     block = re.search(r"const WALLS = \[(.*?)\n\];", source, re.S)
     if block is None:
-        raise AssertionError("no WALLS table in app.js")
+        raise AssertionError("no WALLS table in the full page scripts")
     found = []
     for match in PRESET.finditer(block.group(1)):
         found.append(
@@ -97,7 +101,7 @@ class NoFlashTests(unittest.TestCase):
         self.assertNotIn("src=", head)
 
     def test_it_reads_the_same_storage_key_the_app_writes(self):
-        key = re.search(r'const WALL_KEY = "([^"]+)"', APP.read_text(encoding="utf-8")).group(1)
+        key = re.search(r'const WALL_KEY = "([^"]+)"', app_source()).group(1)
         self.assertIn(f'localStorage.getItem("{key}")', self.head())
 
     def test_it_sets_all_the_variables(self):
@@ -132,7 +136,7 @@ class PaletteTests(unittest.TestCase):
         self.assertRegex(body, r"background:\s*#[0-9a-f]{3,6}\s*;")
 
     def test_the_client_cap_does_not_exceed_the_server_cap(self):
-        client = int(re.search(r"const WALL_MAX_MB = (\d+)", APP.read_text(encoding="utf-8")).group(1))
+        client = int(re.search(r"const WALL_MAX_MB = (\d+)", app_source()).group(1))
         self.assertLessEqual(client, api.BACKGROUND_MAX // 1048576)
 
 
@@ -146,7 +150,7 @@ class PickerTests(unittest.TestCase):
         self.assertEqual(sorted(tiles), sorted(preset["id"] for preset in presets()))
 
     def test_the_painting_comes_from_the_preset_table(self):
-        source = APP.read_text(encoding="utf-8")
+        source = app_source()
         body = re.search(r"function renderWalls\(\) \{(.*?)\n\}", source, re.S).group(1)
         self.assertIn("WALLS", body)
         self.assertIn("preset.wall", body)
@@ -157,20 +161,20 @@ class PickerTests(unittest.TestCase):
         # tile showed the top-left corner of a 1600×779 photo — a flat grey
         # rectangle that looked nothing like the wallpaper it was offering.
         body = re.search(
-            r"function renderWalls\(\) \{(.*?)\n\}", APP.read_text(encoding="utf-8"), re.S
+            r"function renderWalls\(\) \{(.*?)\n\}", app_source(), re.S
         ).group(1)
         self.assertIn("style.backgroundImage", body)
         self.assertNotIn("style.background =", body)
 
     def test_an_upload_goes_to_the_background_route(self):
-        source = APP.read_text(encoding="utf-8")
+        source = app_source()
         self.assertIn('api("/api/background"', source)
         self.assertIn("readAsDataUrl", source)
 
     def test_measuring_a_picture_averages_hues_not_channels(self):
         # A plain RGB average of a sunset is grey; the circular mean of the
         # saturated pixels is the colour you remember.
-        source = APP.read_text(encoding="utf-8")
+        source = app_source()
         body = re.search(r"function hueOfImage\((.*?)\n\}", source, re.S).group(1)
         self.assertIn("Math.sin", body)
         self.assertIn("Math.atan2", body)
@@ -199,20 +203,20 @@ class WallFitTests(unittest.TestCase):
         self.assertIn("hidden", button)
 
     def test_the_app_writes_the_position_and_scale_variables(self):
-        source = APP.read_text(encoding="utf-8")
+        source = app_source()
         body = re.search(r"function applyTheme\(next\) \{(.*?)\n\}", source, re.S).group(1)
         self.assertIn("setProperty(\"--wall-pos\"", body)
         self.assertIn("setProperty(\"--wall-scale\"", body)
 
     def test_framing_is_only_for_the_custom_picture(self):
-        source = APP.read_text(encoding="utf-8")
+        source = app_source()
         edit = re.search(r"function renderWallEdit\(\) \{(.*?)\n\}", source, re.S).group(1)
         self.assertIn('edit.hidden = theme.id !== "custom"', edit)
         self.assertIn("openWallEditor", source)
         self.assertIn("closeWallEditor", source)
 
     def test_a_new_picture_starts_centred_and_unscaled(self):
-        source = APP.read_text(encoding="utf-8")
+        source = app_source()
         # useWallFile builds the custom theme; it must seed fx/fy/scale so the
         # editor has a defined state the first time it opens.
         line = re.search(r"const next = \{ id: \"custom\".*?\}\;", source).group(0)
@@ -221,7 +225,7 @@ class WallFitTests(unittest.TestCase):
         self.assertIn("scale: 1", line)
 
     def test_zoom_is_clamped_to_a_sane_range(self):
-        source = APP.read_text(encoding="utf-8")
+        source = app_source()
         # The minimum is 1: anything below lets the layer shrink away from the
         # screen edges and show the void behind it.
         self.assertIn("WALL_ZOOM_MIN = 1", source)

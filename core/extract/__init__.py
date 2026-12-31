@@ -56,7 +56,9 @@ EXTRACTORS = {
 
 PLAIN_KINDS = ("text", "code")
 # .msg goes through the budgeted path too: one letter can hold a huge body.
-BUDGET_KINDS = ("archive", "email", "msg", "parquet")
+BUDGET_KINDS = (
+    "archive", "email", "msg", "parquet", "fb2", "mobi", "ofd", "wps", "pst",
+)
 
 
 def extract_text(

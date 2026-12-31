@@ -1,7 +1,7 @@
-"""Reproducible A/B benchmark: AutoFind vs kensaku v1.0.19.
+"""Reproducible A/B benchmark: AutoFind vs Kensaku.
 
-Method (same as the reference run):
-  * real indexes on this machine (not synthetic), different corpora;
+Method:
+  * both tools query separate indexes built from the same corpus;
   * one warm-up query per axis, then 15 measured requests through a keep-alive
     http.client connection; median + p95 in ms;
   * cold CLI = median wall time of 3 fresh processes;
@@ -10,8 +10,8 @@ Method (same as the reference run):
   * top-5 path intersection-over-union between the two result lists.
 
 Usage:  python tools/bench_compare.py [--repeat N]
-Writes a JSON result into the system temp directory and prints a markdown
-summary. No files belonging to either index are modified.
+Writes a JSON result to AFBENCH_OUT (system temp by default) and prints a
+markdown summary. Requests use `warmup=1` to avoid search-history writes.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ import json
 import os
 import pathlib
 import shutil
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -34,8 +35,13 @@ import psutil
 
 AF_DIR = pathlib.Path(__file__).resolve().parent.parent
 AF_HOME = pathlib.Path(os.environ.get("AUTOFIND_TEST_HOME", str(pathlib.Path.home() / ".autofind")))
-KS_HOME = pathlib.Path(os.environ.get("APPDATA", "")) / "kensaku"
-KS_EXE = pathlib.Path(tempfile.gettempdir()) / "opencode" / "afbench" / "kensaku-cli-windows-x86_64.exe"
+KS_HOME = pathlib.Path(
+    os.environ.get("KENSAKU_DATA_DIR", str(pathlib.Path(os.environ.get("APPDATA", "")) / "kensaku"))
+)
+KS_EXE = pathlib.Path(os.environ.get(
+    "KENSAKU_EXE",
+    str(pathlib.Path(tempfile.gettempdir()) / "opencode" / "afbench" / "kensaku-cli-windows-x86_64.exe"),
+))
 # Overridable so a rebuilt server on a different port can be measured without
 # stopping the operator's long-running instance.
 AF_PORT = int(os.environ.get("AUTOFIND_TEST_PORT", "8765"))
@@ -132,7 +138,8 @@ class Engine:
         self.conn = http.client.HTTPConnection(self.host, self.port, timeout=30)
 
     def get(self, query: str, timed: bool = True) -> tuple[float, dict]:
-        url = self.path + urllib.parse.quote(query, safe="") + f"&limit={LIMIT}"
+        # Suppress recent-search writes in the disposable benchmark index.
+        url = self.path + urllib.parse.quote(query, safe="") + f"&limit={LIMIT}&warmup=1"
         for attempt in range(2):
             if self.conn is None:
                 self.connect()
@@ -179,6 +186,9 @@ def main() -> int:
     report: dict = {
         "date": time.strftime("%Y-%m-%d %H:%M:%S"),
         "machine": os.environ.get("COMPUTERNAME", "unknown"),
+        "dataset": os.environ.get("BENCH_DATASET", "unspecified"),
+        "kensaku_git_sha": os.environ.get("KENSAKU_GIT_SHA"),
+        "autofind_git_sha": os.environ.get("AUTOFIND_GIT_SHA"),
         "autofind_index_files": None,
         "kensaku_index_files": None,
         "axes": [],
@@ -188,6 +198,21 @@ def main() -> int:
         "indexing": {},
         "overlap_mean": None,
     }
+    try:
+        with sqlite3.connect(f"file:{AF_HOME / 'index.db'}?mode=ro", uri=True) as db:
+            report["content_docs"] = {
+                "autofind": db.execute("SELECT count(*) FROM files").fetchone()[0]
+            }
+    except (OSError, sqlite3.Error):
+        report["content_docs"] = {"autofind": None}
+    try:
+        kensaku_meta = json.loads((KS_HOME / "index" / "meta.json").read_text(encoding="utf-8"))
+        report["content_docs"]["kensaku"] = sum(
+            segment["max_doc"] - (segment.get("deletes") or {}).get("num_deleted_docs", 0)
+            for segment in kensaku_meta.get("segments", [])
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        report["content_docs"]["kensaku"] = None
 
     # First query: before any warm-up, after both servers are up.
     first: dict[str, float] = {}
@@ -227,12 +252,26 @@ def main() -> int:
     report["overlap_mean"] = statistics.fmean(overlaps)
 
     # RSS of the two server processes after warm-up.
+    pid_env = {
+        "autofind": "AUTOFIND_BENCH_SERVER_PID",
+        "kensaku": "KENSAKU_BENCH_SERVER_PID",
+    }
+    pids = {
+        name: int(os.environ[key])
+        for name, key in pid_env.items()
+        if os.environ.get(key, "").isdigit()
+    }
+    connections = []
+    if len(pids) < len(engines):
+        try:
+            connections = psutil.net_connections(kind="inet")
+        except (OSError, RuntimeError) as exc:
+            report["rss_error"] = str(exc)
     for engine in engines:
-        pid = None
-        for conn in psutil.net_connections(kind="inet"):
-            if conn.status == psutil.CONN_LISTEN and conn.laddr.port == engine.port:
-                pid = conn.pid
-                break
+        pid = pids.get(engine.name) or next(
+            (conn.pid for conn in connections
+             if conn.status == psutil.CONN_LISTEN and conn.laddr.port == engine.port), None,
+        )
         if pid:
             report["rss_mib"][engine.name] = round(psutil.Process(pid).memory_info().rss / (1 << 20), 1)
 
@@ -270,7 +309,12 @@ def main() -> int:
                 )
         report["cold_cli_ms"][name] = round(statistics.median(times), 1)
 
-    out = pathlib.Path(tempfile.gettempdir()) / "opencode" / "afbench" / "bench_result.json"
+    out = pathlib.Path(os.environ.get(
+        "AFBENCH_OUT",
+        str(pathlib.Path(tempfile.gettempdir()) / "opencode" / "afbench" / "bench_result.json"),
+    ))
+    if out.suffix.lower() != ".json":
+        out = out / "bench_compare.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
 

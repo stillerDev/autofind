@@ -1,0 +1,538 @@
+/* ------------------------------------------------------------------- idle */
+
+function renderIdle() {
+  paintFacets();
+  $("content").innerHTML = `
+    <div class="empty">
+      <div class="empty-body">
+        <div class="empty-card">
+          <h2>${esc(t("idle.title"))}</h2>
+          <p>${esc(t("idle.body"))}</p>
+          <p class="empty-tip">${esc(t("idle.tip"))}</p>
+        </div>
+        <div class="personal" id="personal" hidden></div>
+        <div class="recent" id="recent" hidden></div>
+      </div>
+    </div>`;
+  Promise.all([loadPersonal(), loadMeta()]).then(paintPersonal);
+  loadRecent();
+}
+
+let recentImages = null;
+
+async function loadRecent() {
+  const host = $("recent");
+  if (!host) return;
+  if (recentImages) { paintRecent(host); return; }
+  try {
+    const data = await api(`/api/images?limit=${RECENT_IMAGES_LIMIT}`);
+    recentImages = (data.images || []).slice(0, RECENT_IMAGES_LIMIT);
+    if ($("recent")) paintRecent($("recent"));
+  } catch (error) {
+    recentImages = null;
+  }
+}
+
+function shot(item) {
+  return `<div class="shot" data-preview="${item.file_id}" title="${esc(item.path)}">
+    <img src="${item.thumb}" alt="" loading="lazy">
+    <div class="ocr-boxes" data-q="${esc(state.query)}"></div>
+  </div>`;
+}
+
+function paintRecent(host) {
+  if (!recentImages || !recentImages.length) return;
+  host.innerHTML = `<h3>${esc(t("idle.recent"))}</h3>
+    <div class="grid">${recentImages.map(shot).join("")}</div>`;
+  host.hidden = false;
+}
+
+async function loadPersonal(force) {
+  if (state.personal && !force) return state.personal;
+  try {
+    state.personal = await api("/api/personal");
+  } catch (error) {
+    state.personal = null;
+  }
+  return state.personal;
+}
+
+async function loadMeta(force) {
+  try {
+    const [tags, collections] = await Promise.all([
+      force ? api("/api/tags") : Promise.resolve(state.metaTags.length ? null : api("/api/tags")),
+      force ? api("/api/collections") : Promise.resolve(state.metaCollections.length ? null : api("/api/collections")),
+    ]);
+    if (tags) state.metaTags = tags.tags || [];
+    if (collections) state.metaCollections = collections.collections || [];
+  } catch (error) {
+    /* filters keep whatever they had */
+  }
+}
+
+function paintPersonal() {
+  const host = $("personal");
+  if (!host || !state.personal) return;
+  const pins = state.personal.pins || [];
+  const saved = state.personal.saved || [];
+  const aliases = state.personal.aliases || [];
+  const sections = [];
+  if (pins.length) {
+    sections.push(`<section><h3>${esc(t("idle.pinned"))}</h3>${pins.map((pin) => `
+      <div class="pin-row" data-open="${pin.file_id}" title="${esc(pin.path)}">
+        <span class="p-name">${esc(pin.name)}</span>
+        <span class="p-meta">${fmtSize(pin.size)}</span>
+        <button class="row-x" data-unpin="${pin.file_id}" aria-label="${esc(t("card.unpin"))}">×</button>
+      </div>`).join("")}</section>`);
+  }
+  if (saved.length) {
+    sections.push(`<section><h3>${esc(t("idle.saved"))}</h3>${saved.map((item) => `
+      <div class="saved-row" data-saved-run="${esc(item.query)}">
+        <span class="s-q">${esc(item.label)}</span>
+        <span class="s-used">${item.used || 0}</span>
+        <button class="row-x" data-saved-drop="${item.id}" aria-label="${esc(t("saved.forget"))}">×</button>
+      </div>`).join("")}</section>`);
+  }
+  if (aliases.length) {
+    sections.push(`<section><h3>${esc(t("alias.title"))}</h3>${aliases.map((item) => `
+      <div class="alias-row"><span>${esc(item.alias)}</span><span>→ ${esc(item.expand)}</span></div>`).join("")}</section>`);
+  }
+  if (!sections.length) { host.hidden = true; renderSmartCollections(); return; }
+  host.innerHTML = sections.join("");
+  host.hidden = false;
+  renderSmartCollections();
+}
+
+
+/* ------------------------------------------------------- aliases + types */
+
+function renderAliases() {
+  const host = $("alias-list");
+  if (!host) return;
+  const aliases = (state.personal && state.personal.aliases) || [];
+  host.innerHTML = aliases.length
+    ? aliases.map((item) => `
+      <div class="alias-row">
+        <span>${esc(item.alias)}</span><span class="alias-arrow">→</span>
+        <span>${esc(item.expand)}</span>
+        <button class="row-x a-x" data-alias-drop="${esc(item.alias)}"
+                aria-label="${esc(t("alias.removed", { alias: item.alias }))}">×</button>
+      </div>`).join("")
+    : `<p class="settings-note" id="alias-empty">${esc(t("alias.empty"))}</p>`;
+}
+
+function renderTypes() {
+  const host = $("types-list");
+  if (!host) return;
+  host.innerHTML = state.types.length
+    ? state.types.map((type) => `
+      <div class="type-card" data-type="${esc(type.id || "")}">
+        <input class="type-name" data-type-name value="${esc(type.name || "")}"
+               placeholder="${esc(t("types.name"))}" spellcheck="false">
+        <textarea class="type-masks" data-type-masks rows="2"
+                  placeholder="${esc(t("types.mask"))}" spellcheck="false">${esc((type.masks || []).join("\n"))}</textarea>
+        <div style="display:flex;justify-content:flex-end">
+          <button class="row-x" data-type-remove aria-label="${esc(t("types.remove"))}">×</button>
+        </div>
+      </div>`).join("")
+    : `<p class="settings-note" id="types-empty">${esc(t("types.empty"))}</p>`;
+}
+
+async function loadTypes() {
+  try {
+    const data = await api("/api/types");
+    state.types = data.types || [];
+  } catch (error) {
+    state.types = [];
+  }
+  renderTypes();
+}
+
+async function saveTypes() {
+  const rows = [];
+  for (const cardNode of document.querySelectorAll("#types-list .type-card")) {
+    const name = cardNode.querySelector("[data-type-name]")?.value.trim();
+    const masks = (cardNode.querySelector("[data-type-masks]")?.value || "")
+      .split("\n").map((line) => line.trim()).filter(Boolean);
+    const id = cardNode.dataset.type;
+    if (name && masks.length) rows.push({ id: id || undefined, name, masks });
+  }
+  try {
+    const data = await api("/api/types", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ types: rows }),
+    });
+    state.types = data.types || rows;
+    renderTypes();
+    paintCustomChips();
+  } catch (error) {
+    toast(t("toast.failed", { error: error.message }));
+  }
+}
+
+function paintCustomChips() {
+  const menu = $(".menu");
+  if (!menu) return;
+  menu.querySelectorAll("[data-kind^='custom:']").forEach((node) => node.remove());
+  for (const type of state.types) {
+    if (!type.id || !type.name) continue;
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "chip";
+    chip.dataset.kind = `custom:${type.id}`;
+    chip.textContent = type.name;
+    chip.addEventListener("click", () => {
+      state.kind = chip.dataset.kind;
+      paintKindChips();
+      runSearch();
+    });
+    menu.appendChild(chip);
+  }
+}
+
+/* ------------------------------------------------------------ dups drawer */
+
+function setDups(open) {
+  $("dups-drawer").classList.toggle("open", Boolean(open));
+  $("dups-drawer").setAttribute("aria-hidden", String(!open));
+  $("scrim").classList.toggle("show", Boolean(open) && !$("panel").classList.contains("open"));
+  updateActionButtons();
+  if (!open && state.dupStream) {
+    state.dupStream.abort();
+    state.dupStream = null;
+    $("dups-progress").hidden = true;
+  }
+  if (open) loadDuplicates(state.dupMode);
+}
+
+async function loadDuplicates(mode, force) {
+  // A mode switch must stop the old stream: it otherwise keeps writing the
+  // shared progress bar and can render stale groups over the new mode.
+  if (state.dupStream) {
+    state.dupStream.abort();
+    state.dupStream = null;
+  }
+  if (!force && state.dupCache[mode]) {
+    renderDuplicates(state.dupCache[mode]);
+    return;
+  }
+  const fill = $("dups-progress-fill");
+  const label = $("dups-progress-label");
+  $("dups-progress").hidden = false;
+  fill.style.width = "0";
+  label.textContent = t("dups.scanning", { percent: 0 });
+  const controller = new AbortController();
+  state.dupStream = controller;
+  try {
+    const response = await fetch(tokenUrl(`/api/duplicates/stream?mode=${encodeURIComponent(mode)}`), {
+      headers: { Accept: "application/x-ndjson" },
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() || "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const event = JSON.parse(line);
+        if (event.type === "progress" && event.total) {
+          fill.style.width = `${Math.round((event.done / event.total) * 100)}%`;
+          label.textContent = `${event.done}/${event.total}`;
+        } else if (event.type === "done") {
+          state.dupCache[event.mode || mode] = event.groups || [];
+          renderDuplicates(event.groups || []);
+          $("dups-progress").hidden = true;
+        } else if (event.type === "error") {
+          label.textContent = event.error;
+        }
+      }
+    }
+  } catch (error) {
+    if (!controller.signal.aborted) {
+      label.textContent = error.message;
+    }
+  } finally {
+    if (state.dupStream === controller) state.dupStream = null;
+  }
+}
+
+function renderDuplicates(groups) {
+  $("dups-body").innerHTML = groups.length
+    ? groups.map((group) => {
+      const keep = Number(group.keep) || 0;
+      const oldest = Math.min(...group.items.map((item) => Number(item.mtime) || 0));
+      const largest = Math.max(...group.items.map((item) => Number(item.size) || 0));
+      return `<div class="dup-group" data-keep="${keep}">
+          <b class="dup-count">${t("panel.copies", { n: group.items.length })}${
+            group.kind === "doc" ? ` <span class="dup-kind">${esc(t("dups.documents"))}</span>` : ""
+          }</b>
+          ${group.items.map((item) => {
+            const isKeep = item.file_id === keep;
+            // Hints are advisory only: the server's `keep` still decides what
+            // "Keep the best" selects, and nothing is deleted without confirm.
+            const hints = [];
+            if ((Number(item.mtime) || 0) === oldest) hints.push(ui("dup.older"));
+            if ((Number(item.size) || 0) === largest) hints.push(ui("dup.larger"));
+            if (isKeep) hints.push(ui("dup.keep"));
+            return `<div class="dup-item${isKeep ? " keep" : ""}">
+              <button type="button" class="dup-reveal" data-reveal="${item.file_id}"
+                      title="${esc(item.path)}">
+                <span class="dup-name">${esc(basename(item.path))}${
+                  isKeep ? ` <span class="dup-keep">${esc(t("dups.keep"))}</span>` : ""
+                }</span>
+                <span class="dup-hints">${hints.map((hint) => `<span class="dup-hint">${esc(hint)}</span>`).join("")}</span>
+                <span class="dup-full">${esc(item.path)}</span>
+              </button>
+              <input type="checkbox" class="dup-pick" value="${item.file_id}"
+                     aria-label="${esc(t("dups.select", { name: basename(item.path) }))}">
+            </div>`;
+          }).join("")}
+        </div>`;
+    }).join("")
+    : `<p class="panel-note">${esc(t("panel.noDuplicates"))}</p>`;
+  document.querySelectorAll(".dup-mode").forEach((button) => {
+    button.classList.toggle("active", button.dataset.dupMode === state.dupMode);
+  });
+}
+
+function selectedDups() {
+  return [...document.querySelectorAll("#dups-body .dup-pick:checked")]
+    .map((box) => Number(box.value));
+}
+
+/* ------------------------------------------------------------ open + delete */
+
+async function openFile(id, reveal) {
+  hideHoverPreview();
+  try {
+    // POST, not GET: a GET would be reachable as <img src="/api/open?id=1">
+    // from any page the user visits, and the response is an executable file.
+    await api(`/api/${reveal ? "reveal" : "open"}`, {
+      method: "POST",
+      body: JSON.stringify({ id: Number(id) }),
+    });
+    if (!reveal) {
+      // The most recent query log entry gains the name of what it opened.
+      const hit = state.hits.find((item) => item.file_id === id);
+      if (hit) openedInHistory(hit.name);
+    }
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+function openConfirm(text, onYes) {
+  $("confirm-text").textContent = text;
+  $("confirm").classList.add("open");
+  $("confirm-yes").onclick = async () => {
+    $("confirm").classList.remove("open");
+    await onYes();
+  };
+  $("confirm-no").onclick = () => $("confirm").classList.remove("open");
+}
+
+async function deleteIds(ids) {
+  if (!ids.length) return;
+  openConfirm(t("confirm.deleteTitle"), async () => {
+    try {
+      const result = await api("/api/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids }),
+      });
+      toast(t("toast.deleted", { n: result.deleted }));
+      state.dupCache = {};
+      for (const id of ids) state.picked.delete(id);
+      updateBulkBar();
+      await loadDuplicates(state.dupMode, true);
+      if (state.query) runSearch({ append: false });
+    } catch (error) {
+      toast(t("toast.failed", { error: error.message }));
+    }
+  });
+}
+
+/* ------------------------------------------------------------- pin + saved */
+
+async function togglePin(id, wanted) {
+  try {
+    const data = await api("/api/pin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(wanted === undefined ? { id } : { id, pinned: wanted }),
+    });
+    const hit = state.hits.find((item) => item.file_id === id);
+    if (hit) hit.pinned = data.pinned;
+    document.querySelectorAll(`[data-pin="${id}"]`).forEach((star) => {
+      star.classList.toggle("on", data.pinned);
+      star.setAttribute("aria-pressed", String(data.pinned));
+      // The hop-and-flash: a click on the star must never read as nothing.
+      star.classList.remove("pop");
+      void star.offsetWidth;
+      star.classList.add("pop");
+    });
+    // The idle screen caches the pinned rows. Dropping the cache alone leaves
+    // the old row on screen until a full reload, so repaint it from the server.
+    if ($("personal")) {
+      await loadPersonal(true);
+      paintPersonal();
+    } else {
+      state.personal = null;
+    }
+    toast(data.pinned ? t("pin.added") : t("pin.removed"));
+  } catch (error) {
+    toast(t("toast.failed", { error: error.message }));
+  }
+}
+
+async function saveSearch(query) {
+  try {
+    await api("/api/saved", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query }),
+    });
+    await loadPersonal(true);
+    paintPersonal();
+    // The bookmark hop: save must be felt, not only toasted.
+    const btn = $("save-btn");
+    btn.classList.remove("pop");
+    void btn.offsetWidth;
+    btn.classList.add("pop");
+    setTimeout(() => btn.classList.remove("pop"), 550);
+    toast(t("saved.done", { query }));
+  } catch (error) {
+    toast(t("saved.failed", { error: error.message }));
+  }
+}
+
+async function dropSaved(id) {
+  try {
+    await api("/api/saved/drop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: Number(id) }),
+    });
+    await loadPersonal(true);
+    paintPersonal();
+    toast(t("saved.forgotten"));
+  } catch (error) {
+    toast(t("toast.failed", { error: error.message }));
+  }
+}
+
+async function addAlias(alias, expand) {
+  try {
+    await api("/api/alias", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ alias, expand }),
+    });
+    $("alias-word").value = "";
+    $("alias-means").value = "";
+    await loadPersonal(true);
+    renderAliases();
+  } catch (error) {
+    toast(t("toast.failed", { error: error.message }));
+  }
+}
+
+async function dropAlias(alias) {
+  try {
+    await api("/api/alias/drop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ alias }),
+    });
+    await loadPersonal(true);
+    renderAliases();
+    toast(t("alias.removed", { alias }));
+  } catch (error) {
+    toast(t("toast.failed", { error: error.message }));
+  }
+}
+
+/* ------------------------------------------------------- annotate popover */
+
+let annotateIds = [];
+
+function openAnnotate(mode, ids) {
+  annotateIds = ids;
+  const isTag = mode === "tag";
+  $("annotate-title").textContent = isTag ? t("bulk.tag") : t("bulk.collection");
+  const chips = isTag
+    ? state.metaTags.map((tag) => `<button class="tag-chip" data-annotate-run="${esc(tag)}">#${esc(tag)}</button>`).join("")
+    : state.metaCollections.map((collection) => `
+      <button class="tag-chip" data-annotate-collection="${collection.id}">${esc(collection.name || collection.id)}</button>`).join("");
+  $("annotate-body").innerHTML = `
+    <input class="annotate-input" id="annotate-value" spellcheck="false"
+           placeholder="${esc(isTag ? t("card.tag") : t("bulk.collection"))}">
+    <div class="annotate-chips">${chips || `<p class="settings-note">${esc(t("annotate.empty"))}</p>`}</div>
+    <p class="annotate-note">${esc(t(isTag ? "annotate.tagNote" : "annotate.collectionNote"))}</p>`;
+  const input = $("annotate-value");
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") submitAnnotate(mode, input.value);
+  });
+  const popover = $("annotate");
+  popover.hidden = false;
+  const rect = document.querySelector("[data-tag-add], [data-collection-add], #bulk-tag")?.getBoundingClientRect();
+  if (rect) {
+    popover.style.left = `${Math.min(rect.left, window.innerWidth - 320)}px`;
+    popover.style.top = `${Math.min(rect.bottom + 8, window.innerHeight - 260)}px`;
+  }
+  input.focus();
+}
+
+async function submitAnnotate(mode, raw) {
+  const clean = String(raw || "").trim().replace(/"/g, "");
+  if (!clean || !annotateIds.length) return;
+  try {
+    if (mode === "tag") {
+      await api("/api/tag", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tag: clean, ids: annotateIds, on: true }),
+      });
+      for (const id of annotateIds) {
+        const hit = state.hits.find((item) => item.file_id === id);
+        if (hit) hit.tags = [...new Set([...(hit.tags || []), clean])].sort();
+      }
+      await loadMeta(true);
+      toast(t("annotate.tagged", { tag: clean, n: annotateIds.length }));
+    } else {
+      let id = Number(clean);
+      if (!Number.isFinite(id) || !state.metaCollections.some((c) => Number(c.id) === id)) {
+        const created = await api("/api/collections", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "create", name: clean }),
+        });
+        id = Number(created.id) || 0;
+      }
+      if (!id) return;
+      await api("/api/collections", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "add", id, ids: annotateIds }),
+      });
+      await loadMeta(true);
+      toast(t("annotate.added", { n: annotateIds.length }));
+    }
+    closeAnnotate();
+    if (state.query) renderResults({ hits: state.hits }, false);
+  } catch (error) {
+    toast(t("toast.failed", { error: error.message }));
+  }
+}
+
+function closeAnnotate() {
+  $("annotate").hidden = true;
+  annotateIds = [];
+}

@@ -17,7 +17,9 @@ still stored in the clear. `docs/privacy.md` says so explicitly.
 from __future__ import annotations
 
 import fnmatch
+import gc
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -208,7 +210,7 @@ def sensitive_dirs(categories: frozenset[str] | set[str] | None = None) -> froze
     )
 
 
-def _glob_predicate(pattern: str):
+def _glob_predicate(pattern: str) -> Callable[[str], bool]:
     """A plain function for the glob shapes the shipped categories use.
 
     `fnmatch.fnmatch` runs a compiled regex for every pattern of every row;
@@ -240,8 +242,17 @@ def _glob_predicate(pattern: str):
 @dataclass(frozen=True, slots=True)
 class _MatchState:
     dirs: frozenset[str]
-    files: tuple  # (predicate, original pattern, is_broad)
+    files: tuple[tuple[Callable[[str], bool], str, bool], ...]
     fragments: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _FileMatchers:
+    exact: dict[str, tuple[int, str, bool]]
+    suffixes: dict[str, tuple[tuple[int, str, str, bool], ...]]
+    prefixes: tuple[tuple[int, str, str, bool], ...]
+    substrings: tuple[tuple[int, str, str, bool], ...]
+    complex: tuple[tuple[int, Callable[[str], bool], str, bool], ...]
 
 
 @lru_cache(maxsize=32)
@@ -261,6 +272,38 @@ def _build_match_state(categories: frozenset) -> _MatchState:
     return _MatchState(dirs, files, fragments)
 
 
+@lru_cache(maxsize=32)
+def _build_file_matchers(categories: frozenset) -> _FileMatchers:
+    """Index simple filename globs so each path checks only plausible rules."""
+    state = _build_match_state(categories)
+    exact: dict[str, tuple[int, str, bool]] = {}
+    suffixes: dict[str, list[tuple[int, str, str, bool]]] = {}
+    prefixes: list[tuple[int, str, str, bool]] = []
+    substrings: list[tuple[int, str, str, bool]] = []
+    complex_patterns: list[tuple[int, Callable[[str], bool], str, bool]] = []
+    for ordinal, (predicate, pattern, broad) in enumerate(state.files):
+        stars = pattern.count("*")
+        simple = "?" not in pattern and "[" not in pattern
+        if simple and stars == 0:
+            exact[pattern] = (ordinal, pattern, broad)
+        elif simple and stars == 1 and pattern.startswith("*"):
+            suffix = pattern[1:]
+            suffixes.setdefault(suffix[-1:], []).append((ordinal, suffix, pattern, broad))
+        elif simple and stars == 1 and pattern.endswith("*"):
+            prefixes.append((ordinal, pattern[:-1], pattern, broad))
+        elif simple and stars == 2 and pattern.startswith("*") and pattern.endswith("*"):
+            substrings.append((ordinal, pattern[1:-1], pattern, broad))
+        else:
+            complex_patterns.append((ordinal, predicate, pattern, broad))
+    return _FileMatchers(
+        exact,
+        {last: tuple(items) for last, items in suffixes.items()},
+        tuple(prefixes),
+        tuple(substrings),
+        tuple(complex_patterns),
+    )
+
+
 def match_reason(
     path: str | Path, categories: frozenset[str] | set[str] | None = None
 ) -> str | None:
@@ -274,11 +317,12 @@ def match_reason(
         return None
     # The config passes a frozenset; a plain set from a programmatic caller
     # cannot be a cache key, so normalise that (rarer) case once per call.
-    state = _build_match_state(
+    active = (
         categories if isinstance(categories, frozenset)
         else DEFAULT_CATEGORIES if categories is None
         else frozenset(categories)
     )
+    state = _build_match_state(active)
 
     for part in parts[:-1]:
         if part in state.dirs:
@@ -287,11 +331,40 @@ def match_reason(
     name = parts[-1]
     dot = name.rfind(".")
     suffix = name[dot:] if dot > 0 else ""
-    for predicate, pattern, broad in state.files:
+    matchers = _build_file_matchers(active)
+    matches: list[tuple[int, str]] = []
+
+    exact = matchers.exact.get(name)
+    if exact is not None and not (exact[2] and suffix in CODE_SUFFIXES):
+        matches.append((exact[0], exact[1]))
+
+    # A dotted tail lookup handles both simple suffixes and compound ones
+    # such as *.sql.gz without trying every suffix pattern for every file.
+    start = 0
+    while True:
+        dot = name.find(".", start)
+        if dot < 0:
+            break
+        tail = name[dot:]
+        for ordinal, wanted, pattern, broad in matchers.suffixes.get(tail[-1:], ()):
+            if tail == wanted and not (broad and suffix in CODE_SUFFIXES):
+                matches.append((ordinal, pattern))
+        start = dot + 1
+
+    for ordinal, prefix, pattern, broad in matchers.prefixes:
+        if name.startswith(prefix) and not (broad and suffix in CODE_SUFFIXES):
+            matches.append((ordinal, pattern))
+    for ordinal, needle, pattern, broad in matchers.substrings:
+        if needle in name and not (broad and suffix in CODE_SUFFIXES):
+            matches.append((ordinal, pattern))
+    for ordinal, predicate, pattern, broad in matchers.complex:
         if broad and suffix in CODE_SUFFIXES:
             continue
         if predicate(name):
-            return f"filename matches '{pattern}'"
+            matches.append((ordinal, pattern))
+    if matches:
+        _ordinal, pattern = min(matches, key=lambda item: item[0])
+        return f"filename matches '{pattern}'"
 
     for fragment in state.fragments:
         if fragment in text:
@@ -339,12 +412,82 @@ def indexed_sensitive(
     return found
 
 
+# Only known derived artifacts of this exact database, including old versions
+# and interrupted writes. Never match a backup/archive or another database.
+_PURGE_SIDECAR = re.compile(
+    r"(?:\.nameidx(?:\.[0-9a-fA-F]+\.bin)?|"
+    r"\.bm25seal(?:\.tmp\d+)?|\.bm25\.[^.]+\.(?:pos\.npy|tfs\.npy|meta\.npz)|"
+    r"\.(?:v\d+\.)?vec(?:\.[^.]+\.tmp)?|\.v\d+\.hot(?:\.[^.]+\.tmp)?)$"
+)
+
+
+def _discard_purge_sidecars(db_path: Path) -> None:
+    for path in db_path.parent.glob(db_path.name + "*"):
+        if _PURGE_SIDECAR.fullmatch(path.name[len(db_path.name):]):
+            # Errors are deliberate: a locked cache may still expose private
+            # content. Never report a successful purge while it remains.
+            path.unlink(missing_ok=True)
+
+
 def purge_indexed(
-    store, categories: frozenset[str] | set[str] | None = None
+    store, categories: frozenset[str] | set[str] | None = None,
 ) -> dict:
-    """Drop sensitive files that were indexed before the filter existed."""
-    found = indexed_sensitive(store, categories=categories)
-    for item in found:
-        store.drop_file(item["file_id"])
-    store.commit()
+    """Remove sensitive rows and their derived artifacts, not original files.
+
+    Callers must reserve exclusive index access and close other Stores. This
+    is logical removal of live index artifacts, not forensic erasure of disk
+    sectors, copies or backups.
+    """
+    from . import nameindex, packed_content, vectors
+    from .store import (
+        _BM25_LOCK,
+        _FILEVEC_CACHE,
+        _FILEVEC_LOCK,
+        clear_bm25_cache,
+        clear_text_caches,
+    )
+
+    with _BM25_LOCK, packed_content.LOCK:
+        # Invalidate detached builders before we delete sidecars. No sensitive
+        # row is removed until all derived files can actually be discarded.
+        clear_bm25_cache()
+        clear_text_caches()
+        nameindex.NAME_CACHE.clear()
+        if store._checkout is not None:
+            vectors.PACKS.release(store.path, store._checkout)
+            store._checkout = None
+        vectors.PACKS.drop(store.path)
+        with _FILEVEC_LOCK:
+            _FILEVEC_CACHE.update(key=None, ids=None, bits=None)
+        store._regex_texts.clear()
+        store._regex_text_version = None
+        store._regex_text_bytes = 0
+        store._regex_text_complete = False
+        gc.collect()  # release any retired mmap views before unlink on Windows
+        _discard_purge_sidecars(store.path)
+        # Checkpoint before deleting rows, so an already-pinned WAL snapshot
+        # fails without mutating index metadata.
+        if store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+            raise OSError("index WAL is in use; close other readers before privacy purge")
+        store.conn.execute("PRAGMA secure_delete=ON")
+        store.conn.execute("BEGIN IMMEDIATE")
+        try:
+            found = indexed_sensitive(store, categories=categories)
+            for item in found:
+                store.drop_file(item["file_id"])
+            if not store.sealed:
+                # Drop deleted FTS postings, not merely tombstone them.
+                store.conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('optimize')")
+            store.commit()
+        except BaseException:
+            store.rollback()
+            raise
+        # SQLite's freelist/WAL may otherwise still contain old OCR/text/path
+        # bytes. These operations remove live logical remnants; they are not a
+        # guarantee of physical-media erasure.
+        store.conn.execute("VACUUM")
+        store.commit()
+        if store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+            raise OSError("private rows removed but WAL cleanup blocked; retry privacy purge")
+        _discard_purge_sidecars(store.path)
     return {"removed": len(found), "files": [item["path"] for item in found]}

@@ -2,12 +2,36 @@
 
 All notable changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
-[Semantic Versioning](https://semver.org/). Benchmark numbers are quoted from
-`BENCH.md`, never duplicated here.
+[Semantic Versioning](https://semver.org/). Benchmark results remain in local reports.
 
 ## [Unreleased]
 
-Nothing yet.
+- Redesigned the minimal file catalog and added real PNG thumbnails and bounded hover Quick Look.
+- Moved Kensaku comparison into settings, visible only when an installation is detected.
+- Added optional native Rust accelerators and bounded query/indexing plans.
+- Hardened server lifecycle, vault and preview handling, and reduced redundant index writes.
+
+## [1.0.2] - 2026-12-07
+
+### Added
+
+- Configurable global hotkeys for all four actions, with visible conflict errors.
+- Bounded optional Parquet row extraction when `pyarrow` is installed.
+
+### Changed
+
+- Preserve pins, tags and notes when an indexed file is renamed or moved.
+- Mark ranked facet totals as estimates when they come from a candidate sample.
+
+### Fixed
+
+- Quoted phrase searches now enforce word order across retrieval channels.
+- OFD XML is read under per-member, aggregate and member-count budgets; a bad
+  OFD or an exceeded budget does not stop indexing other files.
+- Import manifests must declare and hash `index.db`; entry names, hashes and
+  archive contents are checked before the existing index can be changed.
+- Pass `max_file_bytes` consistently to FB2, MOBI, OFD, WPS and PST extractors;
+  these readers no longer load an entire source file before applying the cap.
 
 ## [1.0.1] - 2026-12-06
 
@@ -42,7 +66,7 @@ Nothing yet.
   dependency set, enforced by a test.
 - Windows-only desktop tests carry skip markers; `finders` usage rows are
   cleared between tests so top-rank assertions are order-independent.
-- README, README.ru, `BENCH.md` and `docs/CAPTURE_PLAN.md` now point at one
+- README, README.ru and local benchmark reports now point at one
   canonical benchmark; `NIGHT_REPORT.md` is explicitly marked historical.
 - `Handler` dispatches GET and POST through `GET_ROUTES`/`POST_ROUTES` tables
   instead of two long if/elif chains; OpenAPI parity tests read those tables
@@ -83,7 +107,7 @@ Nothing yet.
 
 - `tools/bench_startup.py` measures cold/warm shell startup with isolated
   homes and keeps per-run stderr logs. Native and backend marks are recorded
-  in `BENCH.md`; the `page-ready` mark needs a normal desktop session.
+  in local benchmark reports; the `page-ready` mark needs a normal desktop session.
 - Rust startup marks (`init-enter`, `backend-spawned`, `backend-listening`,
   `page-ready`) and a `backend.pid` file for safe per-run cleanup.
 
@@ -93,6 +117,7 @@ Nothing yet.
   OCR in 66 languages, pywebview launcher with a global hotkey, MCP over stdio
   and HTTP, and encrypted "paranoid mode".
 
-[Unreleased]: https://github.com/stillerDev/autofind/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/stillerDev/autofind/compare/v1.0.2...HEAD
+[1.0.2]: https://github.com/stillerDev/autofind/releases/tag/v1.0.2
 [1.0.1]: https://github.com/stillerDev/autofind/releases/tag/v1.0.1
 [1.0.0]: https://github.com/stillerDev/autofind/releases/tag/v1.0.0

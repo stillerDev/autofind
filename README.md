@@ -23,6 +23,13 @@ One index, one loopback HTTP server (`127.0.0.1:8765`) and two interfaces:
   Quick Look, tags, notes, collections, a duplicates report, screen memory, a
   wallpaper editor and a seven-tab side panel.
 
+
+### Latest changes
+
+- Dark compact file catalog with responsive thumbnail cards and hover Quick Look. PNG previews preserve transparency; unsupported or protected files show metadata instead of exposing content.
+- Optional [Kensaku comparison](docs/compare-mode.md) is in Settings and appears only when a local installation is detected.
+- Native Rust search and hashing accelerators, bounded indexing, transactional cache generations, profile-owned server lifecycle and reduced redundant index writes. Experimental performance profiles remain opt-in.
+
 | Area | State | What is inside |
 |---|---|---|
 | Text documents | works | PDF, DOCX, PPTX, XLSX, EPUB, ODT/ODS/ODP, RTF, TXT/MD, FB2, source code: built-in extractors with zip-bomb and XML budgets. PyMuPDF and python-docx are optional and improve PDF and DOCX |

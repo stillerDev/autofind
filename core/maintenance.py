@@ -368,10 +368,11 @@ def cleanup_stale_artifacts(home: Path) -> list[str]:
             pid = int(suffix.split("-", 1)[0])
         except (IndexError, ValueError):
             pid = None
-        if pid is not None and live_pids is None:
-            live_pids = _current_pids()
-        if pid is not None and pid in live_pids:
-            continue  # some process may still be writing here
+        if pid is not None:
+            if live_pids is None:
+                live_pids = _current_pids()
+            if pid in live_pids:
+                continue  # some process may still be writing here
         try:
             if now - stage.stat().st_mtime < config.keep_temp_max_age:
                 continue
@@ -443,8 +444,9 @@ def apply_reset(home: Path, remove_packs: bool = False) -> tuple[int, int]:
 
 
 def _size(value: int) -> str:
+    size: int | float = value
     for unit in ("B", "KB", "MB", "GB"):
-        if value < 1024 or unit == "GB":
-            return f"{value:.1f} {unit}" if unit != "B" else f"{value} {unit}"
-        value /= 1024
-    return f"{value} B"
+        if size < 1024 or unit == "GB":
+            return f"{size:.1f} {unit}" if unit != "B" else f"{size} {unit}"
+        size /= 1024
+    return f"{size} B"

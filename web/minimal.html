@@ -59,6 +59,8 @@
                 data-i18n="minimal.menu.launcherScreen">Лаунчер</button>
         <button type="button" role="menuitem" data-action="settings"
                 data-i18n="minimal.menu.quick">Быстрые настройки</button>
+        <button type="button" role="menuitemcheckbox" id="menu-compare" data-action="compare"
+                aria-checked="false" disabled hidden data-i18n="compare.toggle">Compare with Kensaku</button>
         <button type="button" role="menuitem" data-action="classic"
                 data-i18n="minimal.menu.classic">Классический вид</button>
       </div>
@@ -118,12 +120,35 @@
     <div class="window-controls" role="toolbar" aria-label="Window">
       <button type="button" id="win-hide" class="icon-btn" aria-label="Minimize"
               title="Minimize">−</button>
-      <button type="button" id="win-quit" class="icon-btn" aria-label="Quit"
-              title="Quit">×</button>
+      <button type="button" id="win-quit" class="icon-btn" aria-label="Hide the window"
+              title="Hide the window" data-close-action="hide" data-i18n-title="win.hide"
+              data-i18n-aria="win.hide">×</button>
     </div>
   </header>
 
   <main class="content" id="content">
+    <section class="compare-panel" id="compare-panel" aria-labelledby="compare-heading" hidden>
+      <header class="compare-heading">
+        <h1 id="compare-heading" data-i18n="compare.title">Side-by-side search</h1>
+        <p data-i18n="compare.note">Both searches start together.</p>
+      </header>
+      <div class="compare-grid">
+        <section class="compare-pane" id="compare-kensaku" aria-labelledby="compare-kensaku-title" aria-busy="false">
+          <div class="compare-pane-head">
+            <h2 id="compare-kensaku-title" data-i18n="compare.kensaku">Kensaku</h2>
+            <span class="compare-count" id="compare-kensaku-count"></span>
+          </div>
+          <div class="compare-results" id="compare-kensaku-results" aria-live="polite"></div>
+        </section>
+        <section class="compare-pane" id="compare-autofind" aria-labelledby="compare-autofind-title" aria-busy="false">
+          <div class="compare-pane-head">
+            <h2 id="compare-autofind-title" data-i18n="compare.autofind">AutoFind</h2>
+            <span class="compare-count" id="compare-autofind-count"></span>
+          </div>
+          <div class="compare-results" id="compare-autofind-results" aria-live="polite"></div>
+        </section>
+      </div>
+    </section>
     <div class="section-head">
       <span id="section-title" data-i18n="minimal.recent">Недавние</span>
       <span class="count" id="count"></span>
@@ -268,6 +293,14 @@
       <div class="set-page" data-set-content="general">
         <h1 data-i18n="minimal.side.general">Общие</h1>
         <p class="lead" data-i18n="minimal.lead.general">Внешний вид, вызов и поведение при запуске.</p>
+        <section class="set-section" id="compare-settings" hidden>
+          <button id="compare-toggle" class="set-row compare-setting-row" type="button" aria-pressed="false"
+                  disabled data-i18n-title="compare.disabled.failed">
+            <span><span data-i18n="compare.toggle">Compare with Kensaku</span><small data-i18n="compare.toggleTitle">Compare search results and response times with Kensaku.</small></span>
+            <span class="compare-setting-indicator" aria-hidden="true"></span>
+          </button>
+        <p class="compare-hint" id="compare-hint" role="status" aria-live="polite" hidden></p>
+        </section>
         <div class="group-head">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.5"></rect><rect x="13" y="4" width="7" height="7" rx="1.5"></rect><rect x="4" y="13" width="7" height="7" rx="1.5"></rect><rect x="13" y="13" width="7" height="7" rx="1.5"></rect></svg><span data-i18n="minimal.group.appearance">Внешний вид</span>
         </div>
@@ -629,7 +662,7 @@
   </div>
 </section>
 
-<div class="hover-preview" id="hover-preview" hidden></div>
+<div class="hover-preview" id="hover-preview" role="tooltip" hidden></div>
 
 <script src="/i18n.js"></script>
 <script src="/minimal.js"></script>

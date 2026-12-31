@@ -20,9 +20,9 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any, cast
 
 from . import DEFAULT_PORT, applock
-from . import vault as _vault_mod
 from .config import mark_onboarding_done, onboarding_done
 from .hotkeys import read_hotkeys as _read_hotkeys
 
@@ -286,7 +286,7 @@ def center_window(hwnd: int, width: int, height: int) -> None:
 
 def window_geometry(window) -> dict:
     """Read back size and position, ignoring anything the GUI refuses to say."""
-    out: dict = {}
+    out: dict[str, int | bool] = {}
     for key in ("width", "height", "x", "y"):
         try:
             out[key] = int(getattr(window, key))
@@ -423,8 +423,7 @@ class _WindowApi:
         self._app = app
 
     def hide(self) -> bool:
-        self._app.hide()
-        return True
+        return self._app.hide()
 
     def quit(self) -> bool:
         self._app.quit()
@@ -464,8 +463,8 @@ class _App:
         self.debug = debug
         self.borderless = borderless
         self.window = None
-        self.tray = None
-        self.listener = None
+        self.tray: Any = None
+        self.listener: Any = None
         self.quitting = False
         self.hidden = start_hidden
         # A hidden first launch (login entry) is not a welcome screen: nobody is
@@ -551,14 +550,20 @@ class _App:
         threading.Thread(target=polish, name="autofind-polish", daemon=True).start()
 
     def _on_closing(self) -> bool:
-        # Closing the window means "get out of my way", not "stop searching":
-        # the index and the server stay warm, which is the whole point of a
-        # launcher. Quitting is an explicit action in the tray menu.
+        # Launcher mode keeps search available from the tray. Quitting is an
+        # explicit tray action; Window mode sends a separate quit request.
         if self.quitting:
             return True
-        # But if neither the tray nor the hotkey came up, hiding would leave a
-        # process with no way back in. Then closing really closes.
-        if self.tray is None and self.listener is None:
+        # A requested tray is part of the user's close behavior. Retry its
+        # startup once; if the shell still cannot create it, keep the window
+        # open and explain why instead of silently exiting.
+        if self.want_tray and self.tray is None:
+            self.start_tray()
+        if self.want_tray and self.tray is None:
+            self._show_tray_unavailable()
+            return False
+        # Without a requested tray, a running hotkey is the only return path.
+        if not self.want_tray and self.listener is None:
             return True
         self.hide()
         return False
@@ -588,13 +593,32 @@ class _App:
             pass
         self.hidden = False
 
-    def hide(self) -> None:
+    def hide(self) -> bool:
         if self.window is None:
-            return
+            return False
+        if self.want_tray and self.tray is None:
+            self.start_tray()
+        if (self.want_tray and self.tray is None) or (not self.want_tray and self.listener is None):
+            self._show_tray_unavailable()
+            return False
         try:
             self.window.hide()
             self.hidden = True
             self._trim_memory()
+            return True
+        except Exception:
+            return False
+
+    def _show_tray_unavailable(self) -> None:
+        if self.window is None:
+            return
+        message = (
+            "Не удалось создать значок в трее. AutoFind оставлен открытым."
+            if _ui_language() == "ru"
+            else "AutoFind could not create its tray icon, so the window stayed open."
+        )
+        try:
+            self.window.evaluate_js(f"alert({json.dumps(message, ensure_ascii=False)})")
         except Exception:
             pass
 
@@ -710,7 +734,7 @@ class _App:
         self.quitting = True
         # A borderless window's size is the work area, not a preference: saving
         # it would make the next `--windowed` run open edge to edge.
-        geometry = (
+        geometry: dict[str, int | bool] = (
             window_geometry(self.window)
             if self.window is not None and not self.borderless else {}
         )
@@ -802,6 +826,7 @@ def run_app(
     import webview
 
     from .api import Handler, prewarm, start_server
+    from .server_lifetime import ManagedHTTPServer, ProfileRelease
 
     if hotkey is _HOTKEY_UNSET:
         # The show/hide chord is a user preference (hotkeys.json:focus), not a
@@ -822,22 +847,30 @@ def run_app(
         print(f"{APP_TITLE} is already running", file=sys.stderr)
         return 0
 
-    set_app_user_model_id()
+    lease = ProfileRelease(lambda: release_instance_lock(lock))
     app = None
     window = None
     server = None
     try:
+        set_app_user_model_id()
         server, url = start_server(db_path, config, port=port)
+        cast(ManagedHTTPServer, server).lifetime.adopt(lease)
         threading.Thread(
             target=server.serve_forever, name="autofind-http", daemon=True
         ).start()
         prewarm(db_path, config)
-        write_port(config.home, server.server_address[1])
+        if db_path.resolve() == config.db_path.resolve():
+            write_port(config.home, server.server_address[1])
+        else:
+            try:
+                (config.home / PORT_FILE).unlink(missing_ok=True)
+            except OSError:
+                pass
 
-        app = _App(url, config.home, tray=tray or start_hidden, hotkey=hotkey,
+        app = _App(url, config.home, tray=tray or start_hidden, hotkey=cast(str | None, hotkey),
                    start_hidden=start_hidden, debug=debug, borderless=borderless)
         window = app.build()
-        Handler.focus_hook = app.show
+        Handler.focus_hook = cast(Any, app.show)
         if tray or start_hidden:
             app.start_tray()
         app.start_hotkey()
@@ -866,24 +899,11 @@ def run_app(
             geometry = window_geometry(window)
             if geometry:
                 save_geometry(config.home, geometry)
-        if server is not None:
-            try:
-                server.shutdown()
-                server.server_close()
-            except Exception:
-                pass
-        # The MCP handler holds a read-only Store for the whole session. On
-        # Windows that handle blocks deleting or replacing the index, so the
-        # window must let go of it on the way out.
         try:
-            from .api import STATE
-
-            if STATE.mcp is not None:
-                STATE.mcp.close()
-                STATE.mcp = None
-        except Exception:
-            pass
-        release_instance_lock(lock)
+            if server is not None:
+                server.server_close()
+        finally:
+            lease.release_if_unclaimed()
     return 0
 
 
@@ -893,10 +913,6 @@ def open_app(**kwargs) -> int:
     from .config import IndexConfig
 
     config = kwargs.pop("config", None) or IndexConfig()
-    try:
-        _vault_mod.try_autoload(config.home)
-    except _vault_mod.VaultError:
-        pass  # not sealed, or the key is gone - search surfaces it on demand
     config.ensure_home()
     db_path = kwargs.pop("db_path", None) or config.db_path
 

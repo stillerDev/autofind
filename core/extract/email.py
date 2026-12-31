@@ -12,8 +12,9 @@ import email.policy
 import html
 import mailbox
 import re
-from email.message import Message
+from email.message import EmailMessage, Message
 from pathlib import Path
+from typing import cast
 
 MAX_MESSAGES = 200
 MAX_BODY_BYTES = 500_000
@@ -68,7 +69,7 @@ def _body(message: Message, budget: int) -> str:
         if disposition == "attachment":
             name = part.get_filename() or ""
             if Path(name).suffix.lower() in {".txt", ".md", ".csv", ".log"}:
-                payload = part.get_payload(decode=True) or b""
+                payload = cast(bytes, part.get_payload(decode=True) or b"")
                 try:
                     parts.append(payload[:budget].decode("utf-8", "replace"))
                 except Exception:
@@ -80,10 +81,10 @@ def _body(message: Message, budget: int) -> str:
         raw = part.get_payload(decode=True)
         if raw:
             charset = part.get_content_charset()
-            content = _decode_bytes(raw, charset)
+            content = _decode_bytes(cast(bytes, raw), charset)
         else:
             try:
-                content = part.get_content()
+                content = cast(EmailMessage, part).get_content()
             except (KeyError, LookupError, UnicodeDecodeError, AttributeError):
                 continue
         if not isinstance(content, str):

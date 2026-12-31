@@ -23,7 +23,7 @@ from .config import IndexConfig
 try:  # Pillow >= 9.1
     RESAMPLE = Image.Resampling.LANCZOS
 except AttributeError:  # pragma: no cover - old Pillow
-    RESAMPLE = Image.LANCZOS
+    RESAMPLE = vars(Image)["LANCZOS"]
 
 # One source of truth for the default: IndexConfig.thumb_size. Callers that
 # have a config instance pass it explicitly (the indexer does); this constant
@@ -171,5 +171,5 @@ def _edge_grid(image: Image.Image, cells: int = 4) -> np.ndarray:
         for col in range(cells):
             block = magnitude[row * cell:(row + 1) * cell, col * cell:(col + 1) * cell]
             density[row, col] = block.mean()
-    density /= max(density.max(), 1e-6)
+    density /= max(float(np.max(density)), 1e-6)
     return density.reshape(-1)

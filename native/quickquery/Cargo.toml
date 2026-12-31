@@ -1,0 +1,13 @@
+[package]
+name = "autofind-query"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde_json = "1.0.157"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+panic = "abort"

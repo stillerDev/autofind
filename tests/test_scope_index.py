@@ -1,0 +1,171 @@
+"""Opt-in scope acceleration: exact path predicates and lexical top-k."""
+
+from pathlib import Path
+from unittest.mock import patch
+
+from core import nameindex
+from core.bm25 import InRamBM25
+from core.embed import HashingEmbedder
+from core.search import build_match_query, hybrid_search, scoped_file_ids, search_page
+from core.store import Store
+
+
+def test_sorted_positions_equivalent_and_bounded(monkeypatch):
+    paths = [
+        r"C:\Docs\Ä.txt",
+        "C:/Docs/a.txt",
+        r"C:\DocsOld\a.txt",
+        r"C:\документы\ёж.txt",
+        r"C:\Docs",
+        "relative/file.txt",
+        "相対/資料.txt",
+        "C:/Docs/a.txt",
+    ]
+    paths += [rf"C:\folder{i % 9}\file{i}.txt" for i in range(600)]
+    rows = [
+        {"id": i, "path": path, "name": path.split("/")[-1], "char_mask": 0, "kind": "text", "size": 1, "mtime": 1}
+        for i, path in enumerate(paths, 1)
+    ]
+    index = nameindex.NameIndex.from_rows(rows)
+    cases = [
+        [],
+        [""],
+        ["c:"],
+        [r"c:\docs"],
+        ["c:/docs"],
+        [r"c:\docs\ä.txt"],
+        [r"c:\документы"],
+        ["相対"],
+        ["relative"],
+        ["docs"],
+        ["missing"],
+        [r"c:\folder1", r"c:\folder1\file1.txt", r"c:\folder2"],
+        [r"c:\folder1"] * 1000,
+    ]
+    for case in cases:
+        monkeypatch.setenv("AUTOFIND_SCOPE_INDEX", "0")
+        expected = index.scope_positions(case).tolist()
+        monkeypatch.setenv("AUTOFIND_SCOPE_INDEX", "1")
+        assert index.scope_positions(case).tolist() == expected
+    assert index._scope_order.nbytes == len(paths) * 4
+    monkeypatch.setattr(nameindex, "SCOPE_ORDER_BUILD_BUDGET", 0)
+    assert index._ordered_scope_positions([r"c:\docs"]) is None
+    assert index.scope_positions([r"c:\docs"]).tolist() == [0, 4]
+
+
+def test_generation_after_rename_update_delete(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOFIND_SCOPE_INDEX", "1")
+    e = HashingEmbedder()
+    db = tmp_path / "index.db"
+    old = str(tmp_path / "old" / "old.txt")
+    new = str(tmp_path / "new" / "new.txt")
+    with Store(db, e.name, e.dim) as writer:
+        fid = writer.upsert_file(old, 10, 1, "same", "text")
+        for i in range(520):
+            writer.upsert_file(str(tmp_path / "other" / f"{i}.txt"), 10, 1, str(i), "text")
+        writer.commit()
+        with Store(db, e.name, e.dim, readonly=True) as reader:
+            assert scoped_file_ids(reader, [str(Path(old).parent).upper() + "\\"]) == {fid}
+            old_index = nameindex.load(reader)
+            assert old_index._scope_order is not None
+            assert writer.relocate_stale("same", new) == fid
+            writer.commit()
+            assert scoped_file_ids(reader, [str(Path(old).parent)]) == set()
+            assert scoped_file_ids(reader, [str(Path(new).parent)]) == {fid}
+            assert nameindex.load(reader) is not old_index
+            writer.upsert_file(new, 23, 1, "changed", "text")
+            writer.commit()
+            assert scoped_file_ids(reader, [new]) == {fid}
+            writer.drop_file(fid)
+            writer.commit()
+            assert scoped_file_ids(reader, [new]) == set()
+    nameindex.NAME_CACHE.clear()
+
+
+def test_ram_scoped_top_k_matches_all_score_oracle():
+    rows = [
+        (i, "invoice " * (1 + i % 9) + "project " + ("filler " * (i % 6))) for i in range(1, 1001)
+    ]
+    index = InRamBM25.build(rows)
+    allowed = [*list(range(901, 1001)), 3, 4, 5]
+    for query in ("invoice", "project", "invoice project", "invo"):
+        all_scores = index.search(query, len(rows))
+        oracle = sorted((r for r in all_scores if r[0] in allowed), key=lambda r: (-r[1], r[0]))[
+            :20
+        ]
+        assert index.search(query, 20, allowed_chunks=allowed) == oracle
+    assert index.search("invoice", 20, allowed_chunks=[]) == []
+
+
+def test_fts_scope_topk_and_full_hybrid_parity_with_exhaustive(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOFIND_SCOPE_INDEX", "1")
+    e = HashingEmbedder()
+    with Store(tmp_path / "index.db", e.name, e.dim, ram_bm25=False) as store:
+        outside = tmp_path / "outside"
+        inside = tmp_path / "inside"
+        deeper = inside / "deeper"
+        wanted = set()
+        for i in range(620):
+            directory = outside if i < 600 else deeper if i < 610 else inside
+            fid = store.upsert_file(str(directory / f"doc{i}.txt"), 20, 1, str(i), "text")
+            # Strong outside matches crowd the global pool. Two chunks per file.
+            store.replace_chunks(
+                fid, ["invoice " * (10 if i < 600 else 1), "invoice project"], None
+            )
+            if i >= 600:
+                wanted.add(fid)
+        store.commit()
+        match = build_match_query("invoice")
+        assert match
+        scope = scoped_file_ids(store, [str(inside)])
+        assert scope == wanted
+        allowed = set(store.scoped_chunk_ids(scope))
+        all_rows = store.bm25(match, 2000)
+        oracle = sorted((r for r in all_rows if r[0] in allowed), key=lambda r: (r[1], r[0]))[:20]
+        assert store.bm25_scoped(match, 20, scope) == oracle
+        query = f'invoice in:"{inside}" in:"{deeper}"'
+        page = search_page(store, e, query, limit=20, group=False)
+        assert page.total == 10 and page.facets == {"text": 10}
+        assert all(Path(h.path).parent == deeper for h in page.hits)
+        assert all("bm25" in h.channels for h in page.hits)
+        lexical = hybrid_search(store, e, query, channels=("bm25",), limit=20)
+        exhaustive = hybrid_search(
+            store, e, query + " mode:exhaustive", channels=("bm25",), limit=20
+        )
+        assert {h.file_id for h in lexical} == {h.file_id for h in exhaustive}
+        assert (
+            search_page(store, e, f'invoice in:"{inside}" in:"{outside}"', group=False).total == 0
+        )
+    nameindex.NAME_CACHE.clear()
+
+
+def test_sealed_without_key_does_not_read_or_publish_name_sidecar(tmp_path, monkeypatch):
+    from core import vault
+
+    monkeypatch.setenv("AUTOFIND_SCOPE_INDEX", "1")
+    db = tmp_path / "index.db"
+    e = HashingEmbedder()
+    filename = str(tmp_path / "doc.txt")
+    try:
+        vault.install(None)
+        with Store(db, e.name, e.dim) as store:
+            fid = store.upsert_file(filename, 10, 1, "digest", "text")
+            store.replace_chunks(fid, ["secret document"], None)
+            store.commit()
+            assert scoped_file_ids(store, [filename]) == {fid}
+            assert list(tmp_path.glob("index.db.nameidx*"))
+            nameindex.NAME_CACHE.clear()
+            vault.install(vault.Vault(b"v" * 32))
+            store.seal_index()
+            assert not list(tmp_path.glob("index.db.nameidx*"))
+        vault.install(None)
+        with Store(db, e.name, e.dim, readonly=True) as reader:
+            assert reader.sealed
+            with patch.object(
+                nameindex, "_load_sidecar", side_effect=AssertionError("sealed sidecar read")
+            ):
+                assert scoped_file_ids(reader, [filename]) == {fid}
+            assert not list(tmp_path.glob("index.db.nameidx*"))
+    finally:
+        nameindex.NAME_CACHE.clear()
+        vault.install(None)

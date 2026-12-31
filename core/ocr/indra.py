@@ -42,8 +42,14 @@ import threading
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    from PIL import Image
+
+    from .engine import OcrResult
 
 # ----------------------------------------------------------------------- pack
 
@@ -345,12 +351,12 @@ def _label_components(mask: np.ndarray) -> tuple[np.ndarray, int]:
     height, width = mask.shape
     for start_row in range(height):
         row = mask[start_row]
-        for start_col in np.flatnonzero(row):
-            start_col = int(start_col)
+        for column in np.flatnonzero(row):
+            start_col = int(column)
             if labels[start_row, start_col]:
                 continue
             count += 1
-            stack = [(start_row, start_col)]
+            stack: list[tuple[int, int]] = [(start_row, start_col)]
             labels[start_row, start_col] = count
             while stack:
                 r, c = stack.pop()
@@ -1244,11 +1250,10 @@ class IndraEngine:
     def available(self) -> bool:
         return pack_present()
 
-    def recognize(self, image) -> object:
+    def recognize(self, image: Image.Image) -> OcrResult:
         from .engine import OcrResult
 
         page = gray_from_image(image)
         text = _core().read(page)
         lines = [line for line in text.splitlines() if line.strip()]
         return OcrResult(text=text, engine=self.name, confidence=0.0, lines=lines)
-

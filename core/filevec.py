@@ -105,6 +105,9 @@ def lut_scores(bits: np.ndarray, query: np.ndarray) -> np.ndarray:
     signs = (((patterns[:, None] >> (7 - np.arange(8))) & 1).astype(np.float32) * 2.0) - 1.0
     tables = (signs @ padded.reshape(cols, 8).T).T  # (cols, 256)
     scores = np.zeros(rows, dtype=np.float32)
-    for b in range(cols):
+    # A byte whose eight query dimensions are zero adds exactly zero.
+    # Skip its gather; ascending active-byte order preserves accumulation.
+    active = np.flatnonzero(np.any(padded.reshape(cols, 8) != 0, axis=1))
+    for b in (range(cols) if len(active) == cols else active):
         scores += tables[b][bits[:, b]]
     return scores

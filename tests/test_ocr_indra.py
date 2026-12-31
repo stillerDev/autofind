@@ -12,9 +12,11 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
@@ -101,6 +103,20 @@ class DecodeLinesTests(unittest.TestCase):
 
     def test_out_of_bounds_returns_nothing(self):
         self.assertEqual(decode_lines(np.zeros((3, 2, 6), dtype=np.float32), 2, 6), [])
+
+
+class ConnectedComponentTests(unittest.TestCase):
+    def test_python_fallback_labels_four_connected_components(self):
+        mask = np.array(
+            [[1, 1, 0, 0], [0, 1, 0, 1], [0, 0, 0, 1]], dtype=bool
+        )
+        with patch.dict(sys.modules, {"cv2": None}):
+            labels, count = indra._label_components(mask)
+        self.assertEqual(count, 2)
+        np.testing.assert_array_equal(
+            labels,
+            np.array([[1, 1, 0, 0], [0, 1, 0, 2], [0, 0, 0, 2]], dtype=np.int32),
+        )
 
 
 class CropTests(unittest.TestCase):
@@ -488,4 +504,3 @@ class EngineTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

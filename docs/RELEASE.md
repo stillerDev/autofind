@@ -66,8 +66,8 @@ for path in root.rglob('*.WebView2'):
 PY
 ```
 
-Релиз v1.0.0 выкладывался с таким профилем внутри; v1.0.1 уже собирается
-без него. В нём лежал
+Релиз v1.0.0 выкладывался с таким профилем внутри. Текущий release candidate
+нужно проверить отдельно перед выкладкой. В профиле лежал
 `Local Storage/leveldb` с ключом `autofind.minimal.onboarded = 1`, поэтому
 первый запуск у пользователя сразу пропускал экран настройки. Проверка перед
 выкладкой — ни одного `*.WebView2/` в архиве и ни одного `Local Storage`:
@@ -79,7 +79,7 @@ z = zipfile.ZipFile(sys.argv[1])
 bad = [n for n in z.namelist() if '.WebView2/' in n or 'Local Storage' in n]
 assert not bad, bad[:5]
 PY
-dist/AutoFind-v1.0.1-win64.zip
+dist/AutoFind-v<version>-win64.zip
 ```
 
 ## 4. Что делает клиент

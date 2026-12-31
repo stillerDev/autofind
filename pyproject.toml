@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=68", "setuptools-rust>=1.12,<2"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -52,7 +52,7 @@ all = [
 ]
 
 [project.scripts]
-autofind = "core.cli:main"
+autofind = "core.server_cli:main"
 
 [tool.setuptools]
 packages = ["core", "core.extract", "core.embed", "core.ocr"]
@@ -64,7 +64,7 @@ version = {attr = "core.__version__.__version__"}
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-extend-exclude = ["build", "dist", "node_modules", "models", "web"]
+extend-exclude = ["build", "dist", "node_modules", "models", "web", "work", ".qa-*"]
 
 [tool.ruff.lint]
 # A deliberately narrow set: correctness (E,F), import hygiene (I), modern
@@ -92,18 +92,14 @@ files = ["core"]
 ignore_missing_imports = true
 warn_unused_ignores = false
 warn_redundant_casts = true
-# 172 errors in 26 legacy modules as of 2026-12-04. Every module below is a
-# ratchet tooth: it may leave this list once clean, and nothing may join it.
+# 6 legacy modules remain as of 2026-12-18 (172 errors across 26 modules in
+# the 2026-12-04 baseline). Each is removed once clean; none may be added.
 # New code is checked from the first line.
 [[tool.mypy.overrides]]
 module = [
-  "core.mcp", "core.nameindex", "core.indexer", "core.ocr.engine",
-  "core.query", "core.scanner", "core.cli", "core.vectors", "core.search",
-  "core.bm25", "core.app", "core.extract.email", "core.embed.static",
-  "core.migrate", "core.extract.pdf", "core.maintenance", "core.images",
-  "core.extract.office", "core.embed", "core.doctor", "core.watch",
-  "core.shortcut", "core.personal", "core.ocr.indra", "core.extract.dates",
-  "core.extract.archive",
+  "core.mcp", "core.nameindex", "core.indexer",
+  "core.embed.static",
+  "core.shortcut",
 ]
 ignore_errors = true
 
@@ -118,3 +114,8 @@ skip_covered = true
 # Measured on the Windows suite: 67% branch coverage. Leave headroom for the optional OCR
 # and desktop paths that CI cannot exercise, but fail on a real regression.
 fail_under = 65
+
+[[tool.setuptools-rust.ext-modules]]
+target = "afmask"
+path = "native/afmask/Cargo.toml"
+binding = "PyO3"

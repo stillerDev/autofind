@@ -20,10 +20,10 @@ const SECONDS_PER_WEEK = 7 * SECONDS_PER_DAY;     // older files show a date ins
 const BYTES_PER_KB = 1024;          // extraction and display share this unit
 const BYTES_PER_MB = BYTES_PER_KB * 1024; // derived from the KB unit
 const PREVIEW_CHARS = 1400;         // enough text to find the matched line in details
-const HOVER_PREVIEW_CHARS = 500;    // hover stays cheap; details show the rest
+const HOVER_PREVIEW_CHARS = 1600;   // bounded, readable document excerpt
 const HOVER_OCR_CHARS = 300;        // OCR boxes make text denser than plain files
-const HOVER_TEXT_CHARS = 600;       // twice the OCR window for plain text
-const HOVER_DELAY_MS = 380;         // skip cards the pointer only crosses
+const HOVER_TEXT_CHARS = 1500;      // more context without rendering whole files
+const HOVER_DELAY_MS = 230;         // skip cards the pointer only crosses
 const SEARCH_DEBOUNCE_MS = 140;     // typing settles before a request goes out
 const FRESHNESS_POLL_MS = 30000;    // file timestamps change far slower than this
 const PURGE_CONFIRM_MS = 4000;      // long enough to notice the destructive confirm
@@ -41,9 +41,14 @@ const state = {
   pending: false,
   hoverTimer: 0,
   hoverId: 0,
+  hoverSeq: 0,
+  hoverAbort: null,
   detailsSeq: 0,
   filter: "",   // "" = all, or docs / image / screenshot
-  order: "desc", // date direction for the recents feed and search sort
+  order: "desc", // date direction for recents
+  searchSort: "best", // relevance by default, date sort only when selected
+  compareAvailable: false,
+  compareActive: false,
 };
 
 // Borderless native shell controls. The bridge is injected by shell-app;
@@ -52,7 +57,10 @@ function shellAction(action) {
   try { window.pywebview?.api?.[action]?.(); } catch (error) { /* not in a shell */ }
 }
 $("win-hide")?.addEventListener("click", () => shellAction("hide"));
-$("win-quit")?.addEventListener("click", () => shellAction("quit"));
+$("win-quit")?.addEventListener("click", () => {
+  const action = $("win-quit").dataset.closeAction || "hide";
+  shellAction(action);
+});
 
 // While the settings pane is open (or under the pointer) the result grid must
 // stay still: no requests, no repaint, no wheel scrolling through it.
@@ -126,18 +134,61 @@ function highlight(text, query, minLength = 3) {
   ).join("");
 }
 
+// A small, original icon family. Never use indexed content as SVG markup.
+const TILE_GLYPHS = Object.freeze({
+  image: '<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9" r="1.5"/><path d="m3 16 5-5 4 4 3-3 6 6"/>',
+  code: '<path d="m8 6-5 6 5 6m8-12 5 6-5 6m-2-15-4 18"/>',
+  archive: '<rect x="4" y="5" width="16" height="15" rx="3"/><path d="M4 10h16m-8-5v5m-2 2h4v3h-4z"/>',
+  audio: '<path d="M3 11v2m4-6v10m5-15v20m5-16v12m4-7v2"/>',
+  video: '<rect x="3" y="5" width="18" height="14" rx="3"/><path d="m10 9 5 3-5 3z"/>',
+  document: '<path d="M6 3h8l4 4v14H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM14 3v5h5M8 12h8M8 16h6"/>',
+  file: '<path d="M6 3h8l4 4v14H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM14 3v5h5"/>',
+});
+function tileKind(item) {
+  const ext = String(item.ext || extension(item.name)).toLowerCase().replace(/^\./, "");
+  if (item.kind === "image" || /^(jpe?g|png|gif|webp|bmp|tiff?|svg|heic|avif)$/.test(ext)) return "image";
+  if (item.kind === "code" || /^(js|ts|jsx|tsx|py|rs|go|c|cpp|h|cs|java|html|css|json|yaml|yml|sh)$/.test(ext)) return "code";
+  if (/^(zip|rar|7z|tar|gz|bz2|xz)$/.test(ext)) return "archive";
+  if (/^(mp3|wav|flac|ogg|m4a|aac)$/.test(ext)) return "audio";
+  if (/^(mp4|mov|avi|mkv|webm|m4v)$/.test(ext)) return "video";
+  if (/^(pdf|txt|md|docx?|pptx?|xlsx?|csv|rtf|odt|epub)$/.test(ext)) return "document";
+  return "file";
+}
+function tileGlyph(kind, className) {
+  return `<svg class="${className}" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+    stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"
+    focusable="false">${TILE_GLYPHS[kind]}</svg>`;
+}
+
 function cardMarkup(item, index) {
   const id = Number(item.file_id || 0);
   const ext = esc(item.ext || extension(item.name));
   const when = ago(item.seen_at || item.mtime);
-  // Cards stay flat like the reference: the only colour in the grid is text.
-  // Images get their preview in the details panel, not in the tile itself.
-  return `<div class="card" role="option" tabindex="0" aria-selected="false"
-      data-index="${index}" data-id="${id}" title="${esc(item.path)}">
-    <div class="thumb"><span class="ext">${ext}</span></div>
+  const kind = tileKind(item);
+  // Only serve same-origin, authenticated image previews. Native PNG decoding
+  // is bounded server-side and preserves transparency where available.
+  // Never construct a URL from a raw filesystem path.
+  const png = String(item.ext || extension(item.name)).toLowerCase().replace(/^\./, "") === "png";
+  const thumb = !document.body.classList.contains("detailed") && kind === "image" && Number.isSafeInteger(id) && id > 0
+    ? `/api/thumb?id=${id}&t=${encodeURIComponent(afToken())}${png ? "&native=1" : ""}` : "";
+  return `<div class="card tile-kind-${kind}" role="option" tabindex="0" aria-selected="false"
+      aria-label="${esc(item.name)}" data-index="${index}" data-id="${id}" title="${esc(item.path)}">
+    <div class="thumb${thumb ? " has-image" : ""}">
+      <div class="tile-visual" aria-hidden="true">
+        ${tileGlyph(kind, "tile-watermark")}
+        ${thumb ? `<img class="tile-image" src="${esc(thumb)}" alt="" loading="lazy"
+          decoding="async" referrerpolicy="no-referrer" draggable="false">` : ""}
+      </div>
+      <span class="tile-badge" aria-hidden="true">${tileGlyph(kind, "tile-glyph")}</span>
+      <span class="ext">${ext}</span>
+      <span class="tile-open" data-open-card aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.7"
+          stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 17 7M7 7h10v10"/></svg>
+      </span>
+    </div>
     <div class="file">
       <div class="name">${esc(item.name)}</div>
-      <div class="meta">${esc(when)}</div>
+      <div class="meta">${esc(when)}<span class="tile-size"> · ${esc(size(item.size))}</span></div>
       <div class="details-line">${esc(item.kind || "")} · ${esc(size(item.size))}<br>${esc(item.path)}</div>
     </div>
   </div>`;
@@ -152,6 +203,152 @@ function render() {
   $("section-title").textContent = state.query ? t("minimal.results") : t("minimal.recent");
   closeHover();
 }
+
+function renderCompareColumn(engine, data, elapsed, error) {
+  const pane = $(`compare-${engine}`);
+  const results = $(`compare-${engine}-results`);
+  const count = $(`compare-${engine}-count`);
+  pane.setAttribute("aria-busy", "false");
+  if (error) {
+    count.textContent = "";
+    const code = ["start_failed", "start_timeout", "not_running", "search_failed", "cli_not_found", "index_not_found"].includes(error)
+      ? error : "search_failed";
+    results.innerHTML = `<div class="compare-message error" role="status">${esc(t(`compare.error.${code}`))}</div>`;
+    return;
+  }
+  const rows = engine === "kensaku" ? (data.results || []) : (data.hits || []);
+  count.textContent = t("compare.count", { count: data.total ?? rows.length, ms: Math.round(elapsed) });
+  results.innerHTML = rows.length ? rows.map((row) => {
+    const path = String(row.path || row.name || "");
+    const name = String(row.name || path.split(/[\\/]/).pop() || path);
+    const snippet = String(row.snippet || "").trim();
+    return `<article class="compare-result">
+      <div class="compare-result-name" title="${esc(name)}">${esc(name)}</div>
+      <div class="compare-result-path" title="${esc(path)}">${esc(path)}</div>
+      <div class="compare-result-snippet">${esc(snippet || t("compare.noSnippet"))}</div>
+    </article>`;
+  }).join("") : `<div class="compare-message">${esc(t("compare.noMatches"))}</div>`;
+}
+
+async function loadComparison(seq, query) {
+  const panel = $("compare-panel");
+  panel.hidden = false;
+  const kensakuPane = $("compare-kensaku");
+  const autofindPane = $("compare-autofind");
+  if (!query) {
+    for (const [pane, engine] of [[kensakuPane, "kensaku"], [autofindPane, "autofind"]]) {
+      pane.setAttribute("aria-busy", "false");
+      $(`compare-${engine}-count`).textContent = "";
+      $(`compare-${engine}-results`).innerHTML = `<div class="compare-message">${esc(t("compare.empty"))}</div>`;
+    }
+    return;
+  }
+  for (const [pane, engine] of [[kensakuPane, "kensaku"], [autofindPane, "autofind"]]) {
+    pane.setAttribute("aria-busy", "true");
+    $(`compare-${engine}-count`).textContent = "";
+    $(`compare-${engine}-results`).innerHTML = `<div class="compare-message" role="status">${esc(t("compare.searching"))}</div>`;
+  }
+  const timed = async (request) => {
+    const start = performance.now();
+    try { return { data: await request(), elapsed: performance.now() - start, error: null }; }
+    catch (error) { return { data: null, elapsed: performance.now() - start, error: error.message }; }
+  };
+  const params = new URLSearchParams({ q: query, limit: "12" });
+  await Promise.all(["kensaku", "autofind"].map(async (engine) => {
+    const result = await timed(() => api(`/api/compare/${engine}/search?${params}`));
+    if (seq === state.seq && state.compareActive) {
+      renderCompareColumn(engine, result.data, result.elapsed, result.error);
+    }
+  }));
+}
+
+function syncCompareMenu() {
+  const menuButton = $("menu-compare");
+  menuButton.hidden = $("compare-settings").hidden;
+  menuButton.disabled = $("compare-toggle").disabled;
+  menuButton.setAttribute("aria-checked", String(state.compareActive));
+  menuButton.title = $("compare-toggle").title;
+  // The actual menu state is announced by menuitemcheckbox. A visible check
+  // mark also lets mouse users distinguish enabled comparison on reopening.
+  menuButton.textContent = `${state.compareActive ? "✓ " : ""}${t("compare.toggle")}`;
+}
+
+async function loadCompareAvailability() {
+  const button = $("compare-toggle");
+  const hint = $("compare-hint");
+  const section = $("compare-settings");
+  if (state.compareChanging) return;
+  const check = state.compareCheckSeq = (state.compareCheckSeq || 0) + 1;
+  section.hidden = true;
+  button.disabled = true;
+  state.compareAvailable = false;
+  syncCompareMenu();
+  try {
+    const status = await api("/api/compare/kensaku/status");
+    if (state.compareChanging || check !== state.compareCheckSeq) return;
+    state.compareAvailable = status.installed === true && status.available === true;
+    section.hidden = status.installed !== true;
+    hint.textContent = state.compareAvailable ? "" : t("compare.disabled.index");
+    hint.hidden = state.compareAvailable || section.hidden;
+    button.title = state.compareAvailable ? t("compare.toggleTitle") : t("compare.disabled.index");
+  } catch (error) {
+    if (check !== state.compareCheckSeq) return;
+    // Fail closed; absence or unverifiable installation never appears in settings.
+  }
+  button.disabled = !state.compareAvailable;
+  if (!state.compareAvailable && state.compareActive) {
+    state.compareActive = false;
+    state.seq += 1;
+    document.querySelector(".app").classList.remove("kensaku-compare");
+    button.setAttribute("aria-pressed", "false");
+    $("compare-panel").hidden = true;
+    await api("/api/compare/kensaku/stop", { method: "POST" }).catch(() => {});
+    await load();
+  }
+  syncCompareMenu();
+}
+
+$("compare-toggle").addEventListener("click", async () => {
+  const button = $("compare-toggle");
+  if (button.disabled || !state.compareAvailable || state.compareChanging) return;
+  state.compareChanging = true;
+  button.disabled = true;
+  syncCompareMenu();
+  if (!state.compareActive) {
+    $("compare-hint").hidden = false;
+    $("compare-hint").textContent = t("compare.starting");
+    try {
+      const status = await api("/api/compare/kensaku/start", { method: "POST" });
+      if (!status.available || !status.running) throw new Error(status.reason || "start_failed");
+      state.compareActive = true;
+      document.querySelector(".app").classList.add("kensaku-compare");
+      button.setAttribute("aria-pressed", "true");
+      $("compare-hint").hidden = true;
+      await load();
+    } catch (error) {
+      const code = ["start_failed", "start_timeout", "cli_not_found", "index_not_found"].includes(error.message)
+        ? error.message : "start_failed";
+      $("compare-hint").textContent = t(`compare.error.${code}`);
+      $("status").textContent = t(`compare.error.${code}`);
+      $("compare-hint").hidden = false;
+      if (code === "cli_not_found" || code === "index_not_found") {
+        state.compareAvailable = false;
+        $("compare-settings").hidden = code === "cli_not_found";
+      }
+    }
+  } else {
+    state.compareActive = false;
+    state.seq += 1;
+    document.querySelector(".app").classList.remove("kensaku-compare");
+    button.setAttribute("aria-pressed", "false");
+    $("compare-panel").hidden = true;
+    await api("/api/compare/kensaku/stop", { method: "POST" }).catch(() => {});
+    await load();
+  }
+  state.compareChanging = false;
+  button.disabled = !state.compareAvailable;
+  syncCompareMenu();
+});
 
 function select(index) {
   if (!state.items.length) return;
@@ -193,9 +390,11 @@ async function load() {
   state.pending = false;
   const seq = ++state.seq;
   const query = state.query.trim();
+  if (state.compareActive) return loadComparison(seq, query);
   const kind = state.filter ? `&kind=${state.filter}` : "";
   const order = state.order === "asc" ? "&order=asc" : "";
-  const sort = state.order === "asc" ? "oldest" : "newest";
+  const sort = state.searchSort;
+  syncSortChip();
   const path = query
     ? `/api/search?q=${encodeURIComponent(query)}&limit=${MINIMAL_PAGE_SIZE}&sort=${sort}${kind}`
     : `/api/recent?limit=${MINIMAL_PAGE_SIZE}${kind}${order}`;
@@ -318,6 +517,7 @@ async function showDetails() {
 function openMenu(open) {
   $("menu").hidden = !open;
   $("gear").setAttribute("aria-expanded", String(open));
+  if (open) loadCompareAvailability();
 }
 
 /* ------------------------------------------------------------- light theme */
@@ -567,17 +767,31 @@ $("set-purge").addEventListener("click", async (event) => {
 $("q").addEventListener("input", (event) => {
   state.query = event.target.value.trim();
   $("clear").hidden = !state.query;
+  syncSortChip();
   clearTimeout(state.timer);
   if (searchSuspended()) { state.pending = true; return; }
   state.timer = setTimeout(load, SEARCH_DEBOUNCE_MS);
 });
 
 $("q").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229) {
+    // Enter explicitly commits a query; keep normal typing debounced to avoid
+    // running the engine on every intermediate keystroke.
+    event.preventDefault();
+    clearTimeout(state.timer);
+    state.timer = 0;
+    state.query = event.target.value.trim();
+    $("clear").hidden = !state.query;
+    load();
+    return;
+  }
   if (event.key === "Escape") {
     if (state.query) {
       $("q").value = "";
       state.query = "";
       $("clear").hidden = true;
+      clearTimeout(state.timer);
+      state.timer = 0;
       load();
     }
     event.preventDefault();
@@ -588,10 +802,20 @@ $("clear").addEventListener("click", () => {
   $("q").value = "";
   state.query = "";
   $("clear").hidden = true;
+  clearTimeout(state.timer);
+  state.timer = 0;
   load();
   $("q").focus();
 });
 
+// Image errors are captured (img errors do not bubble). A missing cached
+// thumbnail leaves a clean, correctly typed file card instead of a broken icon.
+$("grid").addEventListener("error", (event) => {
+  const image = event.target;
+  if (!image || !image.classList?.contains("tile-image")) return;
+  image.closest(".thumb")?.classList.remove("has-image");
+  image.remove();
+}, true);
 $("grid").addEventListener("click", (event) => {
   const card = event.target.closest(".card");
   if (!card) return;
@@ -617,8 +841,14 @@ $("details-close").addEventListener("click", closeDetails);
 function closeHover() {
   clearTimeout(state.hoverTimer);
   state.hoverId = 0;
+  state.hoverSeq += 1;
+  state.hoverAbort?.abort();
+  state.hoverAbort = null;
   const host = $("hover-preview");
-  if (host) host.hidden = true;
+  if (host) {
+    host.hidden = true;
+    host.replaceChildren();
+  }
 }
 
 function ocrShotMarkup(id, query, thumbUrl) {
@@ -652,46 +882,111 @@ async function paintOcrBoxes(root, isCurrent) {
   }
 }
 
+function placeHover(host, cardNode) {
+  const box = cardNode.getBoundingClientRect();
+  const gap = HOVER_EDGE_PX;
+  const width = host.offsetWidth;
+  const height = host.offsetHeight;
+  let left = box.right + gap;
+  let top = box.top;
+  if (left + width + gap > window.innerWidth) {
+    if (box.left - width - gap >= gap) left = box.left - width - gap;
+    else {
+      left = Math.max(gap, Math.min(box.left, window.innerWidth - width - gap));
+      top = box.bottom + gap;
+      if (top + height + gap > window.innerHeight) top = box.top - height - gap;
+    }
+  }
+  host.style.left = `${Math.max(gap, Math.min(left, window.innerWidth - width - gap))}px`;
+  host.style.top = `${Math.max(gap, Math.min(top, window.innerHeight - height - gap))}px`;
+}
+
 function wireHover() {
   const host = $("hover-preview");
   if (!host) return;
-  $("grid").addEventListener("mouseover", (event) => {
-    const cardNode = event.target.closest(".card");
+  const grid = $("grid");
+  function schedule(cardNode) {
+    if (!cardNode || searchSuspended() || !Number(cardNode.dataset.id)) return;
+    if (state.hoverId === Number(cardNode.dataset.id) && state.hoverTimer) return;
+    closeHover();
+    state.hoverId = Number(cardNode.dataset.id);
+    const ticket = state.hoverSeq;
+    state.hoverTimer = setTimeout(() => showHover(state.hoverId, cardNode, ticket), HOVER_DELAY_MS);
+  }
+  grid.addEventListener("mouseover", (event) => {
+    const cardNode = event.target.closest?.(".card");
     if (!cardNode || cardNode.contains(event.relatedTarget)) return;
-    const id = Number(cardNode.dataset.id || 0);
-    if (!id) return;
-    clearTimeout(state.hoverTimer);
-    state.hoverId = id;
-    state.hoverTimer = setTimeout(() => showHover(id, cardNode), HOVER_DELAY_MS);
+    schedule(cardNode);
   });
-  $("grid").addEventListener("mouseout", (event) => {
-    const cardNode = event.target.closest(".card");
+  grid.addEventListener("mouseout", (event) => {
+    const cardNode = event.target.closest?.(".card");
     if (!cardNode || cardNode.contains(event.relatedTarget)) return;
     closeHover();
   });
+  grid.addEventListener("focusin", (event) => schedule(event.target.closest?.(".card")));
+  grid.addEventListener("focusout", () => closeHover());
+  $("content").addEventListener("scroll", closeHover, { passive: true });
+  window.addEventListener("resize", closeHover, { passive: true });
 }
 
-async function showHover(id, cardNode) {
+async function showHover(id, cardNode, ticket) {
   const host = $("hover-preview");
-  if (!host || id !== state.hoverId || !cardNode.isConnected) return;
+  const item = state.items[Number(cardNode.dataset.index)];
+  const currentHover = () => id === state.hoverId && ticket === state.hoverSeq && cardNode.isConnected;
+  if (!host || !item || !currentHover() || searchSuspended()) return;
+  state.hoverTimer = 0;
+  const controller = new AbortController();
+  state.hoverAbort = controller;
+  const heading = (data) => `<div class="hv-head">${tileGlyph(tileKind(item), "hv-type-icon")}
+      <div class="hv-title"><strong>${esc(data.name || item.name)}</strong>
+      <span>${esc(String(item.ext || extension(item.name)).replace(/^\./, "").toUpperCase())} · ${esc(size(data.size || item.size))}</span></div></div>`;
+  const message = (key) => `<div class="hv-empty">${esc(t(key))}</div>`;
+  host.innerHTML = heading(item) + message("minimal.hover.loading");
+  host.hidden = false;
+  placeHover(host, cardNode);
   try {
-    const data = await api(`/api/preview?id=${id}&chars=${HOVER_PREVIEW_CHARS}`);
-    if (id !== state.hoverId || !cardNode.isConnected) return;
-    const body = data.image
-      ? `${data.image.thumb ? ocrShotMarkup(id, state.query, data.image.thumb) : ""}
-         ${data.image.ocr ? `<div class="hv-text">${highlight(String(data.image.ocr).slice(0, HOVER_OCR_CHARS), state.query, 2)}</div>` : ""}`
-      : `<div class="hv-text">${highlight(String(data.text || "").slice(0, HOVER_TEXT_CHARS), state.query, 2)}</div>`;
-    host.innerHTML = `<div class="hv-head">${highlight(String(data.name || ""), state.query, 2)}</div>
-      <div class="hv-path">${esc(data.path || "")}</div>${body}`;
-    paintOcrBoxes(host, () => id === state.hoverId && cardNode.isConnected);
-    const rect = cardNode.getBoundingClientRect();
-    host.hidden = false;
-    const left = Math.min(rect.right + HOVER_EDGE_PX, window.innerWidth - host.offsetWidth - HOVER_EDGE_PX);
-    const top = Math.min(Math.max(rect.top, HOVER_EDGE_PX), window.innerHeight - host.offsetHeight - HOVER_EDGE_PX);
-    host.style.left = `${Math.max(HOVER_EDGE_PX, left)}px`;
-    host.style.top = `${Math.max(HOVER_EDGE_PX, top)}px`;
+    const terms = state.query ? `&q=${encodeURIComponent(state.query)}` : "";
+    const data = await api(`/api/preview?id=${id}&chars=${HOVER_PREVIEW_CHARS}${terms}`, { signal: controller.signal });
+    if (!currentHover()) return;
+    const reason = data.preview_reason;
+    const restricted = reason === "locked" || reason === "privacy";
+    const imageLike = tileKind(item) === "image" && data.exists !== false;
+    const localThumb = `/api/thumb?id=${id}&t=${encodeURIComponent(afToken())}&preview=1`;
+    const imageMarkup = !restricted && (data.image || imageLike)
+      ? ocrShotMarkup(id, state.query, localThumb) : "";
+    const text = restricted ? "" : (data.image?.ocr || data.text || "");
+    const limited = String(text).slice(0, data.image ? HOVER_OCR_CHARS : HOVER_TEXT_CHARS);
+    const excerpt = limited.trim()
+      ? `<div class="hv-text">${highlight(limited, state.query, 2)}</div>`
+      : "";
+    const fallbackKey = reason === "locked" ? "minimal.hover.locked"
+      : reason === "privacy" ? "minimal.hover.privacy"
+      : data.exists === false ? "preview.missing" : "minimal.hover.unavailable";
+    const fallback = !imageMarkup && !excerpt ? message(fallbackKey) : "";
+    const dimensions = data.image?.width && data.image?.height
+      ? `<div class="hv-dimensions">${Number(data.image.width)} × ${Number(data.image.height)} px</div>` : "";
+    host.innerHTML = heading(data) + `<div class="hv-body">${imageMarkup}${dimensions}${excerpt}${fallback}</div>
+      <div class="hv-footer"><span>${esc(data.path || item.path)}</span>
+      ${(data.truncated || String(text).length > limited.length) ? `<span>${esc(t("minimal.hover.truncated"))}</span>` : ""}</div>`;
+    const previewImage = host.querySelector(".hv-thumb");
+    if (previewImage) {
+      previewImage.addEventListener("load", () => {
+        if (currentHover()) placeHover(host, cardNode);
+      }, { once: true });
+      previewImage.addEventListener("error", () => {
+        if (!currentHover()) return;
+        const shot = previewImage.closest(".hv-shot");
+        shot?.remove();
+        if (!excerpt) host.querySelector(".hv-body")?.insertAdjacentHTML("beforeend", message("minimal.hover.unavailable"));
+        placeHover(host, cardNode);
+      }, { once: true });
+    }
+    placeHover(host, cardNode);
+    paintOcrBoxes(host, currentHover);
   } catch (error) {
-    /* A hover preview is best-effort: a failed request must never flash. */
+    if (!currentHover() || controller.signal.aborted) return;
+    host.innerHTML = heading(item) + message("minimal.hover.unavailable");
+    placeHover(host, cardNode);
   }
 }
 
@@ -708,6 +1003,9 @@ $("menu").addEventListener("click", (event) => {
   const action = button.dataset.action;
   openMenu(false);
   if (action === "refresh") { load(); loadStats(); }
+  else if (action === "compare") {
+    if (!button.disabled && !button.hidden) $("compare-toggle").click();
+  }
   else if (action === "folder") {
     $("status").textContent = t("minimal.status.indexFolder");
   } else if (action === "settings") {
@@ -779,7 +1077,10 @@ function syncFilterChips() {
 
 function syncSortChip() {
   const chip = $("sort-order");
-  if (chip) chip.textContent = t(state.order === "asc" ? "minimal.sort.old" : "minimal.sort.new");
+  if (!chip) return;
+  const key = state.query ? ({ best: "sort.best", newest: "minimal.sort.new", oldest: "minimal.sort.old" })[state.searchSort]
+    : (state.order === "asc" ? "minimal.sort.old" : "minimal.sort.new");
+  chip.textContent = t(key || "sort.best");
 }
 
 $("grid-filters").addEventListener("click", (event) => {
@@ -791,7 +1092,14 @@ $("grid-filters").addEventListener("click", (event) => {
     return;
   }
   if (event.target.closest("#sort-order")) {
-    state.order = state.order === "asc" ? "desc" : "asc";
+    if (state.query) {
+      const modes = ["best", "newest", "oldest"];
+      state.searchSort = modes[(modes.indexOf(state.searchSort) + 1) % modes.length];
+    } else {
+      state.order = state.order === "asc" ? "desc" : "asc";
+    }
+    clearTimeout(state.timer);
+    state.timer = 0;
     syncSortChip();
     load();
   }

@@ -1,0 +1,137 @@
+"""Shared SQLite loader for packed per-file vector rows."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import threading
+import uuid
+from collections.abc import Callable
+from typing import Any
+
+from .lazynp import np
+
+CACHE: dict[str, Any] = {"key": None, "ids": None, "bits": None}
+LOCK = threading.Lock()
+
+
+REVISION_KEY = "file_vector_revision"
+EPOCH_KEY = "file_vector_epoch"
+TRIGGERS = {
+    f"af_filevec_revision_{event.lower()}": (
+        f"CREATE TRIGGER af_filevec_revision_{event.lower()} AFTER {event} ON file_vectors "
+        "BEGIN UPDATE meta SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT) "
+        "WHERE key='file_vector_revision'; END"
+    ) for event in ("INSERT", "UPDATE", "DELETE")
+}
+
+
+def revision_enabled() -> bool:
+    return os.environ.get("AUTOFIND_VECTOR_REVISION", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _trigger_rows(conn: sqlite3.Connection) -> dict[str, str]:
+    marks = ",".join("?" for _ in TRIGGERS)
+    return {str(row[0]): str(row[1]) for row in conn.execute(
+        f"SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name IN ({marks})", tuple(TRIGGERS)
+    )}
+
+
+def install_revision_tracking(conn: sqlite3.Connection) -> None:
+    """Install additive triggers only from an already-writable Store, no upgrade."""
+    if not revision_enabled():
+        return
+    try:
+        found = _trigger_rows(conn)
+        markers = dict(conn.execute("SELECT key,value FROM meta WHERE key IN (?,?)", (EPOCH_KEY, REVISION_KEY)))
+        if found == TRIGGERS and markers.get(EPOCH_KEY) and markers.get(REVISION_KEY) is not None:
+            return
+        if any(TRIGGERS[name] != sql for name, sql in found.items()):
+            return  # never replace a user-created trigger with the same name
+        conn.execute("SAVEPOINT af_filevec_install")
+        try:
+            # A missing marker or trigger makes a new epoch mandatory. Every
+            # subsequent vector mutation (including external SQL and cascades)
+            # changes the revision in the same transaction as the vector row.
+            conn.executemany("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                             [(EPOCH_KEY, uuid.uuid4().hex), (REVISION_KEY, "0")])
+            for name, sql in TRIGGERS.items():
+                if name not in found:
+                    conn.execute(sql)
+            conn.execute("RELEASE af_filevec_install")
+        except sqlite3.Error:
+            conn.execute("ROLLBACK TO af_filevec_install")
+            conn.execute("RELEASE af_filevec_install")
+    except sqlite3.Error:
+        # Old/read-only/corrupt schemas fall back to the established stamp path.
+        pass
+
+
+def revision_token(conn: sqlite3.Connection) -> tuple | None:
+    """Return a proven transactional vector-generation token, or None."""
+    try:
+        # The schema cookie catches table/trigger replacement and SQLite backup
+        # over a database. Markers and seal state use one SQL read snapshot.
+        row = conn.execute(
+            "SELECT (SELECT schema_version FROM pragma_schema_version), "
+            "(SELECT value FROM meta WHERE key='file_vector_epoch'), "
+            "(SELECT value FROM meta WHERE key='file_vector_revision'), "
+            "(SELECT value FROM meta WHERE key='sealed')"
+        ).fetchone()
+        if not row or not row[1] or row[2] is None or row[3] not in (None, "0"):
+            return None
+        if _trigger_rows(conn) != TRIGGERS:
+            return None
+        if int(conn.execute("PRAGMA schema_version").fetchone()[0]) != int(row[0]):
+            return None
+        revision = int(row[2])
+        return (int(row[0]), str(row[1]), revision) if 0 <= revision < 2**63 - 1 else None
+    except (sqlite3.Error, TypeError, ValueError):
+        return None
+
+
+def clear() -> None:
+    with LOCK:
+        CACHE.update(key=None, ids=None, bits=None)
+
+
+def load_file_vectors(
+    conn: sqlite3.Connection,
+    key: tuple,
+    dim: int,
+    verify: Callable[[], tuple | None] | None = None,
+) -> tuple[Any, Any, bool]:
+    """Return shared packed rows and whether this call populated the cache."""
+    with LOCK:
+        if CACHE["key"] == key and CACHE["bits"] is not None:
+            return CACHE["ids"], CACHE["bits"], False
+        cursor = conn.cursor()
+        try:
+            # These rows use positional access only. Avoid allocating 100k
+            # sqlite.Row wrappers without mutating the shared connection.
+            cursor.row_factory = None
+            rows = cursor.execute(
+                "SELECT file_id, bits FROM file_vectors WHERE dim = ? ORDER BY file_id",
+                (int(dim),),
+            ).fetchall()
+        finally:
+            cursor.close()
+        if not rows:
+            ids = np.zeros(0, dtype=np.int64)
+            bits = np.zeros((0, 0), dtype=np.uint8)
+        else:
+            ids = np.fromiter(
+                (int(row[0]) for row in rows), dtype=np.int64, count=len(rows)
+            )
+            bits = np.frombuffer(
+                b"".join(row[1] for row in rows), dtype=np.uint8
+            ).reshape(len(rows), -1)
+        ids.setflags(write=False)
+        bits.setflags(write=False)
+        # A concurrent commit may have changed the generation while rows were
+        # read. Return the snapshot for this request, but never mislabel it as
+        # the previous cache generation. A subsequent query reloads safely.
+        if verify is None or verify() == key:
+            CACHE.update(key=key, ids=ids, bits=bits)
+            return ids, bits, True
+        return ids, bits, False

@@ -16,12 +16,14 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urljoin
 
 from core import api
 from core.config import IndexConfig
 from core.embed import HashingEmbedder
 from core.indexer import run_index
 from core.store import Store
+from tests.web_script_sources import page_script_source
 
 # A 1×1 PNG. Small enough to inline, real enough that `mimetypes` and the
 # browser both recognise it.
@@ -174,7 +176,12 @@ class BackgroundTests(unittest.TestCase):
         page = urllib.request.urlopen(self.base, timeout=10).read().decode("utf-8")
         self.assertIn('id="wall-file"', page)
         self.assertIn('type="file"', page)
-        script = urllib.request.urlopen(self.base + "app.js", timeout=10).read().decode("utf-8")
+        script = page_script_source(
+            page,
+            lambda path: urllib.request.urlopen(
+                urljoin(self.base, path), timeout=10
+            ).read().decode("utf-8"),
+        )
         self.assertIn("/api/background", script)
 
 

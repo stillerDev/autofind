@@ -83,9 +83,9 @@ class GroupingWindowTests(unittest.TestCase):
     def test_small_result_sets_are_unchanged(self):
         self.assertEqual(search_mod._grouping_window(0, 12, 30), 30)
 
-    def test_large_lists_only_group_what_can_reach_the_page(self):
+    def test_large_lists_group_the_same_prefix_on_every_page(self):
         self.assertEqual(search_mod._grouping_window(0, 12, 52_000), 512)
-        self.assertEqual(search_mod._grouping_window(900, 12, 52_000), 912)
+        self.assertEqual(search_mod._grouping_window(900, 12, 52_000), 512)
         self.assertLess(search_mod._grouping_window(0, 12, 52_000), 52_000)
 
 
@@ -223,6 +223,7 @@ class ReclassifyTests(unittest.TestCase):
         # of open() alone). Content sniffing already happened when the file was
         # indexed; only deterministic extension rules can change here.
         conn = Mock()
+        conn.execute.return_value.fetchone.return_value = None  # missing name revision
         conn.execute.return_value.fetchall.return_value = [
             (1, "C:\\docs\\notes.zzunknown", "other"),
             (2, "C:\\src\\main.rs", "other"),
@@ -238,6 +239,7 @@ class ReclassifyTests(unittest.TestCase):
 
     def test_current_extension_rules_are_applied(self):
         conn = Mock()
+        conn.execute.return_value.fetchone.return_value = None  # missing name revision
         conn.execute.return_value.fetchall.return_value = [
             (1, "C:\\docs\\notes.md", "other"),
             (2, "C:\\docs\\main.py", "code"),

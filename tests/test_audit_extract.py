@@ -24,7 +24,8 @@ from core.extract.dates import find_doc_date
 from core.extract.office import extract_epub, extract_rtf, extract_xlsx
 from core.extract.pdf import extract_pdf
 from core.extract.plain import extract_plain_bytes
-from core.indexer import _extract_image_job, run_index
+from core.index_extract import _extract_image_job
+from core.indexer import run_index
 from core.store import Store
 
 S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -183,10 +184,12 @@ class IndexerTests(unittest.TestCase):
                     "core.indexer._open_pool", return_value=FailingPool()
                 ), mock.patch.object(store, "commit", commit):
                     stats = run_index([root], config, store, embedder, workers=2)
-                self.assertEqual(stats.failed, 2)
+                self.assertEqual(stats.failed, 0)
+                self.assertEqual(stats.indexed, 2)
+                self.assertEqual(store.conn.execute('SELECT COUNT(*) FROM files').fetchone()[0], 2)
                 self.assertGreaterEqual(commit.call_count, 1)
                 self.assertTrue(
-                    any("worker RuntimeError" in message for _, message in stats.errors)
+                    any("worker batch RuntimeError" in message and "retrying" in message for _, message in stats.errors)
                 )
             finally:
                 store.close()
@@ -198,17 +201,17 @@ class IndexerTests(unittest.TestCase):
             from PIL import Image
 
             with mock.patch(
-                "core.indexer._worker_twin_image", return_value=None
+                "core.index_extract._worker_twin_image", return_value=None
             ) as twin, mock.patch(
-                "core.indexer.load_image", return_value=Image.new("RGB", (2, 2))
+                "core.index_extract.load_image", return_value=Image.new("RGB", (2, 2))
             ), mock.patch(
-                "core.indexer.sha256_file", return_value="abc"
+                "core.index_extract.sha256_file", return_value="abc"
             ), mock.patch(
-                "core.indexer.dhash", return_value=0
+                "core.index_extract.dhash", return_value=0
             ), mock.patch(
-                "core.indexer.lifespan.on_battery", return_value=True
+                "core.index_extract.lifespan.on_battery", return_value=True
             ), mock.patch(
-                "core.indexer._worker_visual", side_effect=RuntimeError("stop here")
+                "core.index_extract._worker_visual", side_effect=RuntimeError("stop here")
             ), self.assertRaises(RuntimeError):
                 _extract_image_job(entry, config)
         twin.assert_called_once()

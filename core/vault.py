@@ -30,6 +30,8 @@ import ctypes
 import hashlib
 import json
 import os
+import sys
+from contextlib import nullcontext
 from ctypes import wintypes
 from pathlib import Path
 
@@ -161,6 +163,8 @@ class Vault:
         if len(key) != KEY_LEN:
             raise VaultError("master key must be 32 bytes")
         self._key = key
+        # Opaque cache namespace: never retain the key itself in a cache.
+        self.cache_identity = object()
         self._aes = _aesgcm(key)
 
     def seal(self, data: bytes, *, already_sealed: bool = False) -> bytes:
@@ -244,7 +248,7 @@ def enable(home) -> Vault:
     # blobs, so "copy the folder" must not also copy the ability to open it.
     secretfile.write_private(path, body)
     vault = Vault(key)
-    globals()["_CURRENT"] = vault
+    install(vault, path=path, body=body)
     return vault
 
 
@@ -300,7 +304,7 @@ def enable_passphrase(home, passphrase: str) -> Vault:
     )
     secretfile.write_private(path, body)
     vault = Vault(key)
-    globals()["_CURRENT"] = vault
+    install(vault, path=path, body=body)
     return vault
 
 
@@ -338,7 +342,7 @@ def load(home, passphrase: str | None = None) -> Vault:
     else:
         raise VaultError(f"{path} is not an AutoFind vault key file")
     vault = Vault(key)
-    globals()["_CURRENT"] = vault
+    install(vault, path=path, body=body)
     return vault
 
 
@@ -362,8 +366,36 @@ def current() -> Vault | None:
     return globals().get("_CURRENT")
 
 
-def install(vault: Vault) -> None:
-    globals()["_CURRENT"] = vault
+def install(vault: Vault | None, *, path: Path | None = None, body: bytes | None = None) -> None:
+    # Do not import storage just to use vault in isolation. If it is loaded,
+    # serialize key replacement with BM25 publication and retire its old ranker.
+    storage = sys.modules.get(f"{__package__}.store")
+    packed = getattr(storage, "packed_content", None)
+    with getattr(storage, "_BM25_LOCK", nullcontext()), getattr(packed, "LOCK", nullcontext()):
+        if vault is not current() and storage is not None:
+            clear_ranker = getattr(storage, "clear_bm25_cache", None)
+            clear_text = getattr(storage, "clear_text_caches", None)
+            if clear_ranker is not None:
+                clear_ranker()
+            if clear_text is not None:
+                clear_text()
+        globals()["_CURRENT"] = vault
+        globals()["_CURRENT_KEY_FILE"] = (
+            (path.resolve(), hashlib.sha256(body).digest())
+            if path is not None and body is not None else None
+        )
+
+
+def current_for(home) -> Vault | None:
+    """Return a loaded key only if the corresponding vault file still matches."""
+    path = key_path(home)
+    try:
+        fingerprint = (path.resolve(), hashlib.sha256(path.read_bytes()).digest())
+    except OSError:
+        return None
+    if fingerprint == globals().get("_CURRENT_KEY_FILE"):
+        return current()
+    return None
 
 
 def is_enabled(home) -> bool:

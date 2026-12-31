@@ -9,9 +9,16 @@ const { BASE_URL, browserOptions } = require("./browser_env");
   page.on("pageerror", (e) => errors.push("pageerror: " + e.message));
   page.on("console", (m) => { if (m.type() === "error") errors.push("console: " + m.text()); });
 
+  // This check covers the grid controls, not the first-run onboarding flow.
+  // Seed the browser state before scripts execute and keep the server's
+  // onboarding state out of the way without mutating its settings.
+  await page.addInitScript(() => localStorage.setItem("autofind.minimal.onboarded", "1"));
+  await page.route("**/api/onboarding", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ first_run: false }),
+  }));
   await page.goto(`${BASE_URL}/minimal.html`, { waitUntil: "networkidle" });
-  await page.evaluate(() => localStorage.setItem("autofind.minimal.onboarded", "1"));
-  await page.reload({ waitUntil: "networkidle" });
 
   const chips = await page.evaluate(() =>
     [...document.querySelectorAll("#grid-filters .chip")].map((c) => ({

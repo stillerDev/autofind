@@ -1,4 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
+import importlib.util
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_data_files
@@ -18,6 +19,16 @@ native_pyd = next(ROOT.glob('afnative*.pyd'), None)
 if native_pyd is not None:
     binaries.append((str(native_pyd), '.'))
     hiddenimports.append('afnative')
+rust_mask_pyd = next(ROOT.glob('afmask*.pyd'), None)
+if rust_mask_pyd is None:
+    rust_mask_spec = importlib.util.find_spec('afmask')
+    if rust_mask_spec is not None and rust_mask_spec.origin:
+        candidate = Path(rust_mask_spec.origin)
+        if candidate.suffix.lower() in {'.pyd', '.so', '.dylib'}:
+            rust_mask_pyd = candidate
+if rust_mask_pyd is not None:
+    binaries.append((str(rust_mask_pyd), '.'))
+    hiddenimports.append('afmask')
 # Native WebView2 shell: the frozen app opens its window through this Rust
 # binary (tens of ms to a visible window) instead of pywebview+pythonnet.
 # run.py finds it via sys._MEIPASS and sets AUTOFIND_FROZEN=1 so the shell

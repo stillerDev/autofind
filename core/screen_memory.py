@@ -193,7 +193,7 @@ class ScreenMemory:
     def search(self, query: str, limit: int = 20) -> list[dict]:
         """Find sealed frames whose text contains the query (case-insensitive)."""
         needle = str(query).strip().lower()[:MAX_QUERY_CHARS]
-        if not needle or self._key is None:
+        if not needle or self._key is None or not self.db_path.is_file():
             return []
         conn = self._connect()
         try:
@@ -238,6 +238,8 @@ class ScreenMemory:
 
     def recent(self, days: int = 7, limit: int = 20) -> list[dict]:
         """Frames captured in the last `days`, newest first."""
+        if self._key is None or not self.db_path.is_file():
+            return []
         cutoff = time.time() - max(0, days) * 86400
         conn = self._connect()
         try:

@@ -31,8 +31,8 @@ from . import vault as _vault_mod
 from .config import IndexConfig, eligible_roots
 from .embed import get_embedder, get_visual_embedder
 from .idle import IDLE_THRESHOLD_S, IdleGate
+from .index_scan import eligible_changed_paths, scan_entries
 from .indexer import run_index
-from .scanner import iter_entries
 from .store import Store
 
 Snapshot = dict[str, tuple[int, float]]
@@ -106,6 +106,7 @@ class Watcher:
         self._thread: threading.Thread | None = None
         self._skip_prefix = str(config.home.resolve()).lower()
         self._skip_path = str(self.db_path.resolve()).lower()
+        self._scan_errors: list[tuple[str, str]] = []
         # Optional logging hook (message, level) — the server wires its
         # rotating log in, so watcher problems outlive the console window.
         self.log = None
@@ -129,11 +130,15 @@ class Watcher:
         self._thread = threading.Thread(target=self.run, name="autofind-watch", daemon=True)
         self._thread.start()
 
-    def stop(self, timeout: float = 3.0) -> None:
+    def stop(self, timeout: float = 3.0) -> bool:
+        """Request stop; True only once the writer has actually returned."""
         self._stop.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout)
-        self.state.running = False
+        stopped = not (self._thread and self._thread.is_alive())
+        if stopped:
+            self.state.running = False
+        return stopped
 
     def run(self) -> None:
         # The same guard as `autofind index`: a network root is a conscious
@@ -194,7 +199,7 @@ class Watcher:
             if self._deferred():
                 continue
             try:
-                current = self._snapshot()
+                current = self._snapshot(previous)
                 changed, removed = self._diff(previous, current)
                 if changed or removed:
                     self._apply(store, embedder, visual, changed, removed)
@@ -227,7 +232,7 @@ class Watcher:
                 # miss. A slow full diff catches whatever the stream dropped.
                 if now - last_resync >= resync:
                     last_resync = now
-                    current = self._snapshot()
+                    current = self._snapshot(previous)
                     changed, removed = self._diff(previous, current)
                     if changed or removed:
                         self._apply(store, embedder, visual, changed, removed)
@@ -243,7 +248,7 @@ class Watcher:
                 self._note_error(f"{type(exc).__name__}: {exc}")
             if fan.broken:
                 self.state.mode = "poll"
-                self._run_polling(store, embedder, visual, self._snapshot())
+                self._run_polling(store, embedder, visual, previous)
                 return
 
     def _apply_events(self, store: Store, embedder, visual, paths: list[str]) -> None:
@@ -262,27 +267,43 @@ class Watcher:
 
     # ---------------------------------------------------------------- diffing
 
-    def _snapshot(self) -> Snapshot:
+    def _snapshot(self, previous: Snapshot | None = None) -> Snapshot:
         now = time.time()
         state: Snapshot = {}
-        for entry in iter_entries(
-            self.roots,
-            excluded_dirs=self.config.excluded_dirs,
-            max_bytes=self.config.max_file_bytes,
-            min_bytes=self.config.min_file_bytes,
-            privacy=self.config.privacy and not self.config.allow_sensitive,
-            categories=self.config.privacy_categories,
-        ):
+        errors: list[tuple[str, str]] = []
+        _roots, entries = scan_entries(self.roots, self.config, [], errors)
+        for entry in entries:
             if not self._owns(entry.path):
                 continue
             if now - entry.mtime < self.settle:
+                # A file still being written is not a deletion. Keep its old
+                # stamp until settled, so the next stable snapshot detects it.
+                if previous is not None and entry.path in previous:
+                    state[entry.path] = previous[entry.path]
                 continue
             state[entry.path] = (entry.size, entry.mtime)
+        self._scan_errors = errors
+        if previous is not None:
+            failed_roots = [root for root, _ in errors]
+            for path, stamp in previous.items():
+                if path in state:
+                    continue
+                if Store._within_roots(path, failed_roots):
+                    state[path] = stamp
+                    continue
+                # The scanner may omit a temporarily truncated file before it
+                # has a chance to report its mtime. Preserve the old stamp
+                # during settling just as with an eligible file.
+                try:
+                    if now - Path(path).stat().st_mtime < self.settle:
+                        state[path] = stamp
+                except OSError:
+                    pass
         return state
 
     def _owns(self, path: str) -> bool:
         lowered = path.lower()
-        if lowered == self._skip_path or lowered.startswith(self._skip_prefix):
+        if lowered == self._skip_path or lowered == self._skip_prefix or lowered.startswith(self._skip_prefix.rstrip("\\/") + os.sep):
             return False
         return True
 
@@ -306,16 +327,21 @@ class Watcher:
                 continue
             if path in known or Path(path).exists():
                 continue
+            if Store._within_roots(path, [root for root, _ in self._scan_errors]):
+                continue
             store.drop_file(int(row["id"]))
             removed += 1
         if removed:
             store.commit()
+            if self.on_batch:
+                self.on_batch([], [], {"removed": removed, "indexed": 0, "chunks": 0, "failed": 0})
         return removed
 
     # ---------------------------------------------------------------- applying
 
     def _apply(self, store: Store, embedder, visual, changed: list[str], removed: list[str]) -> None:
         report: dict = {"indexed": 0, "chunks": 0, "removed": 0, "failed": 0}
+        changed = eligible_changed_paths(changed, self.roots, self.config)
         if changed:
             stats = run_index(changed, self.config, store, embedder, visual)
             report["indexed"] = stats.indexed
@@ -323,6 +349,10 @@ class Watcher:
             report["failed"] = stats.failed
             self.state.indexed_chunks += stats.chunks
         for path in removed:
+            # Network shares and removable volumes can disappear temporarily.
+            # A missing watched root isn't evidence its indexed files were deleted.
+            if not any(Path(root).exists() and Store._within_roots(path, [root]) for root in self.roots):
+                continue
             row = store.get_file(path)
             if row is not None:
                 store.drop_file(int(row["id"]))
@@ -517,9 +547,10 @@ def watch_forever(watcher: Watcher) -> int:
     A `<db>.watch` file carries this process's pid while the run lasts, so
     `autofind watch-status` can tell a live watcher from a stale lock.
     """
-    lock_path = Path(str(watcher.db_path) + ".watch")
+    candidate_path = Path(str(watcher.db_path) + ".watch")
     try:
-        lock_path.write_text(str(os.getpid()), encoding="utf-8")
+        candidate_path.write_text(str(os.getpid()), encoding="utf-8")
+        lock_path: Path | None = candidate_path
     except OSError:
         lock_path = None  # a missing lock only costs watch-status its answer
     watcher.start()

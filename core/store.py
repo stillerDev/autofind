@@ -20,57 +20,66 @@ import json
 import os
 import re
 import sqlite3
+import struct
 import threading
 import time
 import zlib
 from array import array
 from bisect import bisect_right
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
+from datetime import date
 from functools import lru_cache, wraps
-from itertools import groupby
 from pathlib import Path
-from typing import Any
+from sys import getsizeof
+from typing import Any, cast
 from urllib.parse import quote
 
 from . import bm25 as bm25mod
-from . import filevec
+from . import filevec, packed_content, store_generation
+from . import store_file_vectors as file_vector_store
+from . import store_image_vectors as image_vector_ops
+from . import store_personal as personal_store
+from . import store_sealed as sealed_store
 from . import vault as vault_mod
 from . import vectors as vecstore
 from .chunker import chunk_spans, normalize
 from .cjk import cjk_bigrams
 from .config import MAX_TEXT_FIELD_CHARS
 from .lazynp import np
+from .store_bm25_cache import clear_cache as _clear_bm25_cache
+from .store_metadata import get_meta as _get_meta
+from .store_metadata import get_meta_if_available as _meta
+from .store_metadata import set_meta as _set_meta
+from .store_migrations import upgrade_readonly_database
+from .store_personal import reraises_unless_missing as _reraises_unless_missing
+from .store_schema import SCHEMA
+from .store_text_codec import TEXT_BLOCK_CHARS as TEXT_BLOCK_CHARS
+from .store_text_codec import pack_text as _pack_text
+from .store_text_codec import unpack_text as _unpack_text
+
+try:
+    from afmask import char_mask_lowered as _rust_char_mask_lowered
+except ImportError:
+    _rust_char_mask_lowered = None
 
 _BM25: dict = {"key": None, "index": None, "building_fp": None}
+FTS_WRITE_BATCH_ROWS = 4096
 # Reentrant: the sealed fallback rebuild runs while inram_bm25 still holds
 # this lock, and _build publishes its result under the same lock.
 _BM25_LOCK = threading.RLock()
+_FILEVEC_CACHE = file_vector_store.CACHE
+_FILEVEC_LOCK = file_vector_store.LOCK
 
 
 def clear_bm25_cache() -> None:
-    """Drop the cached ranker and release its sidecar file handle.
+    """Drop the cached ranker and release its sidecar file handle."""
+    _clear_bm25_cache(_BM25, _BM25_LOCK, bm25mod.SealedSegmentBM25)
 
-    Tests reset global state between artificial indexes; assigning ``None``
-    straight to the dict kept every sealed mmap alive until process exit, which
-    showed up as ResourceWarnings and locked temporary directories.
-    """
-    with _BM25_LOCK:
-        old = _BM25.get("index")
-        _BM25["key"] = None
-        _BM25["index"] = None
-        _BM25["building_fp"] = None
-        _BM25["fp"] = None
-        _BM25["stale_fp"] = None
-    if isinstance(old, bm25mod.SealedSegmentBM25):
-        old.close()
-
-# Decrypted `file_texts` blobs, keyed by their content hash. Sealed indexes
-# re-decrypt the same documents on every query — a page of results costs ~50
-# AES-GCM opens plus zlib inflates, which measured at ~11 ms of a ~39 ms warm
-# query. The hash IS the content: the same hash always decrypts to the same
-# plaintext, so a bounded LRU here is safe for the life of the process.
-_DATA_CACHE: OrderedDict[str, bytes] = OrderedDict()
+# Decrypted `file_texts` blobs. A content hash from SQLite is not authenticated.
+# Cache only bytes already authenticated by this exact Vault instance.
+_DATA_CACHE: OrderedDict[tuple[object, bytes] | str, bytes] = OrderedDict()
 _DATA_CACHE_LOCK = threading.Lock()
 # A warm server re-decrypts a blob in ~0.2 ms, so a 12 MB plaintext window is
 # enough to absorb result pages without pinning tens of MB of document text.
@@ -83,6 +92,8 @@ _DATA_CACHE_MAX_ENTRIES = 8192
 # both the pattern and the total text one request may scan.
 MAX_REGEX_PATTERN = 256
 MAX_REGEX_SCAN_BYTES = 64 * 1024 * 1024
+REGEX_TEXT_CACHE_BYTES = 4 * 1024 * 1024
+REGEX_TEXT_CACHE_FILES = 16_384
 MAX_REGEX_QUANTIFIERS = 16
 MAX_REGEX_GROUPS = 16
 _NESTED_QUANTIFIER = re.compile(r"\([^)]{0,80}(?:\*|\+|\{[^}]*\})[^)]{0,80}\)\s*(?:\*|\+|\?|\{)")
@@ -90,6 +101,10 @@ _NESTED_QUANTIFIER = re.compile(r"\([^)]{0,80}(?:\*|\+|\{[^}]*\})[^)]{0,80}\)\s*
 # exponential too, e.g. `(a+)(b+)+$` — the first guard only sees nesting.
 _ADJACENT_QUANTIFIED = re.compile(r"\([^)]*[+*][^)]*\)\s*(?:\(|\[)?[^)]*[+*]")
 _HUGE_REPEAT = re.compile(r"\{(\d+)(?:,(\d*))?\}")
+# Ambiguous alternatives repeated together may backtrack exponentially even
+# without an inner quantifier, e.g. (a|aa)+$. Reject repeated alternation
+# conservatively; the Python stdlib matcher has no timeout.
+_REPEATED_ALTERNATIVE = re.compile(r"\([^)]*\|[^)]*\)\s*\)*\s*(?:\*|\+|\{)")
 
 
 def _regex_is_unsafe(pattern: str) -> bool:
@@ -97,7 +112,8 @@ def _regex_is_unsafe(pattern: str) -> bool:
         return True
     if pattern.count("(") > MAX_REGEX_GROUPS or pattern.count("[") > MAX_REGEX_GROUPS:
         return True
-    if _NESTED_QUANTIFIER.search(pattern) or _ADJACENT_QUANTIFIED.search(pattern):
+    if (_NESTED_QUANTIFIER.search(pattern) or _ADJACENT_QUANTIFIED.search(pattern)
+            or _REPEATED_ALTERNATIVE.search(pattern)):
         return True
     quantifiers = sum(pattern.count(ch) for ch in "*+?")
     if quantifiers > MAX_REGEX_QUANTIFIERS:
@@ -109,7 +125,7 @@ def _regex_is_unsafe(pattern: str) -> bool:
     return False
 
 
-def _data_cache_get(key: str) -> bytes | None:
+def _data_cache_get(key: tuple[object, bytes] | str) -> bytes | None:
     with _DATA_CACHE_LOCK:
         blob = _DATA_CACHE.get(key)
         if blob is not None:
@@ -117,7 +133,7 @@ def _data_cache_get(key: str) -> bytes | None:
         return blob
 
 
-def _data_cache_put(key: str, blob: bytes) -> None:
+def _data_cache_put(key: tuple[object, bytes] | str, blob: bytes) -> None:
     with _DATA_CACHE_LOCK:
         if key in _DATA_CACHE:
             return
@@ -126,8 +142,7 @@ def _data_cache_put(key: str, blob: bytes) -> None:
             # The byte budget still applies after an entry-count eviction —
             # returning here used to make the 12 MB limit dead past 8192 rows.
             _DATA_CACHE.popitem(last=False)
-        # Bytes-only accounting: strings of sizes are cheap, sum() over 8k
-        # entries is not per-query work, so track the total on the side.
+        # Recompute the byte total on insertion; both budgets must apply.
         total = 0
         for cached in _DATA_CACHE.values():
             total += len(cached)
@@ -136,18 +151,20 @@ def _data_cache_put(key: str, blob: bytes) -> None:
             total -= len(evicted)
 
 
-# Inflated blocks, keyed (hash, block index). Snippets read one 16 K block per
-# hit; the same hot documents keep paying their zlib inflate on every query
-# (~3 ms per page of results). The decoded block is the same every time the
-# hash is the same, so this is the same kind of safe LRU as `_DATA_CACHE`.
-_BLOCK_CACHE: OrderedDict[tuple[str, int], str] = OrderedDict()
+# Inflated blocks, keyed by the exact compressed block bytes. A row digest
+# or block index alone cannot establish that the current bytes are unchanged.
+_BLOCK_CACHE: OrderedDict[bytes, str] = OrderedDict()
 _BLOCK_CACHE_MAX_ENTRIES = 256
 
-# One packed-bits array per database, shared process-wide: 4.8 MB at 100k
-# files. `knn` scores these rows through per-byte lookup tables, so the ±1
-# float32 matrix (154 MB at 100k files) never needs to exist in RAM.
-_FILEVEC_CACHE: dict = {"key": None, "ids": None, "bits": None}
-_FILEVEC_LOCK = threading.Lock()
+
+def clear_text_caches() -> None:
+    """Release the process-wide plaintext caches, including decoded snippets."""
+    with packed_content.LOCK:
+        packed_content.clear()
+    with _DATA_CACHE_LOCK:
+        _DATA_CACHE.clear()
+        _BLOCK_CACHE.clear()
+
 
 # The in-RAM BM25 is a trade, not a free win: on a 298k-chunk index it took
 # 35-37 s to build and ~1.5 GB, and its query time was a wash against FTS5
@@ -172,179 +189,6 @@ INRAM_BM25_MIN_CHUNKS = 1_000
 # tokenization takes.
 BM25_QUERY_WAIT_S = 1.0
 
-SCHEMA = """
--- The directory part of a path is stored once per distinct prefix: a corpus
--- of 100k files in 100 directories wrote every folder name 1000 times over.
-CREATE TABLE IF NOT EXISTS dirs (
-    dir_id INTEGER PRIMARY KEY,
-    path   TEXT NOT NULL UNIQUE
-);
--- The file row itself: basename + dir reference. Content hashes are 32-byte
--- BLOBs, not 64-character hex strings - the hash is data, not prose.
-CREATE TABLE IF NOT EXISTS file_rows (
-    id         INTEGER PRIMARY KEY,
-    dir_id     INTEGER NOT NULL REFERENCES dirs(dir_id),
-    name       TEXT NOT NULL,
-    char_mask  INTEGER,
-    size       INTEGER NOT NULL,
-    mtime      REAL NOT NULL,
-    sha256     BLOB NOT NULL,
-    kind       TEXT NOT NULL,
-    doc_date   TEXT,
-    indexed_at REAL NOT NULL,
-    text_hash  BLOB,
-    UNIQUE(dir_id, name)
-);
-CREATE INDEX IF NOT EXISTS idx_files_text_hash ON file_rows(text_hash);
-CREATE INDEX IF NOT EXISTS idx_files_mtime ON file_rows(mtime);
-CREATE INDEX IF NOT EXISTS idx_files_size ON file_rows(size);
--- The `files` view and its INSTEAD OF triggers are created by
--- _migrate_v12, which is the only place that knows whether `files` is
--- still a legacy table or already the view.
-
-CREATE TABLE IF NOT EXISTS file_texts (
-    hash       BLOB PRIMARY KEY,
-    raw_len    INTEGER NOT NULL,
-    block_size INTEGER NOT NULL DEFAULT 0,
-    offsets    BLOB NOT NULL DEFAULT x'',
-    data       BLOB NOT NULL
-);
--- A chunk is a span into its file's text, never a copy of it. The text lives
--- once per *content*: two byte-identical documents share one `file_texts` row.
-CREATE TABLE IF NOT EXISTS chunks (
-    id      INTEGER PRIMARY KEY,
-    file_id INTEGER NOT NULL REFERENCES file_rows(id) ON DELETE CASCADE,
-    ord     INTEGER NOT NULL,
-    start   INTEGER NOT NULL,
-    len     INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file_id);
--- One vector per file, one bit per dimension: 48 bytes at 384 dims. The sign
--- pattern is what the KNN scan multiplies against a float query vector.
-CREATE TABLE IF NOT EXISTS file_vectors (
-    file_id INTEGER PRIMARY KEY REFERENCES file_rows(id) ON DELETE CASCADE,
-    dim     INTEGER NOT NULL,
-    bits    BLOB NOT NULL
-);
-CREATE TABLE IF NOT EXISTS images (
-    id         INTEGER PRIMARY KEY,
-    path       TEXT UNIQUE NOT NULL,
-    file_id    INTEGER,
-    sha256     BLOB,
-    width      INTEGER,
-    height     INTEGER,
-    size       INTEGER,
-    mtime      REAL,
-    thumb      BLOB,
-    ocr_text   TEXT,
-    ocr_engine TEXT,
-    phash      INTEGER,
-    indexed_at REAL
-);
-CREATE INDEX IF NOT EXISTS idx_images_sha ON images(sha256);
-CREATE INDEX IF NOT EXISTS idx_images_phash ON images(phash);
-CREATE INDEX IF NOT EXISTS idx_images_file ON images(file_id);
-CREATE TABLE IF NOT EXISTS vectors (
-    id         INTEGER PRIMARY KEY,
-    owner_type TEXT NOT NULL,
-    owner_id   INTEGER NOT NULL,
-    dim        INTEGER NOT NULL,
-    vec        BLOB NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_vectors_owner ON vectors(owner_type, owner_id);
-CREATE TABLE IF NOT EXISTS recent_searches (
-    q TEXT NOT NULL,
-    at REAL NOT NULL
-);
-    CREATE TABLE IF NOT EXISTS meta (
-    key   TEXT PRIMARY KEY,
-    value TEXT
-);
--- Frecency: how often a file was opened and when. One row per file, written on
--- /api/open; ranking reads it as a bonus, so a file you actually use floats up
--- without ever outranking an exact name match.
-CREATE TABLE IF NOT EXISTS usage (
-    file_id   INTEGER PRIMARY KEY REFERENCES file_rows(id) ON DELETE CASCADE,
-    opens     INTEGER NOT NULL DEFAULT 0,
-    last_open REAL NOT NULL DEFAULT 0
-);
-
--- The personal layer: what makes this install *yours*. kensaku keeps pinned
--- files, saved searches and a personal dictionary; these are the same three
--- things, in the same file as the index, so they survive a reinstall of the
--- application and never leave the machine.
-CREATE TABLE IF NOT EXISTS pins (
-    file_id  INTEGER PRIMARY KEY REFERENCES file_rows(id) ON DELETE CASCADE,
-    added_at REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS saved (
-    id        INTEGER PRIMARY KEY,
-    query     TEXT NOT NULL,
-    label     TEXT NOT NULL DEFAULT '',
-    created   REAL NOT NULL,
-    used      INTEGER NOT NULL DEFAULT 0,
-    last_used REAL NOT NULL DEFAULT 0
-);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_saved_query ON saved(query);
-CREATE TABLE IF NOT EXISTS aliases (
-    alias  TEXT PRIMARY KEY,
-    expand TEXT NOT NULL
-);
--- Tags are the user's own words about a file ("invoice", "tax 2025"). Any
--- number per file; the filters are an AND so two tags narrow, not widen.
-CREATE TABLE IF NOT EXISTS tags (
-    file_id  INTEGER NOT NULL REFERENCES file_rows(id) ON DELETE CASCADE,
-    tag      TEXT NOT NULL,
-    added_at REAL NOT NULL,
-    PRIMARY KEY (file_id, tag)
-);
-CREATE INDEX IF NOT EXISTS idx_tags_tag ON tags(tag);
--- A note is a sentence a human wrote about a file. kensaku has no answer to
--- "why did I keep this?" — this is ours, stored beside the index like the
--- rest of the personal layer.
-CREATE TABLE IF NOT EXISTS notes (
-    file_id  INTEGER PRIMARY KEY REFERENCES file_rows(id) ON DELETE CASCADE,
-    text     TEXT NOT NULL,
-    added_at REAL NOT NULL
-);
--- A tag can wear a colour: the row's dot in the UI and the drawer chip use
--- it, and the colour travels with the tag, not the file.
-CREATE TABLE IF NOT EXISTS tag_colors (
-    tag    TEXT PRIMARY KEY,
-    color  TEXT NOT NULL
-);
--- A collection is a named set of files, like a playlist: "Project X", "To
--- read". Membership is many-to-many; the order is the moment a file joined.
-CREATE TABLE IF NOT EXISTS collections (
-    id      INTEGER PRIMARY KEY,
-    name    TEXT NOT NULL UNIQUE,
-    created REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS collection_files (
-    collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
-    file_id       INTEGER NOT NULL REFERENCES file_rows(id) ON DELETE CASCADE,
-    added_at      REAL NOT NULL,
-    PRIMARY KEY (collection_id, file_id)
-);
-CREATE INDEX IF NOT EXISTS idx_collection_files_file ON collection_files(file_id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_collections_name
-    ON collections(name COLLATE NOCASE);
--- Code definitions, extracted at index time. kensaku parses with tree-sitter
--- and finds functions, classes and structs; this is the same feature without a
--- parser dependency: a per-language pattern table that only fires on lines that
--- look like a definition.
-CREATE TABLE IF NOT EXISTS symbols (
-    id      INTEGER PRIMARY KEY,
-    file_id INTEGER NOT NULL REFERENCES file_rows(id) ON DELETE CASCADE,
-    name    TEXT NOT NULL,
-    lowered TEXT NOT NULL,
-    kind    TEXT NOT NULL,
-    line    INTEGER NOT NULL,
-    text    TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(lowered);
-CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_id);
-"""
 
 # Columns added after the first release. `files.name` and `files.char_mask` are
 # denormalised on purpose: fuzzy name matching scans every file, and computing
@@ -389,6 +233,8 @@ def char_mask(text: str) -> int:
     before the expensive matcher runs. Collisions are harmless: the mask only
     produces false positives, never false negatives.
     """
+    if _rust_char_mask_lowered is not None:
+        return int(_rust_char_mask_lowered(text.lower()))
     mask = 0
     for ch in text.lower():
         if "a" <= ch <= "z":
@@ -505,19 +351,6 @@ def normalize_path(path: str) -> str:
     return re.sub(r"/{2,}", "/", path.replace("\\", "/")).rstrip("/").casefold()
 
 
-def _reraises_unless_missing(exc: sqlite3.OperationalError) -> None:
-    """Only "no such table" means "this index predates the feature".
-
-    Every personal-layer read is wrapped in a try because an old index has no
-    `pins` table and must still open. But a locked database raises the same
-    exception class, and swallowing it turned a busy index into "you have
-    nothing pinned" — a wrong answer that looks like a real one. So the guard
-    covers the missing table and nothing else.
-    """
-    if "no such table" not in str(exc).lower():
-        raise exc
-
-
 def _regexp(pattern: str, value: str | None) -> bool:
     if value is None:
         return False
@@ -553,22 +386,6 @@ FTS_PLAIN_SQL = (
 # reads it instead of keeping a 3-gram table (which cost 778 MB here).
 VOCAB_SQL = "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vocab USING fts5vocab(chunks_fts, 'col')"
 
-
-
-def _meta(conn: sqlite3.Connection, key: str) -> str | None:
-    try:
-        row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
-    except sqlite3.Error:
-        return None
-    return row[0] if row else None
-
-
-def _set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
-    conn.execute(
-        "INSERT INTO meta(key, value) VALUES(?, ?) "
-        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        (key, value),
-    )
 
 
 def _image_vec_table(dim: int) -> str:
@@ -715,6 +532,12 @@ def _migrate_connection(conn: sqlite3.Connection) -> None:
             _migrate_v11(conn)
     if version < 12:
         _migrate_v12(conn)
+    # Additive bookkeeping: the old `files` view/API is unchanged. Legacy
+    # rows remain unknown until an actual date probe succeeds.
+    _add_columns(conn, "file_rows", {
+        "doc_date_checked_year": "INTEGER NOT NULL DEFAULT 0",
+        "doc_date_checked_hash": "BLOB",
+    })
     _ensure_fts(conn)
     if version < 9:
         # The dropped tiers (778 MB of trigram, 17 MB of CJK, the chunk text
@@ -724,7 +547,8 @@ def _migrate_connection(conn: sqlite3.Connection) -> None:
             conn.execute("VACUUM")
         except sqlite3.Error:
             pass
-    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    if version != SCHEMA_VERSION:
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
 def _quantize_vector_rows(conn: sqlite3.Connection, batch: int = 4000) -> None:
@@ -769,47 +593,12 @@ def _quantize_vector_rows(conn: sqlite3.Connection, batch: int = 4000) -> None:
         conn.rollback()  # a read-only file keeps its float32 rows; readers cope
 
 
-# A document's text is compressed in fixed-size *character* blocks rather than
-# one stream: a snippet then costs one 16 KB block instead of inflating the
-# whole file. 16 384 characters is ~48 KB of UTF-8 here and still well inside
-# zlib's 32 KB window, so the ratio is within a couple of percent of one stream.
-TEXT_BLOCK_CHARS = 16384
-
-
-def _pack_text(text: str) -> tuple[bytes, int, int, bytes, bytes]:
-    """(content hash, length, block size, block offsets, compressed blocks).
-
-    zlib, not zstd: it is in the standard library, so the frozen build and a
-    bare `python -m core` behave the same. Level 6 lands within a few percent
-    of zstd on prose and costs ~58 MB instead of the 322 MB of raw UTF-8.
-    Packing runs in the extraction workers, which are never the indexing
-    bottleneck, so the extra level costs no wall time; level 3 was measured
-    5 MB larger on the benchmark corpus for no speedup.
-    """
-    digest = hashlib.sha256(text.encode("utf-8")).digest()
-    offsets = [0]
-    blocks: list[bytes] = []
-    total = 0
-    for start in range(0, len(text), TEXT_BLOCK_CHARS):
-        block = zlib.compress(text[start:start + TEXT_BLOCK_CHARS].encode("utf-8"), 6)
-        blocks.append(block)
-        total += len(block)
-        offsets.append(total)
-    return (
-        digest,
-        len(text),
-        TEXT_BLOCK_CHARS,
-        np.asarray(offsets, dtype=np.int32).tobytes(),
-        b"".join(blocks),
-    )
-
-
 def _data_of(row) -> bytes:
     """`file_texts.data`, unsealed when paranoid mode sealed it.
 
     Sealed rows carry the `AFS1` prefix, so the check costs nothing and both
     layouts answer through the same call sites. Decrypted blobs go through the
-    hash-keyed LRU: a warm query that touches the same documents as the last
+    vault- and ciphertext-bound LRU: a warm query that touches the same documents as the last
     one should not pay for their decryption twice."""
     data = row["data"]
     if not vault_mod.Vault.is_sealed(data):
@@ -820,29 +609,13 @@ def _data_of(row) -> bytes:
             "the index is sealed but the vault key is not loaded; "
             "run 'autofind seal status' or restore vault.key"
         )
-    digest = None
-    try:
-        digest = row["hash"]
-    except (IndexError, KeyError):
-        pass
-    if digest:
-        cached = _data_cache_get(digest)
-        if cached is not None:
-            return cached
-        plain = vault.open_bytes(data)
-        _data_cache_put(digest, plain)
-        return plain
-    return vault.open_bytes(data)
-
-
-def _unpack_text(blob: bytes | None) -> str:
-    """A whole document from a legacy single-stream blob."""
-    if not blob:
-        return ""
-    try:
-        return zlib.decompress(blob).decode("utf-8", "replace")
-    except zlib.error:
-        return ""
+    cache_key = (vault.cache_identity, hashlib.sha256(data).digest())
+    cached = _data_cache_get(cache_key)
+    if cached is not None:
+        return cached
+    plain = vault.open_bytes(data)
+    _data_cache_put(cache_key, plain)
+    return plain
 
 
 def _row_slice(row: sqlite3.Row, start: int, end: int) -> str:
@@ -871,29 +644,22 @@ def _row_slice(row: sqlite3.Row, start: int, end: int) -> str:
         return _unpack_text(data)[start:end]
     first = start // block_size
     last = min((end - 1) // block_size, len(table) - 2)
-    digest = None
-    try:
-        digest = row["hash"]
-    except (IndexError, KeyError):
-        pass
     parts: list[str] = []
     for index in range(first, last + 1):
         lo, hi = int(table[index]), int(table[index + 1])
-        cache_key = (digest, index) if digest else None
-        block = None
-        if cache_key is not None:
-            with _DATA_CACHE_LOCK:
-                block = _BLOCK_CACHE.get(cache_key)
+        compressed = data[lo:hi]
+        cache_key = hashlib.sha256(compressed).digest()
+        with _DATA_CACHE_LOCK:
+            block = _BLOCK_CACHE.get(cache_key)
         if block is None:
             try:
-                block = zlib.decompress(data[lo:hi]).decode("utf-8", "replace")
+                block = zlib.decompress(compressed).decode("utf-8", "replace")
             except zlib.error:
                 return ""
-            if cache_key is not None:
-                with _DATA_CACHE_LOCK:
-                    _BLOCK_CACHE[cache_key] = block
-                    while len(_BLOCK_CACHE) > _BLOCK_CACHE_MAX_ENTRIES:
-                        _BLOCK_CACHE.popitem(last=False)
+            with _DATA_CACHE_LOCK:
+                _BLOCK_CACHE[cache_key] = block
+                while len(_BLOCK_CACHE) > _BLOCK_CACHE_MAX_ENTRIES:
+                    _BLOCK_CACHE.popitem(last=False)
         base = index * block_size
         a = max(start - base, 0)
         b = min(end - base, len(block))
@@ -908,7 +674,13 @@ def _row_text(row: sqlite3.Row) -> str:
         return ""
     if not int(row["block_size"] or 0):
         return _unpack_text(data)
-    return _row_slice(row, 0, int(row["raw_len"] or 0))
+    offsets = row["offsets"]
+    # Short documents use one stream. When it covers the entire blob, the
+    # block slicer would only redo decryption checks and copy the same text.
+    length = max(0, int(row["raw_len"] or 0))
+    if offsets == struct.pack("=ii", 0, len(data)):
+        return _unpack_text(data)[:length]
+    return _row_slice(row, 0, length)
 
 
 def _text_row(conn: sqlite3.Connection, digest: str | None) -> sqlite3.Row | None:
@@ -1325,6 +1097,13 @@ def _migrate_v11(conn: sqlite3.Connection) -> None:
     _migrate_v10(conn)
 
 
+_DOC_DATE_UNKNOWN = object()
+
+
+class FileWriteTransactionLost(RuntimeError):
+    """SQLite aborted the containing batch; continuing would lose earlier rows."""
+
+
 class Store:
     @staticmethod
     def _close_on_failed_open(method):
@@ -1369,20 +1148,37 @@ class Store:
         else:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        # Do this before schema setup/migrations; a future database must not
+        # be opened and silently stamped with this older schema version.
+        if self._schema_version() > SCHEMA_VERSION:
+            raise ValueError("index was made by a newer AutoFind; update this app first")
+        self._packed_file_identity = packed_content.identity(self.path)
+        self._generation_identity = store_generation.file_identity(self.path)
+        # Fuzzy and lexical channels can share this SQLite connection. Never
+        # execute the same prepared clock statement concurrently.
+        self._generation_lock = threading.Lock()
+        self._generation_version = None
+        self._generation_batch_started = False
         self.conn.row_factory = sqlite3.Row
         self.conn.create_function("regexp", 2, _regexp, deterministic=True)
         self._vec_key: tuple | None = None
+        self._regex_texts: list[tuple[int, str]] = []
+        self._regex_text_version: int | None = None
+        self._regex_text_bytes = 0
+        self._regex_text_complete = False
         self._vec_gen = 0  # bumped by `_invalidate_vectors`, part of that key
         # The indexer's decide phase already proved these paths absent from the
         # table. A writer can then skip the "did this file exist?" queries and
         # the old-chunks cleanup for them — ~5 SQL round-trips per file on a
         # fresh index, which measured as the largest single wall cost.
         self._new_paths: set[str] = set()
-        self._dir_ids: dict[str, int] = {}
+        self._pending_fts_rows: list[tuple[int, str]] = []
         self._file_key: tuple[int, int] | None = None
+        self._response_cache_nonce: str | None = None
         self._checkout = None  # the pack this Store currently holds from PACKS
         self.dim = dim
         self._fts_delete = True  # contentless FTS supports DELETE FROM
+        self._sealed: bool | None = None
         vecstore.PACKS.ref(self.path)
         self._vec_backend = "filebin"
         self._image_vec_backend = "blob"
@@ -1418,8 +1214,12 @@ class Store:
             self.conn.execute("PRAGMA foreign_keys=ON")
             self.conn.executescript(SCHEMA)
             self._migrate()
+            # Relocation probes the digest for each indexed file.
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_files_sha256 ON file_rows(sha256)")
             self._check_embedder(embedder, dim)
             self._vec_backend = self._setup_vectors(dim, writable=True)
+            file_vector_store.install_revision_tracking(self.conn)
+            self._generation_version = store_generation.install(self.conn)
         else:
             if self._schema_version() < SCHEMA_VERSION:
                 # A reader that opens an index built by an older version still has
@@ -1430,8 +1230,9 @@ class Store:
             # model silently produced vectors in the wrong space.
             self._check_embedder(embedder, dim)
             self._vec_backend = self._setup_vectors(dim, writable=False)
+        self._sealed = self._meta_flag("sealed", False)
         self._fts_delete = self._meta_flag("fts_delete", True)
-        self.conn.commit()
+        self._commit_transaction()
 
     def _meta_flag(self, key: str, default: bool) -> bool:
         value = _meta(self.conn, key)
@@ -1476,27 +1277,10 @@ class Store:
             return 0
 
     def _migrate_externally(self) -> None:
-        conn = None
-        try:
-            conn = sqlite3.connect(str(self.path))
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(SCHEMA)
-            _migrate_connection(conn)
-            # Vector migration is deliberately NOT here: it depends on the
-            # backend the caller asked for, and running it eagerly copied 217k
-            # vectors into vec0 on every upgrade (7.6 s, +333 MB) for users who
-            # never selected that backend.
-            conn.commit()
-        except sqlite3.Error:
-            pass  # genuinely read-only file: the tolerant queries below cope
-        finally:
-            if conn is not None:
-                conn.close()
+        upgrade_readonly_database(self.path, SCHEMA, _migrate_connection)
 
     def _migrate(self) -> None:
         _migrate_connection(self.conn)
-        self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def _check_embedder(self, embedder: str, dim: int) -> None:
         stored = self.get_meta("embedder")
@@ -1548,50 +1332,28 @@ class Store:
     @property
     def sealed(self) -> bool:
         """Paranoid mode: content blobs are sealed at rest."""
+        cached = self._sealed
+        if not self.readonly and cached is not None:
+            return cached
         try:
-            return self._meta_flag("sealed", False)
+            cached = self._meta_flag("sealed", False)
+            if not self.readonly:
+                self._sealed = cached
+            return cached
         except Exception:
             return False
 
     def save_search_query(self, q: str) -> None:
-        """Store a search query in the recent searches table (max 10).
-
-        A repeat of the newest entry writes nothing: the client fires a search
-        per settled keystroke, and every one of those commits moves the WAL,
-        which the BM25 stamp check treats as corpus churn."""
-        import time as _t
-        clean = q.strip()
-        if not clean:
-            return
-        last = self.conn.execute(
-            "SELECT q FROM recent_searches ORDER BY at DESC LIMIT 1"
-        ).fetchone()
-        if last is not None and str(last[0]) == clean:
-            return
-        self.conn.execute(
-            "INSERT INTO recent_searches(q, at) VALUES(?, ?)",
-            (clean, _t.time())
-        )
-        # `at` is unix seconds, so two searches in the same second tie. Keying
-        # the trim on `at` deleted every row with that timestamp (or kept more
-        # than ten); rowid is the unique tie-breaker.
-        self.conn.execute(
-            "DELETE FROM recent_searches WHERE rowid NOT IN "
-            "(SELECT rowid FROM recent_searches ORDER BY at DESC, rowid DESC LIMIT 10)"
-        )
-        # The only caller is Handler._write, which commits once for the whole
-        # action. A second commit here moves the WAL for no reason.
+        """Store a search query in the recent searches table (max 10)."""
+        personal_store.save_search_query(self.conn, q)
 
     def get_meta(self, key: str) -> str | None:
-        row = self.conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
-        return row["value"] if row else None
+        return _get_meta(self.conn, key)
 
     def set_meta(self, key: str, value: str) -> None:
-        self.conn.execute(
-            "INSERT INTO meta(key, value) VALUES(?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (key, value),
-        )
+        _set_meta(self.conn, key, value)
+        if key == "sealed":
+            self._sealed = value == "1"
 
     # ----------------------------------------------------------------- files
 
@@ -1613,6 +1375,21 @@ class Store:
     def file_by_id(self, file_id: int) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
 
+    def file_stats_batch(self, paths: Sequence[str]) -> list[sqlite3.Row]:
+        """Return file size and mtime in input order for scanner entries."""
+        if not paths:
+            return []
+        wanted = [(position, *_split_path(path)) for position, path in enumerate(paths)]
+        values = ",".join(["(?,?,?)"] * len(wanted))
+        return self.conn.execute(
+            f"WITH wanted(position, directory, name) AS (VALUES {values}) "
+            "SELECT r.size, r.mtime, r.sha256 FROM wanted "
+            "LEFT JOIN dirs d ON d.path = wanted.directory "
+            "LEFT JOIN file_rows r ON r.dir_id = d.dir_id AND r.name = wanted.name "
+            "ORDER BY wanted.position",
+            tuple(value for item in wanted for value in item),
+        ).fetchall()
+
     def mark_new(self, path: str) -> None:
         """Remember a path the caller proved absent, enabling the insert fast
         path used by a first-time index run."""
@@ -1624,6 +1401,54 @@ class Store:
     def end_new(self, path: str) -> None:
         self._new_paths.discard(os.path.normcase(str(path)))
 
+    def _begin_write(self) -> None:
+        if not self.conn.in_transaction:
+            self.conn.execute("BEGIN IMMEDIATE")
+            self._generation_batch_started = (
+                getattr(self, "_generation_version", None) == 2 and store_generation.begin_batch(self.conn)
+            )
+
+    @contextmanager
+    def file_savepoint(self) -> Iterator[None]:
+        """Roll back just one failed file without committing earlier batch rows."""
+        self._begin_write()
+        # A flush can rebind the pending FTS list while the savepoint is open.
+        # Its prior rows are undone by SQLite rollback, so restore the original
+        # buffer and trim rows from the failed file. No per-file list copy.
+        pending = self._pending_fts_rows
+        pending_count = len(pending)
+        self.conn.execute("SAVEPOINT autofind_file_write")
+        try:
+            yield
+            self.conn.execute("RELEASE autofind_file_write")
+        except BaseException:
+            try:
+                self.conn.execute("ROLLBACK TO autofind_file_write")
+                self.conn.execute("RELEASE autofind_file_write")
+            except sqlite3.Error as rollback_error:
+                # SQLITE_FULL/ROLLBACK may have already aborted the entire
+                # batch. Do not silently continue and claim prior rows saved.
+                self.rollback()
+                raise FileWriteTransactionLost("SQLite lost the indexing batch") from rollback_error
+            del pending[pending_count:]
+            self._pending_fts_rows = pending
+            self._invalidate_vectors()
+            raise
+
+    def _dir_id_for_path(self, dirpath: str) -> int:
+        # A dirs row id can be deleted/reused by another writer. Resolve the
+        # path while holding this transaction's write lock; a process-local
+        # id cache (even checked by data_version before BEGIN) cannot prove
+        # the id still denotes this directory.
+        self._begin_write()
+        found = self.conn.execute(
+            "SELECT dir_id FROM dirs WHERE path = ?", (dirpath,),
+        ).fetchone()
+        if found is None:
+            self.conn.execute("INSERT INTO dirs(path) VALUES(?)", (dirpath,))
+            found = self.conn.execute("SELECT dir_id FROM dirs WHERE path = ?", (dirpath,)).fetchone()
+        return int(found[0])
+
     def upsert_file(
         self, path: str, size: int, mtime: float, sha256: str, kind: str,
         doc_date: str | None = None,
@@ -1631,16 +1456,7 @@ class Store:
         # Writes go straight to dirs+file_rows: SQLite refuses an UPSERT
         # against the `files` view, and this is the one writer that needs it.
         dirpath, name = _split_path(path)
-        dir_id = self._dir_ids.get(dirpath)
-        if dir_id is None:
-            self.conn.execute(
-                "INSERT INTO dirs(path) VALUES(?) ON CONFLICT(path) DO NOTHING",
-                (dirpath,),
-            )
-            dir_id = int(self.conn.execute(
-                "SELECT dir_id FROM dirs WHERE path = ?", (dirpath,)
-            ).fetchone()[0])
-            self._dir_ids[dirpath] = dir_id
+        dir_id = self._dir_id_for_path(dirpath)
         values = (
             dir_id, name, char_mask(name), size, mtime, sha256, kind, doc_date, time.time()
         )
@@ -1654,19 +1470,64 @@ class Store:
                 values,
             )
             return int(cursor.lastrowid or 0)
-        self.conn.execute(
+        sql = (
             "INSERT INTO file_rows(dir_id, name, char_mask, size, mtime, sha256, kind, doc_date, indexed_at) "
             "VALUES(?,?,?,?,?,?,?,?,?) "
             "ON CONFLICT(dir_id, name) DO UPDATE SET char_mask=excluded.char_mask, "
             "size=excluded.size, mtime=excluded.mtime, sha256=excluded.sha256, "
             "kind=excluded.kind, doc_date=COALESCE(excluded.doc_date, doc_date), "
-            "indexed_at=excluded.indexed_at",
-            values,
+            "indexed_at=excluded.indexed_at"
         )
+        if sqlite3.sqlite_version_info >= (3, 35, 0):
+            return int(self.conn.execute(sql + " RETURNING id", values).fetchone()[0])
+        self.conn.execute(sql, values)
         row = self.conn.execute(
             "SELECT id FROM file_rows WHERE dir_id = ? AND name = ?", (dir_id, name)
         ).fetchone()
         return int(row["id"])
+
+    def upsert_prepared_file(
+        self, path: str, size: int, mtime: float, sha256, kind: str,
+        doc_date: str | None = None, *, expect_new: bool = False,
+    ) -> tuple[int, bool]:
+        """Return the persisted ID and whether this transaction inserted it.
+
+        The scan's absence hint is not authoritative. Under the writer lock,
+        use a conflict-safe insert, falling back to an update when another
+        writer has since created the path. Only an actual insert may skip
+        clearing old chunks/metadata in the prepared persistence adapter.
+        """
+        if not expect_new:
+            return self.upsert_file(path, size, mtime, sha256, kind, doc_date), False
+        dirpath, name = _split_path(path)
+        dir_id = self._dir_id_for_path(dirpath)
+        cursor = self.conn.execute(
+            "INSERT INTO file_rows(dir_id, name, char_mask, size, mtime, sha256, kind, doc_date, indexed_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(dir_id, name) DO NOTHING",
+            (dir_id, name, char_mask(name), size, mtime, sha256, kind, doc_date, time.time()),
+        )
+        if cursor.rowcount == 1:
+            return int(cursor.lastrowid or 0), True
+        self.end_new(path)
+        return self.upsert_file(path, size, mtime, sha256, kind, doc_date), False
+
+    def refresh_indexed_metadata(
+        self, file_id: int, size: int, mtime: float, kind: str, sha256,
+    ) -> None:
+        """Touch only metadata of a same-digest row verified under the write lock."""
+        self._begin_write()
+        self.conn.execute(
+            "UPDATE file_rows SET size=?, mtime=?, kind=?, indexed_at=? WHERE id=?",
+            (size, mtime, kind, time.time(), int(file_id)),
+        )
+        if kind == "image":
+            # A canonical image twin relies on these stamps agreeing with the
+            # same digest in file_rows. Do not retain obsolete image metadata.
+            self.conn.execute(
+                "UPDATE images SET size=?, mtime=? WHERE file_id=? AND sha256=? "
+                "AND (size<>? OR mtime<>?)",
+                (size, mtime, int(file_id), sha256, size, mtime),
+            )
 
     def relocate_stale(self, sha256: str, new_path: str) -> int | None:
         """Move a stale row with the same bytes to ``new_path``, keeping its id.
@@ -1679,6 +1540,7 @@ class Store:
         """
         if not sha256 or not new_path:
             return None
+        self._begin_write()
         rows = self.conn.execute(
             "SELECT id, path FROM files WHERE sha256 = ?", (sha256,)
         ).fetchall()
@@ -1688,20 +1550,10 @@ class Store:
                 continue
             if Path(old_path).exists():
                 continue
+            if self.get_file(new_path) is not None:
+                return None  # preserve an already-indexed destination's own ID
             dirpath, name = _split_path(new_path)
-            dir_id = self._dir_ids.get(dirpath)
-            if dir_id is None:
-                self.conn.execute(
-                    "INSERT INTO dirs(path) VALUES(?) ON CONFLICT(path) DO NOTHING",
-                    (dirpath,),
-                )
-                found = self.conn.execute(
-                    "SELECT dir_id FROM dirs WHERE path = ?", (dirpath,)
-                ).fetchone()
-                if found is None:
-                    continue
-                dir_id = int(found["dir_id"])
-                self._dir_ids[dirpath] = dir_id
+            dir_id = self._dir_id_for_path(dirpath)
             self.conn.execute(
                 "UPDATE file_rows SET dir_id = ?, name = ?, char_mask = ? WHERE id = ?",
                 (dir_id, name, char_mask(name), int(row["id"])),
@@ -1709,6 +1561,8 @@ class Store:
             self.conn.execute(
                 "UPDATE images SET path = ? WHERE file_id = ?", (new_path, int(row["id"]))
             )
+            _set_meta(self.conn, "name_path_revision", str(int(_meta(self.conn, "name_path_revision") or 0) + 1))
+            self.end_new(new_path)
             return int(row["id"])
         return None
 
@@ -1724,18 +1578,50 @@ class Store:
         ).fetchall()
         return {int(row["id"]): str(row["doc_date"]) for row in rows}
 
-    def files_without_doc_date(self, limit: int = 3000) -> list[int]:
-        return [
-            int(row["id"])
-            for row in self.conn.execute(
-                "SELECT id FROM files WHERE doc_date IS NULL LIMIT ?", (limit,)
-            )
-        ]
+    def pending_doc_date_rows(self, limit: int = 3000, after_id: int = 0):
+        """Only rows whose content/year has not been successfully examined."""
+        return self.conn.execute(
+            "SELECT id,text_hash FROM file_rows WHERE id>? AND doc_date IS NULL "
+            "AND text_hash IS NOT NULL AND (doc_date_checked_year<>? OR doc_date_checked_hash IS NOT text_hash) "
+            "ORDER BY id LIMIT ?", (int(after_id), date.today().year, int(limit)),
+        ).fetchall()
 
-    def set_doc_date(self, file_id: int, doc_date: str) -> None:
+    def files_without_doc_date(self, limit: int = 3000) -> list[int]:
+        return [int(row["id"]) for row in self.pending_doc_date_rows(limit)]
+
+    def set_doc_date(self, file_id: int, doc_date: str | None) -> None:
+        # An explicit metadata assignment does not prove a negative probe.
+        # Avoid the files view's wide UPDATE trigger and no-op assignments.
         self.conn.execute(
-            "UPDATE files SET doc_date = ? WHERE id = ?", (doc_date, int(file_id))
+            "UPDATE file_rows SET doc_date=?,doc_date_checked_year=0,doc_date_checked_hash=NULL "
+            "WHERE id=? AND (doc_date IS NOT ? OR doc_date_checked_year<>0 OR doc_date_checked_hash IS NOT NULL)",
+            (doc_date, int(file_id), doc_date),
         )
+
+    def record_doc_date_probe(self, file_id: int, text_hash, doc_date: str | None) -> bool:
+        """Stamp a successful probe of exactly this file content and year."""
+        result = self.conn.execute(
+            "UPDATE file_rows SET doc_date=?,doc_date_checked_year=?,doc_date_checked_hash=? "
+            "WHERE id=? AND text_hash=? AND doc_date IS NULL",
+            (doc_date, date.today().year if doc_date is None else 0,
+             text_hash if doc_date is None else None, int(file_id), text_hash),
+        )
+        return result.rowcount == 1
+
+    def _set_text_reference(self, file_id: int, digest, doc_date) -> None:
+        # Merge date and receipt into the already-required content reference
+        # write. Generic callers that did not examine a date reset the receipt.
+        if doc_date is _DOC_DATE_UNKNOWN:
+            self.conn.execute(
+                "UPDATE file_rows SET text_hash=?,doc_date_checked_year=0,doc_date_checked_hash=NULL WHERE id=?",
+                (digest, int(file_id)),
+            )
+        else:
+            self.conn.execute(
+                "UPDATE file_rows SET text_hash=?,doc_date=?,doc_date_checked_year=?,doc_date_checked_hash=? WHERE id=?",
+                (digest, doc_date, date.today().year if doc_date is None and digest is not None else 0,
+                 digest if doc_date is None else None, int(file_id)),
+            )
 
     def chunk_heads(self, file_id: int, limit: int = 3) -> str:
         """The first chunks' text: a document's date lives in its header."""
@@ -1746,6 +1632,16 @@ class Store:
         ).fetchall()
         if not rows:
             return ""
+        if os.environ.get("AUTOFIND_HEADER_SLICE", "0").strip().lower() in {"1", "true", "yes", "on"}:
+            stored = _text_row(self.conn, rows[0]["text_hash"])
+            spans = [(int(row["start"]), int(row["start"]) + int(row["len"])) for row in rows]
+            if stored is not None and all(0 <= start <= end for start, end in spans):
+                # Preserve the exact existing concatenation, including overlap
+                # and newlines. Inflate only blocks intersecting these spans.
+                first = min(start for start, _ in spans)
+                last = max(end for _, end in spans)
+                text = _row_slice(stored, first, last)
+                return "\n".join(text[start - first:end - first] for start, end in spans)
         text = self.text_of(rows[0]["text_hash"])
         return "\n".join(
             text[int(row["start"]):int(row["start"]) + int(row["len"])] for row in rows
@@ -1784,6 +1680,31 @@ class Store:
         ).fetchone()
         return self.text_of(row["text_hash"]) if row else ""
 
+    def packed_negative_mask(self, ids: np.ndarray, terms: list[str]) -> np.ndarray | None:
+        if not packed_content.LOCK.acquire(blocking=False):
+            return None
+        try:
+            return packed_content.allowed_mask(self, ids, terms)
+        finally:
+            packed_content.LOCK.release()
+
+    def iter_file_texts(self, ids: Iterable[int]) -> Iterator[tuple[int, str]]:
+        """Stream full texts for candidate files, including those without text.
+
+        Batch only the metadata lookup; SQLite iterates compressed documents
+        one at a time so broad explicit filters do not inflate the whole index.
+        """
+        wanted = list(ids)
+        for start in range(0, len(wanted), 200):
+            batch = wanted[start:start + 200]
+            rows = self.conn.execute(
+                "SELECT f.id AS file_id, t.hash, t.raw_len, t.block_size, t.offsets, t.data "
+                "FROM files f LEFT JOIN file_texts t ON t.hash = f.text_hash "
+                f"WHERE f.id IN ({','.join('?' * len(batch))})", batch,
+            )
+            for row in rows:
+                yield int(row["file_id"]), _row_text(row) if row["hash"] is not None else ""
+
     def replace_chunks(
         self,
         file_id: int,
@@ -1792,6 +1713,7 @@ class Store:
         vectors: np.ndarray | None = None,
         packed: tuple[bytes, int, int, bytes, bytes] | None = None,
         fresh: bool = False,
+        *, doc_date: str | object | None = _DOC_DATE_UNKNOWN,
     ) -> int:
         """Write one document: its text once, its chunk spans, its vector.
 
@@ -1802,6 +1724,8 @@ class Store:
 
         `vectors` may be one document vector, a per-chunk matrix (mean-pooled
         here) or None. Only the file-level result is stored.
+        `doc_date=None` means extraction examined the date and found none;
+        omitting doc_date leaves it unknown for compatibility backfill.
         """
         if isinstance(spans, np.ndarray):
             # Older callers pass the vector matrix as the third positional
@@ -1825,8 +1749,9 @@ class Store:
             spans = chunk_spans(document)
         if not fresh:
             self._drop_chunks_of(file_id)
+        _set_meta(self.conn, "bm25_content_revision", str(time.time_ns()))
         if not document or not spans:
-            self.conn.execute("UPDATE files SET text_hash = NULL WHERE id = ?", (int(file_id),))
+            self._set_text_reference(file_id, None, doc_date)
             self._invalidate_vectors()
             return 0
 
@@ -1849,30 +1774,35 @@ class Store:
             "VALUES(?,?,?,?,?) ON CONFLICT(hash) DO NOTHING",
             (digest, raw_len, block_size, offsets, data),
         )
-        self.conn.execute(
-            "UPDATE files SET text_hash = ? WHERE id = ?", (digest, int(file_id))
-        )
-        self.conn.executemany(
-            "INSERT INTO chunks(file_id, ord, start, len) VALUES(?,?,?,?)",
-            [
-                (int(file_id), order, int(start), int(end) - int(start))
-                for order, (start, end) in enumerate(spans)
-            ],
-        )
-        # One writer owns this connection, so the rows just inserted occupy the
-        # last `len(spans)` rowids. last_insert_rowid() is O(1); the old
-        # SELECT-by-file_id paid an index lookup for every single document.
-        last_id = int(self.conn.execute("SELECT last_insert_rowid()").fetchone()[0])
-        count = len(spans)
+        self._set_text_reference(file_id, digest, doc_date)
+        chunk_rows = [
+            (int(file_id), order, int(start), int(end) - int(start))
+            for order, (start, end) in enumerate(spans)
+        ]
+        if len(chunk_rows) == 1:
+            last_id = int(cast(int, self.conn.execute(
+                "INSERT INTO chunks(file_id, ord, start, len) VALUES(?,?,?,?)",
+                chunk_rows[0],
+            ).lastrowid))
+        else:
+            self.conn.executemany(
+                "INSERT INTO chunks(file_id, ord, start, len) VALUES(?,?,?,?)",
+                chunk_rows,
+            )
+            # One writer owns this connection, so these rows occupy the final
+            # `len(chunk_rows)` rowids. Keep the existing batched path for files
+            # split into several chunks.
+            last_id = int(self.conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        count = len(chunk_rows)
         chunk_ids = list(range(last_id - count + 1, last_id + 1))
         if not self.sealed:
-            self.conn.executemany(
-                "INSERT INTO chunks_fts(rowid, text) VALUES(?,?)",
-                [
-                    (chunk_id, cjk_bigrams(document[int(start):int(end)]))
-                    for chunk_id, (start, end) in zip(chunk_ids, spans)
-                ],
-            )
+            fts_rows = [
+                (chunk_id, cjk_bigrams(document[int(start):int(end)]))
+                for chunk_id, (start, end) in zip(chunk_ids, spans)
+            ]
+            self._pending_fts_rows.extend(fts_rows)
+            if len(self._pending_fts_rows) >= FTS_WRITE_BATCH_ROWS:
+                self._flush_pending_fts()
         if vectors is not None:
             vector = filevec.mean_pool(np.asarray(vectors, dtype=np.float32))
             if vector.size:
@@ -1885,6 +1815,7 @@ class Store:
         return len(chunk_ids)
 
     def _drop_chunks_of(self, file_id: int) -> None:
+        self._flush_pending_fts()
         file_id = int(file_id)
         row = self.conn.execute(
             "SELECT text_hash FROM files WHERE id = ?", (file_id,)
@@ -1931,20 +1862,34 @@ class Store:
             if still is None:
                 self.conn.execute("DELETE FROM file_texts WHERE hash = ?", (old_hash,))
 
-    def drop_file(self, file_id: int) -> None:
-        self._drop_chunks_of(file_id)
+    def _drop_image_of(self, file_id: int) -> None:
         image = self.conn.execute("SELECT id FROM images WHERE file_id = ?", (file_id,)).fetchone()
         if image:
+            image_id = int(image["id"])
             self.conn.execute(
-                "DELETE FROM vectors WHERE owner_type='image' AND owner_id = ?", (int(image["id"]),)
+                "DELETE FROM vectors WHERE owner_type='image' AND owner_id = ?", (image_id,)
             )
-            self.conn.execute("DELETE FROM images WHERE id = ?", (int(image["id"]),))
+            if self._image_vec_backend == "sqlite-vec":
+                _image_vec_delete(self.conn, image_id)
+            self.conn.execute("DELETE FROM images WHERE id = ?", (image_id,))
+            self._invalidate_vectors()
+
+    def record_name_only(self, path: str, size: int, mtime: float, sha256, kind: str) -> int:
+        # Content may have disappeared (empty text or an image replaced with a
+        # duplicate). Keep the file ID but clear all former derived data.
+        existing = None if self.is_new(path) else self.get_file(path)
+        file_id = self.upsert_file(path, size, mtime, sha256, kind)
+        if existing is not None:
+            self.replace_chunks(file_id, "", [], doc_date=None)
+            self.replace_symbols(file_id, [])
+            self._drop_image_of(file_id)
+        return file_id
+
+    def drop_file(self, file_id: int) -> None:
+        self._drop_chunks_of(file_id)
+        _set_meta(self.conn, "bm25_content_revision", str(time.time_ns()))
+        self._drop_image_of(file_id)
         self.conn.execute("DELETE FROM files WHERE id = ?", (file_id,))
-        # The files_delete trigger removes dirs that just became empty. Any
-        # cached dir_id for that path is now stale: reusing it would either
-        # raise a FOREIGN KEY error or silently attach the file to a different
-        # directory. The map is a cheap per-process cache, so drop it all.
-        self._dir_ids.clear()
         self._invalidate_vectors()
 
     @staticmethod
@@ -1974,13 +1919,70 @@ class Store:
                 removed += 1
         return removed
 
-    def commit(self) -> None:
+    def _commit_transaction(self) -> None:
+        # Every controlled Store-owned commit must release the v2 guard in
+        # the same SQLite transaction, including seal/unseal/reseal paths.
+        if getattr(self, "_generation_batch_started", False):
+            store_generation.finish_batch(self.conn)
         self.conn.commit()
+        self._generation_batch_started = False
+
+    def commit(self) -> None:
+        self._flush_pending_fts()
+        self._commit_transaction()
+
+    def rollback(self) -> None:
+        self._pending_fts_rows.clear()
+        self.conn.rollback()
+        self._generation_batch_started = False
+
+    def _flush_pending_fts(self) -> None:
+        if not self._pending_fts_rows:
+            return
+        rows = self._pending_fts_rows
+        self.conn.execute("SAVEPOINT autofind_pending_fts")
+        try:
+            self.conn.executemany(
+                "INSERT INTO chunks_fts(rowid, text) VALUES(?,?)", rows
+            )
+            self.conn.execute("RELEASE autofind_pending_fts")
+        except BaseException:
+            try:
+                self.conn.execute("ROLLBACK TO autofind_pending_fts")
+            except sqlite3.Error:
+                pass
+            try:
+                self.conn.execute("RELEASE autofind_pending_fts")
+            except sqlite3.Error:
+                pass
+            raise
+        self._pending_fts_rows = []
 
     # ---------------------------------------------------------------- images
 
     def image_by_sha(self, sha256: str) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM images WHERE sha256 = ?", (sha256,)).fetchone()
+
+    def live_image_twin(self, sha256, path: str) -> sqlite3.Row | None:
+        # A stale image row is not a usable canonical copy. Metadata from the
+        # actual file must still match the generation represented by the row.
+        for row in self.conn.execute("SELECT * FROM images WHERE sha256 = ? AND path <> ?", (sha256, path)):
+            try:
+                stamp = Path(row["path"]).stat()
+            except OSError:
+                continue
+            if stamp.st_size == row["size"] and abs(stamp.st_mtime - row["mtime"]) < 1e-6:
+                return row
+        return None
+
+    def image_payload_available(self, path: str) -> bool:
+        row = self.get_file(path)
+        if row is None:
+            return False
+        image = self.image_by_file_id(int(row["id"]))
+        if image is not None and image["sha256"] == row["sha256"]:
+            return True
+        return self.live_image_twin(row["sha256"], path) is not None
 
     def image_by_file_id(self, file_id: int) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM images WHERE file_id = ?", (file_id,)).fetchone()
@@ -2230,53 +2232,18 @@ class Store:
         self.conn.execute("UPDATE images SET phash = ? WHERE id = ?", (int(phash), int(image_id)))
 
     def _seal_pair(self, thumb: bytes | None, ocr_text: str | None) -> tuple:
-        """Thumb and OCR text go down sealed when paranoid mode is on."""
-        if not self.sealed:
-            return thumb, ocr_text
-        vault = vault_mod.current()
-        if vault is None:
-            raise vault_mod.VaultError(
-                "the index is sealed but the vault key is not loaded"
-            )
-        sealed_thumb = vault.seal(thumb) if thumb else thumb
-        sealed_ocr = vault.seal(ocr_text.encode("utf-8")) if ocr_text else ocr_text
-        return sealed_thumb, sealed_ocr
+        return sealed_store.seal_pair(self.sealed, thumb, ocr_text)
 
     def _seal_optional_text(self, value):
-        """OCR boxes hold the same line text as ocr_text and must be sealed too."""
-        if not self.sealed or not value:
-            return value
-        vault = vault_mod.current()
-        if vault is None:
-            raise vault_mod.VaultError(
-                "the index is sealed but the vault key is not loaded"
-            )
-        return vault.seal(value.encode("utf-8"))
+        return sealed_store.seal_optional_text(self.sealed, value)
 
     def _unseal_text(self, value) -> str:
-        """OCR text comes back as bytes when sealed, str when legacy."""
-        if isinstance(value, (bytes, bytearray)) and vault_mod.Vault.is_sealed(value):
-            vault = vault_mod.current()
-            if vault is None:
-                raise vault_mod.VaultError(
-                    "the index is sealed but the vault key is not loaded"
-                )
-            return vault.open_bytes(bytes(value)).decode("utf-8", "replace")
-        return value
-
+        return sealed_store.unseal_text(value)
     def thumb(self, file_id: int) -> bytes | None:
         row = self.conn.execute("SELECT thumb FROM images WHERE file_id = ?", (file_id,)).fetchone()
         if not row or not row["thumb"]:
             return None
-        blob = bytes(row["thumb"])
-        if vault_mod.Vault.is_sealed(blob):
-            vault = vault_mod.current()
-            if vault is None:
-                raise vault_mod.VaultError(
-                    "the index is sealed but the vault key is not loaded"
-                )
-            return vault.open_bytes(blob)
-        return blob
+        return sealed_store.open_blob(bytes(row["thumb"]))
 
     def image_count(self) -> int:
         """Cheap guard for the visual channel: an imageless corpus must never
@@ -2315,6 +2282,12 @@ class Store:
         the first search after any index change into a 60+ second hang. The
         boot warm-up passes wait=0 and only starts the build."""
         sealed = self.sealed
+        clock = self.generation_token("content") if not sealed else None
+        if not sealed and clock is None and store_generation.enabled() and hasattr(self, "conn") and store_generation.tracking_present(self.conn):
+            return None  # tracked but unverified: FTS fallback, not stale sidecar
+        if clock is not None and clock[4]:
+            return None  # persisted seal changed mid-request
+        cache_key = (str(self.path), clock) if clock is not None else (str(self.path), *self._stamps())
         # The sidecar works in BOTH modes: sealed (encrypted) and normal
         # (plaintext). The CLI used to pass ram_bm25=False and silently lose
         # the content channel on indexes without FTS; now the sidecar is
@@ -2326,16 +2299,20 @@ class Store:
             # cache check and its updates need the same lock.
             with _BM25_LOCK:
                 try:
-                    key = (str(self.path), *self._stamps())
-                    fp = self._chunks_fingerprint()
+                    key = cache_key
+                    if clock is not None and _BM25["key"] == key and _BM25["index"] is not None:
+                        return _BM25["index"]
+                    fp = self._chunks_fingerprint(clock) if clock is not None else self._chunks_fingerprint()
                 except sqlite3.Error:
                     return None
                 if _BM25["key"] == key and _BM25["index"] is not None:
                     return _BM25["index"]
-                side = self._load_sealed_bm25(fp)
+                side = self._load_sealed_bm25(fp) if clock is None else None
                 if side is not None:
                     _BM25["index"] = side
                     _BM25["key"] = key
+                    _BM25["source_path"] = key[0]
+                    _BM25["fp"] = fp
                     return side
                 # The memmap sidecar serves any size without private-RAM cost:
                 # a corpus past the RAM gate still gets the fast content channel
@@ -2352,7 +2329,7 @@ class Store:
             # and cost two stat() calls. `SELECT COUNT(*), MAX(id) FROM chunks`
             # answered the same question for 3.7 ms on a 100k-chunk index,
             # which was 13% of a warm query.
-            key = (str(self.path), *self._stamps())
+            key = cache_key
         except sqlite3.Error:
             return None
         if _BM25["key"] == key and _BM25["index"] is not None:
@@ -2360,18 +2337,23 @@ class Store:
         with _BM25_LOCK:
             if _BM25["key"] == key and _BM25["index"] is not None:
                 return _BM25["index"]
-            fp = self._chunks_fingerprint()
+            fp = self._chunks_fingerprint(clock) if clock is not None else self._chunks_fingerprint()
             if not sealed and fp[1] < INRAM_BM25_MIN_CHUNKS:
                 # Tiny corpus: FTS5 is already the fast path, and a sidecar
                 # written by a daemon thread outlives short-lived test indexes.
                 return None
-            if _BM25.get("fp") == fp and _BM25["index"] is not None:
+            cache_path = _BM25.get("source_path") or (_BM25.get("key") or (None,))[0]
+            build_token = (key[0], fp)
+            if cache_path == key[0] and _BM25.get("fp") == fp and _BM25["index"] is not None:
                 # Same corpus, files were merely touched: keep serving the
                 # index that is already in RAM.
                 _BM25["key"] = key
                 return _BM25["index"]
+            build_generation = _BM25.get("generation", 0)
+
             def _build(store_path=str(self.path), build_key=key, build_fp=fp,
-                       was_sealed=sealed) -> None:
+                       was_sealed=sealed, build_cache=_BM25,
+                       generation=build_generation, build_clock=clock) -> None:
                 """Rebuild the in-RAM index from chunk text.
 
                 Defined before the sealed/normal split so both modes share one
@@ -2385,57 +2367,119 @@ class Store:
                     )
                     conn.row_factory = sqlite3.Row
                     try:
+                        if build_clock is not None and store_generation.read_token(
+                            conn, Path(store_path), "content", build_clock[1]
+                        ) != build_clock:
+                            raise RuntimeError("BM25 source generation changed before build")
                         # The generator inflates one document at a time, so
                         # the 300 MB of text never sits in RAM as a whole.
                         index = bm25mod.InRamBM25.build(_iter_chunk_texts(conn))
+                        if build_clock is not None and store_generation.read_token(
+                            conn, Path(store_path), "content", build_clock[1]
+                        ) != build_clock:
+                            raise RuntimeError("BM25 source generation changed during build")
                     finally:
                         conn.close()
                     index.fingerprint = build_fp
-                    if not was_sealed:
-                        # Normal mode keeps the two big arrays file-backed:
-                        # write the sidecar, then swap the RAM copies for
-                        # mmap views. Sealed mode keeps its own encrypted
-                        # sidecar and the arrays in RAM.
-                        try:
-                            prefix = self._bm25_sidecar_prefix(build_fp)
-                            index.write_memmap_sidecar(prefix)
-                            np.savez(
-                                str(prefix) + ".meta.npz",
-                                ids=bm25mod._narrow(index.ids), doc_len=index.doc_len,
-                                avgdl=np.asarray([index.avgdl]),
-                                vocab_blob=np.frombuffer(index.vocab_blob, dtype=np.uint8),
-                                vocab_offsets=bm25mod._narrow(index.vocab_offsets),
-                                indptr=bm25mod._narrow(index.indptr),
-                                build_seconds=np.asarray([index.built_in]),
-                            )
-                            for stale in self.path.parent.glob(
-                                self.path.name + ".bm25.*.npy"
-                            ):
-                                if not stale.name.startswith(prefix.name):
-                                    try:
-                                        stale.unlink()
-                                    except OSError:
-                                        pass
-                            index.attach_memmap(prefix)
-                        except OSError:
-                            pass  # a read-only disk keeps the RAM arrays
                     with _BM25_LOCK:
-                        _BM25["index"] = index
-                        _BM25["key"] = build_key
-                        _BM25["fp"] = build_fp
-                    if was_sealed:
-                        self._write_sealed_bm25(index, build_fp)
-                        # Record what the sidecar now holds. Without this the
-                        # next index run compared against an older fp and
-                        # rebuilt a sidecar that was already current.
-                        self._remember_sealed_fp(build_fp)
+                        if (_BM25 is not build_cache or _BM25.get("generation", 0) != generation
+                                or _BM25.get("building_fp") != build_token):
+                            return
+                        # The mode may have changed while the builder read a
+                        # snapshot. Never publish plaintext after sealing.
+                        if not was_sealed:
+                            mode_conn = sqlite3.connect(
+                                f"file:{quote(str(store_path).replace(os.sep, '/'), safe='/')}?mode=ro",
+                                uri=True,
+                            )
+                            try:
+                                mode = mode_conn.execute("SELECT value FROM meta WHERE key = 'sealed'").fetchone()
+                                if mode and mode[0] == "1":
+                                    raise RuntimeError("BM25 source sealed during build")
+                                if build_clock is not None and store_generation.read_token(
+                                    mode_conn, Path(store_path), "content", build_clock[1]
+                                ) != build_clock:
+                                    raise RuntimeError("BM25 source generation changed before publication")
+                            finally:
+                                mode_conn.close()
+                        if not was_sealed:
+                            # Normal mode keeps the two big arrays file-backed:
+                            # write the sidecar, then swap the RAM copies for
+                            # mmap views. Sealed mode keeps its own encrypted
+                            # sidecar and the arrays in RAM.
+                            try:
+                                prefix = self._bm25_sidecar_prefix(build_fp)
+                                index.write_memmap_sidecar(prefix)
+                                np.savez(
+                                    str(prefix) + ".meta.npz",
+                                    ids=bm25mod._narrow(index.ids), doc_len=index.doc_len,
+                                    avgdl=np.asarray([index.avgdl]),
+                                    vocab_blob=np.frombuffer(index.vocab_blob, dtype=np.uint8),
+                                    vocab_offsets=bm25mod._narrow(index.vocab_offsets),
+                                    indptr=bm25mod._narrow(index.indptr),
+                                    build_seconds=np.asarray([index.built_in]),
+                                    fingerprint=np.asarray(build_fp, dtype=np.int64),
+                                )
+                                if build_clock is not None:
+                                    # Recheck after writing: external seal or
+                                    # index commit can race a plaintext save.
+                                    verify_conn = sqlite3.connect(f"file:{quote(str(store_path).replace(os.sep, '/'), safe='/')}?mode=ro", uri=True)
+                                    try:
+                                        valid = store_generation.read_token(verify_conn, Path(store_path), "content", build_clock[1]) == build_clock
+                                    finally:
+                                        verify_conn.close()
+                                    if not valid:
+                                        for suffix in (".pos.npy", ".tfs.npy", ".meta.npz"):
+                                            try:
+                                                Path(str(prefix) + suffix).unlink(missing_ok=True)
+                                            except OSError:
+                                                pass
+                                        raise RuntimeError("BM25 source changed during sidecar publication")
+                                for stale in self.path.parent.glob(
+                                    self.path.name + ".bm25.*.npy"
+                                ):
+                                    if not stale.name.startswith(prefix.name):
+                                        try:
+                                            stale.unlink()
+                                        except OSError:
+                                            pass
+                                index.attach_memmap(prefix)
+                            except OSError:
+                                pass  # a read-only disk keeps the RAM arrays
+                            if build_clock is not None:
+                                verify_conn = sqlite3.connect(f"file:{quote(str(store_path).replace(os.sep, '/'), safe='/')}?mode=ro", uri=True)
+                                try:
+                                    valid = store_generation.read_token(verify_conn, Path(store_path), "content", build_clock[1]) == build_clock
+                                finally:
+                                    verify_conn.close()
+                                if not valid:
+                                    del index  # release any unpublished mmap before unlink (Windows)
+                                    prefix = self._bm25_sidecar_prefix(build_fp)
+                                    for suffix in (".pos.npy", ".tfs.npy", ".meta.npz"):
+                                        try:
+                                            Path(str(prefix) + suffix).unlink(missing_ok=True)
+                                        except OSError:
+                                            pass
+                                    raise RuntimeError("BM25 source changed before cache publication")
+                        with _BM25_LOCK:
+                            _BM25["index"] = index
+                            _BM25["key"] = build_key
+                            _BM25["source_path"] = build_key[0]
+                            _BM25["fp"] = build_fp
+                        if was_sealed:
+                            self._write_sealed_bm25(index, build_fp)
+                            # Record what the sidecar now holds. Without this the
+                            # next index run compared against an older fp and
+                            # rebuilt a sidecar that was already current.
+                            self._remember_sealed_fp(build_fp)
                 except Exception:
                     # The database went away mid-build; FTS5 stays the
                     # path. Clear the in-flight marker or this corpus
                     # state never retries — the guard compares
                     # `building_fp` against the fingerprint on every call.
                     with _BM25_LOCK:
-                        if _BM25.get("building_fp") == build_fp:
+                        if (_BM25 is build_cache and _BM25.get("generation", 0) == generation
+                                and _BM25.get("building_fp") == build_token):
                             _BM25["building_fp"] = None
 
             if sealed:
@@ -2446,14 +2490,15 @@ class Store:
                 # re-opened: decrypting its header cost ~320 ms, and paying
                 # that on every keystroke while the rebuild ran was worse
                 # than the rebuild itself.
-                if _BM25.get("stale_fp") != fp:
+                if _BM25.get("stale_fp") != build_token:
                     index = self._load_sealed_bm25(fp)
                     if index is not None:
                         _BM25["index"] = index
                         _BM25["key"] = key
+                        _BM25["source_path"] = key[0]
                         _BM25["fp"] = fp
                         return index
-                    _BM25["stale_fp"] = fp
+                    _BM25["stale_fp"] = build_token
                 # No usable sidecar: it is missing, torn, or written for an
                 # older corpus (any watched file moving invalidates it). A
                 # sealed index has no FTS to fall back on, so this rebuild is
@@ -2469,8 +2514,8 @@ class Store:
                 # every query and started a fresh full rebuild each time.
                 budget = BM25_QUERY_WAIT_S if wait is None else max(0.0, wait)
                 with _BM25_LOCK:
-                    if _BM25.get("building_fp") != fp:
-                        _BM25["building_fp"] = fp
+                    if _BM25.get("building_fp") != build_token:
+                        _BM25["building_fp"] = build_token
                         threading.Thread(
                             target=_build, daemon=True, name="af-bm25-build"
                         ).start()
@@ -2480,10 +2525,11 @@ class Store:
                 deadline = time.monotonic() + budget
                 while True:
                     with _BM25_LOCK:
-                        if _BM25.get("fp") == fp and _BM25["index"] is not None:
+                        if (_BM25.get("source_path") == key[0] and _BM25.get("fp") == fp
+                                and _BM25["index"] is not None):
                             _BM25["key"] = key
                             return _BM25["index"]
-                        if _BM25.get("building_fp") != fp:
+                        if _BM25.get("building_fp") != build_token:
                             return None  # the builder gave up
                     if time.monotonic() >= deadline:
                         return None
@@ -2499,33 +2545,43 @@ class Store:
             if side is not None:
                 _BM25["index"] = side
                 _BM25["key"] = key
+                _BM25["source_path"] = key[0]
                 _BM25["fp"] = fp
                 return side
-            if _BM25.get("building_fp") != fp and (
-                _BM25["index"] is None or _BM25.get("fp") != fp
+            if _BM25.get("building_fp") != build_token and (
+                _BM25["index"] is None or _BM25.get("fp") != fp or cache_path != key[0]
             ):
-                _BM25["building_fp"] = fp
+                _BM25["building_fp"] = build_token
                 threading.Thread(
                     target=_build, daemon=True, name="af-bm25-build"
                 ).start()
         return None
 
-    def _chunks_fingerprint(self) -> tuple[int, int, int]:
-        """(tokenizer layout, chunk count, max chunk id).
+    def _chunks_fingerprint(self, clock: tuple | None = None) -> tuple[int, ...]:
+        """(tokenizer layout, chunk count, max chunk id, content revision).
 
         The layout is part of the identity: a sidecar built by an older
         tokenizer has no postings for the terms the current one emits, and
         serving it would look like a ranking bug rather than a stale cache.
         """
         row = self.conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM chunks").fetchone()
-        return (int(bm25mod.BM25_LAYOUT), int(row[0]), int(row[1]))
+        revision = _meta(self.conn, "bm25_content_revision")
+        legacy = (int(bm25mod.BM25_LAYOUT), int(row[0]), int(row[1]), int(revision or 0))
+        if clock is not None:
+            return (*legacy, *store_generation.fingerprint_words(clock))
+        return legacy
 
-    def _bm25_sidecar_prefix(self, fp: tuple[int, int, int]) -> Path:
+    def _bm25_sidecar_prefix(self, fp: tuple[int, ...]) -> Path:
         from pathlib import Path as _Path
 
-        return _Path(str(self.path) + f".bm25.{fp[1]}x{fp[2]}")
+        suffix = f"{fp[1]}x{fp[2]}x{fp[3]}"
+        if len(fp) > 4:
+            # Keep Windows filenames short. The complete exact fingerprint is
+            # additionally stored and checked in the metadata, not trusted by hash.
+            suffix += "xg" + hashlib.sha256(repr(fp).encode("ascii")).hexdigest()[:24]
+        return _Path(str(self.path) + ".bm25." + suffix)
 
-    def _load_bm25_memmap(self, fp: tuple[int, int, int]):
+    def _load_bm25_memmap(self, fp: tuple[int, ...]):
         """Restore the mmap-backed CSR from the fingerprinted sidecar, or None."""
         prefix = self._bm25_sidecar_prefix(fp)
         if not (os.path.exists(str(prefix) + ".pos.npy")
@@ -2546,6 +2602,8 @@ class Store:
             # The small arrays above are placeholders; the real ones ride in
             # the fingerprinted .npz sidecar the build writes beside them.
             meta = np.load(str(prefix) + ".meta.npz", allow_pickle=False)
+            if len(fp) > 4 and ("fingerprint" not in meta.files or tuple(int(v) for v in meta["fingerprint"]) != fp):
+                return None
             index.ids = bm25mod._narrow(meta["ids"])
             index.doc_len = meta["doc_len"]
             index.avgdl = float(meta["avgdl"][0])
@@ -2570,6 +2628,7 @@ class Store:
         old = _BM25.get("index")
         _BM25["index"] = index
         _BM25["key"] = (str(self.path), *self._stamps())
+        _BM25["source_path"] = str(self.path)
         _BM25["fp"] = fp if fp is not None else _BM25.get("fp")
         # A retired sealed reader owns an mmap and a file handle. Keeping it
         # after the swap held the old sidecar open (and on Windows locked the
@@ -2688,7 +2747,7 @@ class Store:
             return
         try:
             _set_meta(self.conn, "bm25_sealed_fp", payload)
-            self.conn.commit()
+            self._commit_transaction()
             return
         except sqlite3.Error:
             pass  # a readonly store: fall through to a short writable handle
@@ -2727,12 +2786,25 @@ class Store:
         return True
 
     def seal_index(self, progress=None) -> None:
-        """Encrypt every content blob at rest and drop FTS from disk.
+        """Encrypt content and prevent detached BM25 builders publishing plaintext."""
+        with _BM25_LOCK, packed_content.LOCK:
+            clear_bm25_cache()
+            packed_content.clear()
+            self._seal_index_locked(progress)
 
-        `progress(done, total, stage)` is called per row for the UI bar."""
+    def _seal_index_locked(self, progress=None) -> None:
+        """Encrypt every content blob at rest and drop FTS from disk."""
         vault = vault_mod.current()
         if vault is None:
             raise vault_mod.VaultError("no vault installed; call vault.enable() first")
+        # Do not mark the database sealed if a locked plaintext sidecar cannot
+        # actually be removed. Remove caches before changing persisted mode.
+        self._evict_name_sidecars(strict=True)
+        for pattern in (self.path.name + ".bm25.*.pos.npy",
+                        self.path.name + ".bm25.*.tfs.npy",
+                        self.path.name + ".bm25.*.meta.npz"):
+            for stale in self.path.parent.glob(pattern):
+                stale.unlink(missing_ok=True)
 
         def _tick(done, total, stage):
             if progress:
@@ -2773,11 +2845,14 @@ class Store:
             vals: list[object] = []
             if has_boxes and row["ocr_boxes"] and not vault.is_sealed(row["ocr_boxes"]):
                 sets.append("ocr_boxes = ?")
-                vals.append(self._seal_optional_text(row["ocr_boxes"]))
+                boxes = row["ocr_boxes"]
+                vals.append(vault.seal(boxes.encode("utf-8") if isinstance(boxes, str) else bytes(boxes)))
             ocr = row["ocr_text"]
-            if ocr and not vault.is_sealed(ocr if isinstance(ocr, bytes) else ocr.encode("utf-8")):
+            # SQLite TEXT is plaintext even if its first four characters
+            # happen to spell the sealed BLOB marker.
+            if ocr and not (isinstance(ocr, (bytes, bytearray)) and vault.is_sealed(ocr)):
                 sets.append("ocr_text = ?")
-                vals.append(vault.seal(ocr.encode("utf-8")))
+                vals.append(vault.seal(ocr.encode("utf-8") if isinstance(ocr, str) else bytes(ocr)))
             thumb = row["thumb"]
             if thumb and not vault.is_sealed(thumb):
                 sets.append("thumb = ?")
@@ -2799,53 +2874,47 @@ class Store:
                 (vault.seal(text.encode("utf-8")), int(row["_rid"])),
             )
         _set_meta(self.conn, "sealed", "1")
-        self.conn.commit()
+        self._sealed = True
+        self._commit_transaction()
         # No postings on disk: the vocabulary would reconstruct the texts.
         self.conn.execute("DROP TABLE IF EXISTS chunks_fts")
         # `chunks_vocab` is an fts5vocab *table* in v9 (a view in older layouts).
         self.conn.execute("DROP TABLE IF EXISTS chunks_vocab")
         self.conn.execute("DROP VIEW IF EXISTS chunks_vocab")
-        self.conn.commit()
+        self._commit_transaction()
         _tick(rows_total, total, "reseal")
         self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         self.conn.execute("VACUUM")
-        self.conn.commit()
+        self._commit_transaction()
         # The nameindex sidecar is every file name and full path in plaintext:
         # sealing the index but keeping the sidecar would defeat the promise.
         # It is a cache — the name index rebuilds from the (sealed) database.
-        self._evict_name_sidecars()
-        # BM25 memmap sidecars hold every chunk's postings in plaintext.
-        # reseal_bm25 writes an encrypted replacement; leaving these behind
-        # would keep the whole corpus readable next to a sealed index.
-        for pattern in (self.path.name + ".bm25.*.pos.npy",
-                        self.path.name + ".bm25.*.tfs.npy",
-                        self.path.name + ".bm25.*.meta.npz"):
-            for stale in self.path.parent.glob(pattern):
-                try:
-                    stale.unlink()
-                except OSError:
-                    pass  # a reader still has it mapped; it is a cache only
+        self._evict_name_sidecars(strict=True)
         self.reseal_bm25()
         # The search index is re-encrypted: only now the job reads 100%.
         _tick(total, total, "reseal")
 
-    def _evict_name_sidecars(self) -> None:
+    def _evict_name_sidecars(self, strict: bool = False) -> None:
         """Delete every nameindex sidecar file for this database."""
+        from .nameindex import NAME_CACHE
+        NAME_CACHE.clear()
         base = Path(str(self.path) + ".nameidx")
         for path in [base, *base.parent.glob(base.name + ".*.bin")]:
             try:
                 if path.exists():
                     path.unlink()
             except OSError:
-                pass  # a locked cache file is removed on the next run
-        try:
-            from .nameindex import NAME_CACHE
-            NAME_CACHE.clear()
-        except Exception:
-            pass
+                if strict:
+                    raise  # a sealed index must not retain plaintext sidecars
 
     def unseal_index(self, progress=None) -> None:
         """Decrypt everything back and rebuild FTS (paranoid mode off)."""
+        with _BM25_LOCK, packed_content.LOCK:
+            clear_bm25_cache()
+            packed_content.clear()
+            self._unseal_index_locked(progress)
+
+    def _unseal_index_locked(self, progress=None) -> None:
         vault = vault_mod.current()
         if vault is None:
             raise vault_mod.VaultError("no vault installed; the sealed index cannot be read")
@@ -2911,16 +2980,18 @@ class Store:
                     (vault.open_bytes(bytes(text)).decode("utf-8", "replace"), int(row["_rid"])),
                 )
         _set_meta(self.conn, "sealed", "0")
-        self.conn.commit()
+        self._sealed = False
+        self._commit_transaction()
         _tick(rows_total, total, "fts")
         _rebuild_fts(self.conn)
         _tick(total, total, "fts")
-        self.conn.commit()
+        self._commit_transaction()
         self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         self.conn.execute("VACUUM")
-        self.conn.commit()
+        self._commit_transaction()
 
     def bm25(self, match_query: str, limit: int) -> list[tuple[int, float]]:
+        self._flush_pending_fts()
         try:
             rows = self.conn.execute(
                 "SELECT rowid AS id, bm25(chunks_fts) AS score FROM chunks_fts "
@@ -2931,6 +3002,44 @@ class Store:
             return []
         return [(int(row["id"]), float(row["score"])) for row in rows]
 
+    def scoped_chunk_ids(self, file_ids: set[int], limit: int = 250_000) -> list[int] | None:
+        """Map a bounded scope to chunks; None means use the normal retrieval path."""
+        chunks: list[int] = []
+        ids = sorted(file_ids)
+        for start in range(0, len(ids), 500):
+            batch = ids[start:start + 500]
+            marks = ",".join("?" for _ in batch)
+            try:
+                rows = self.conn.execute(
+                    f"SELECT id FROM chunks WHERE file_id IN ({marks}) LIMIT ?", (*batch, limit - len(chunks) + 1),
+                )
+                chunks.extend(int(row[0]) for row in rows)
+            except sqlite3.OperationalError:
+                return None
+            if len(chunks) > limit:
+                return None
+        return chunks
+
+    def bm25_scoped(self, match_query: str, limit: int, file_ids: set[int]) -> list[tuple[int, float]]:
+        """FTS ranks within the scoped rows before LIMIT, with global BM25 statistics."""
+        self._flush_pending_fts()
+        hits: list[tuple[int, float]] = []
+        ids = sorted(file_ids)
+        try:
+            for start in range(0, len(ids), 500):
+                batch = ids[start:start + 500]
+                marks = ",".join("?" for _ in batch)
+                rows = self.conn.execute(
+                    "SELECT f.rowid AS id, bm25(chunks_fts) AS score FROM chunks_fts f "
+                    "CROSS JOIN chunks c WHERE chunks_fts MATCH ? AND c.id=f.rowid "
+                    f"AND c.file_id IN ({marks}) ORDER BY score, id LIMIT ?",
+                    (match_query, *batch, limit),
+                )
+                hits.extend((int(row[0]), float(row[1])) for row in rows)
+            return sorted(hits, key=lambda hit: (hit[1], hit[0]))[:limit]
+        except sqlite3.OperationalError:
+            return []
+
     def bm25_typo(self, text: str, limit: int) -> list[tuple[int, float]]:
         """The typo channel, with no index of its own.
 
@@ -2940,6 +3049,7 @@ class Store:
         dictionary the FTS index already keeps, so a misspelled term can be
         matched to the real one and re-queried for the price of one scan.
         """
+        self._flush_pending_fts()
         if self.sealed:
             # chunks_vocab rides chunks_fts, which paranoid mode drops from
             # disk; the in-RAM BM25 prefix scan covers near-terms instead.
@@ -3000,11 +3110,20 @@ class Store:
         import difflib
 
         best: tuple[float, str] | None = None
+        term_count = Counter(term)
         for row in rows:
             candidate = str(row["term"])
             if candidate == term:
                 return None
             if abs(len(candidate) - len(term)) > 2 or not candidate.isalpha():
+                continue
+            # SequenceMatcher cannot match more characters than the multiset
+            # intersection, even before accounting for order. Reject only
+            # candidates that provably cannot reach the existing cutoff or
+            # beat the incumbent; preserve the exact scorer and tie ordering.
+            shared = sum(min(count, candidate.count(char)) for char, count in term_count.items())
+            upper = 2.0 * shared / (len(term) + len(candidate))
+            if upper < 0.8 or (best is not None and upper <= best[0]):
                 continue
             ratio = difflib.SequenceMatcher(None, term, candidate).ratio()
             if ratio >= 0.8 and (best is None or ratio > best[0]):
@@ -3016,9 +3135,36 @@ class Store:
         shared process-wide. `knn` scores these rows through per-byte lookup
         tables, so the ±1 float32 matrix (154 MB at 100k files) never needs
         to exist in RAM."""
+        key = self._file_vector_cache_token()
+        if key is not None:
+            ids, bits, _ = file_vector_store.load_file_vectors(
+                self.conn, key, self.dim, verify=self._file_vector_cache_token
+            )
+            return ids, bits
         if self.cache is not None:
             return self.cache.get(self)
         return self._load_vectors()
+
+    def _file_vector_cache_token(self) -> tuple | None:
+        if self.readonly and vault_mod.current() is None:
+            token = self.generation_token("vectors")
+            if token is not None and not token[4]:
+                return ("filevec-clock", self.dim, token)
+        return self._file_vector_revision_key()
+
+    def _file_vector_revision_key(self) -> tuple | None:
+        # Only read-only connections may share a committed vector generation.
+        # A writable Store could expose an uncommitted or rolled-back revision.
+        if (not self.readonly or not file_vector_store.revision_enabled()
+                or self.conn.in_transaction or vault_mod.current() is not None):
+            return None
+        file_id = packed_content.identity(self.path)
+        if file_id is None or not file_id[-1] or file_id != self._packed_file_identity:
+            return None
+        token = file_vector_store.revision_token(self.conn)
+        if token is None or vault_mod.current() is not None or packed_content.identity(self.path) != file_id:
+            return None
+        return ("filevec-revision", str(self.path), file_id, self.dim, *token)
 
     @property
     def vector_backend(self) -> str:
@@ -3030,40 +3176,11 @@ class Store:
         return self._vec_backend == "filebin"
 
     def _load_vectors(self) -> tuple[np.ndarray, np.ndarray]:
-        # File stamps, not `SELECT COUNT(*), MAX(file_id)`: on a 100k-file
-        # index that count is a 3 ms scan paid on every query, which was 11%
-        # of a warm search. Two stat() calls answer the same question, and
-        # `_vec_gen` covers this connection's own writes. The cache is
-        # module-level: this Store dies with the request, the matrix must not.
         key = (str(self.path), *self._stamps(), self._vec_gen)
-        cached = _FILEVEC_CACHE
-        if cached["key"] == key and cached["bits"] is not None:
-            return cached["ids"], cached["bits"]
-        with _FILEVEC_LOCK:
-            if _FILEVEC_CACHE["key"] == key and _FILEVEC_CACHE["bits"] is not None:
-                return _FILEVEC_CACHE["ids"], _FILEVEC_CACHE["bits"]
-            rows = self.conn.execute(
-                "SELECT file_id, bits FROM file_vectors WHERE dim = ? ORDER BY file_id",
-                (int(self.dim),),
-            ).fetchall()
-            if not rows:
-                ids = np.zeros(0, dtype=np.int64)
-                bits = np.zeros((0, 0), dtype=np.uint8)
-            else:
-                # `np.fromiter` skips the intermediate 100k-element Python list
-                # `np.array([int(...) ...])` builds; ~2 ms of a cold load.
-                ids = np.fromiter(
-                    (int(row[0]) for row in rows), dtype=np.int64, count=len(rows)
-                )
-                bits = np.frombuffer(
-                    b"".join(row[1] for row in rows), dtype=np.uint8
-                ).reshape(len(rows), -1)
-            _FILEVEC_CACHE["key"] = key
-            _FILEVEC_CACHE["ids"] = ids
-            _FILEVEC_CACHE["bits"] = bits
+        ids, bits, loaded = file_vector_store.load_file_vectors(self.conn, key, self.dim)
+        if loaded:
             self._vec_key = key
-            return ids, bits
-
+        return ids, bits
     def knn(self, query_vector: np.ndarray, limit: int) -> list[tuple[int, float]]:
         """Nearest files to a query vector.
 
@@ -3134,20 +3251,7 @@ class Store:
         return self.pack()
 
     def image_index(self, dim: int | None = None) -> tuple[np.ndarray, np.ndarray]:
-        sql = "SELECT owner_id AS id, dim, vec FROM vectors WHERE owner_type='image'"
-        params: tuple = ()
-        if dim is not None:
-            sql += " AND dim = ?"
-            params = (dim,)
-        rows = self.conn.execute(sql + " ORDER BY owner_id", params).fetchall()
-        if not rows:
-            return np.zeros(0, dtype=np.int64), np.zeros((0, dim or 1), dtype=np.float32)
-        ids = np.array([row["id"] for row in rows], dtype=np.int64)
-        matrix = np.vstack(
-            [vecstore.dequantize_vector(row["vec"], int(row["dim"]))
-             for row in rows]
-        ).astype(np.float32)
-        return ids, matrix
+        return image_vector_ops.image_index(self.conn, dim)
 
     def knn_images(self, query_vector: np.ndarray, limit: int) -> list[tuple[int, float]]:
         if self._image_vec_backend == "sqlite-vec":
@@ -3165,10 +3269,9 @@ class Store:
                 ][:limit]
         # The blob table stays the source of truth and the fallback for readers
         # opened without the extension (or with a vec table of another width).
-        ids, matrix = self.image_index(dim=int(query_vector.shape[0]))
-        return _top_k(ids, matrix, query_vector, limit)
+        return image_vector_ops.search_blob_vectors(self.conn, query_vector, limit)
 
-    def chunk_rows(self, ids: Iterable[int]) -> dict[int, dict]:
+    def chunk_rows(self, ids: Iterable[int], *, include_text: bool = True) -> dict[int, dict]:
         """Chunk metadata plus its text slice, keyed by chunk id.
 
         The text is cut from the file's stored blocks: a chunk is ~1 200 chars
@@ -3185,7 +3288,7 @@ class Store:
             f"FROM chunks c JOIN files f ON f.id = c.file_id WHERE c.id IN ({placeholders})",
             ids,
         ).fetchall()
-        texts = self.text_rows({row["text_hash"] for row in rows})
+        texts = self.text_rows({row["text_hash"] for row in rows}) if include_text else {}
         out: dict[int, dict] = {}
         for row in rows:
             stored = texts.get(row["text_hash"] or "")
@@ -3193,13 +3296,16 @@ class Store:
             out[int(row["id"])] = {
                 "id": int(row["id"]),
                 "ord": int(row["ord"]),
-                "text": _row_slice(stored, start, start + int(row["len"])) if stored else "",
                 "file_id": int(row["file_id"]),
                 "path": row["path"],
                 "kind": row["kind"],
                 "size": int(row["size"]),
                 "mtime": float(row["mtime"]),
             }
+            if include_text:
+                out[int(row["id"])]["text"] = (
+                    _row_slice(stored, start, start + int(row["len"])) if stored else ""
+                )
         return out
 
     # ------------------------------------------------------- fuzzy / listing
@@ -3251,6 +3357,48 @@ class Store:
             ids,
         ).fetchall()
 
+    def _regex_documents(self) -> Iterator[tuple[int, str]]:
+        """Stream documents in file order, reusing a bounded decoded prefix."""
+        use_cache = self.readonly and self.cache is not None and not self.sealed
+        version = self.conn.execute("PRAGMA data_version").fetchone()[0] if use_cache else None
+        if self._regex_text_version != version:
+            self._regex_texts.clear()
+            self._regex_text_version = version
+            self._regex_text_bytes = 0
+            self._regex_text_complete = False
+
+        args: tuple[int, ...] = ()
+        lower_bound = ""
+        if self._regex_texts:
+            yield from self._regex_texts
+            lower_bound = " AND f.id > ?"
+            args = (self._regex_texts[-1][0],)
+        if self._regex_text_complete:
+            return
+
+        # EXISTS preserves the scan budget for indexes containing text records
+        # without searchable chunks. Resume after the last cached file.
+        cursor = self.conn.execute(
+            "SELECT f.id AS file_id, t.hash, t.raw_len, t.block_size, t.offsets, t.data "
+            "FROM files f JOIN file_texts t ON t.hash = f.text_hash "
+            "WHERE EXISTS (SELECT 1 FROM chunks c WHERE c.file_id = f.id)"
+            + lower_bound + " ORDER BY f.id",
+            args,
+        )
+        for row in cursor:
+            document = (row["file_id"], _row_text(row))
+            if use_cache:
+                cost = getsizeof(document) + getsizeof(document[0]) + getsizeof(document[1]) + 16
+                if (len(self._regex_texts) < REGEX_TEXT_CACHE_FILES
+                        and self._regex_text_bytes + cost <= REGEX_TEXT_CACHE_BYTES):
+                    self._regex_texts.append(document)
+                    self._regex_text_bytes += cost
+                else:
+                    # The cache must remain contiguous in file order.
+                    use_cache = False
+            yield document
+        self._regex_text_complete = use_cache
+
     def regex_chunks(self, pattern: str, limit: int) -> list[dict]:
         """Bounded regex scan over the stored document text.
 
@@ -3267,33 +3415,40 @@ class Store:
             rx = re.compile(pattern)
         except re.error:
             return []
-        cursor = self.conn.execute(
-            "SELECT c.id, c.ord, c.start, c.len, f.id AS file_id, f.path, f.kind, "
-            "f.size, f.mtime, f.text_hash "
-            "FROM chunks c JOIN files f ON f.id = c.file_id ORDER BY c.file_id, c.ord"
-        )
-        # Load every text row up front in a handful of queries: asking per file
-        # would add 12 000 round trips (~0.6 s) to a scan that is already the
-        # most expensive query in the app.
-        stored = self.text_rows(
-            row[0] for row in self.conn.execute(
-                "SELECT text_hash FROM files WHERE text_hash IS NOT NULL"
-            )
-        )
+        # A cached prefix and newly fetched spans must see one SQLite version
+        # even if the watcher commits while a search is reading the corpus.
+        snapshot = self.readonly and self.cache is not None and not self.conn.in_transaction
+        if snapshot:
+            self.conn.execute("BEGIN")
+        try:
+            return self._match_regex_chunks(rx, limit)
+        finally:
+            if snapshot:
+                self.conn.rollback()
+
+    def _match_regex_chunks(self, rx: re.Pattern[str], limit: int) -> list[dict]:
         out: list[dict] = []
         scanned = 0
-        for _, group in groupby(cursor, key=lambda row: int(row["file_id"])):
-            rows = list(group)
-            stored_row = stored.get(rows[0]["text_hash"] or "")
-            text = _row_text(stored_row) if stored_row else ""
+        for file_id, text in self._regex_documents():
             if not text:
                 continue
             scanned += len(text)
             if scanned > MAX_REGEX_SCAN_BYTES:
                 break  # a pathological query must not inflate the whole corpus
-            starts = [int(row["start"]) for row in rows]
-            seen: set[int] = set()
+            rows = None
             for match in rx.finditer(text):
+                if rows is None:
+                    rows = self.conn.execute(
+                        "SELECT c.id, c.ord, c.start, c.len, f.id AS file_id, "
+                        "f.path, f.kind, f.size, f.mtime "
+                        "FROM chunks c JOIN files f ON f.id = c.file_id "
+                        "WHERE c.file_id = ? ORDER BY c.ord",
+                        (file_id,),
+                    ).fetchall()
+                    if not rows:
+                        break
+                    starts = [int(row["start"]) for row in rows]
+                    seen: set[int] = set()
                 position = match.start()
                 index = bisect_right(starts, position) - 1
                 if index < 0:
@@ -3339,198 +3494,59 @@ class Store:
     # ------------------------------------------------------------- personal
 
     def pinned_ids(self) -> set[int]:
-        try:
-            rows = self.conn.execute("SELECT file_id FROM pins").fetchall()
-        except sqlite3.OperationalError as exc:
-            _reraises_unless_missing(exc)
-            return set()
-        return {int(row["file_id"]) for row in rows}
+        return personal_store.pinned_ids(self.conn)
 
     def pinned_rows(self, limit: int = 24) -> list[sqlite3.Row]:
-        """Pinned files, most recently pinned first, with the file row attached."""
-        try:
-            return self.conn.execute(
-                "SELECT f.id, f.path, f.name, f.kind, f.size, f.mtime, p.added_at "
-                "FROM pins p JOIN files f ON f.id = p.file_id "
-                "ORDER BY p.added_at DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-        except sqlite3.OperationalError as exc:
-            _reraises_unless_missing(exc)
-            return []
+        return personal_store.pinned_rows(self.conn, limit)
 
     def set_pin(self, file_id: int, pinned: bool) -> bool:
-        if pinned:
-            self.conn.execute(
-                "INSERT INTO pins(file_id, added_at) VALUES(?, ?) "
-                "ON CONFLICT(file_id) DO NOTHING",
-                (file_id, time.time()),
-            )
-        else:
-            self.conn.execute("DELETE FROM pins WHERE file_id = ?", (file_id,))
-        return pinned
+        return personal_store.set_pin(self.conn, file_id, pinned)
 
     def saved_searches(self, limit: int = 40) -> list[sqlite3.Row]:
-        try:
-            return self.conn.execute(
-                "SELECT id, query, label, created, used, last_used FROM saved "
-                "ORDER BY used DESC, last_used DESC, created DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-        except sqlite3.OperationalError as exc:
-            _reraises_unless_missing(exc)
-            return []
+        return personal_store.saved_searches(self.conn, limit)
 
     def save_search(self, query: str, label: str = "") -> int:
-        """Store a query once. Saving the same query twice updates the label."""
-        now = time.time()
-        self.conn.execute(
-            "INSERT INTO saved(query, label, created) VALUES(?, ?, ?) "
-            "ON CONFLICT(query) DO UPDATE SET label = excluded.label",
-            (query, label, now),
-        )
-        row = self.conn.execute("SELECT id FROM saved WHERE query = ?", (query,)).fetchone()
-        return int(row["id"]) if row else 0
+        return personal_store.save_search(self.conn, query, label)
 
     def drop_search(self, saved_id: int) -> bool:
-        cursor = self.conn.execute("DELETE FROM saved WHERE id = ?", (saved_id,))
-        return cursor.rowcount > 0
+        return personal_store.drop_search(self.conn, saved_id)
 
     def touch_search(self, query: str) -> None:
-        self.conn.execute(
-            "UPDATE saved SET used = used + 1, last_used = ? WHERE query = ?",
-            (time.time(), query),
-        )
+        personal_store.touch_search(self.conn, query)
 
     def aliases(self) -> dict[str, str]:
-        try:
-            rows = self.conn.execute("SELECT alias, expand FROM aliases").fetchall()
-        except sqlite3.OperationalError as exc:
-            _reraises_unless_missing(exc)
-            return {}
-        return {str(row["alias"]): str(row["expand"]) for row in rows}
+        return personal_store.aliases(self.conn)
 
     def set_alias(self, alias: str, expand: str) -> None:
-        self.conn.execute(
-            "INSERT INTO aliases(alias, expand) VALUES(?, ?) "
-            "ON CONFLICT(alias) DO UPDATE SET expand = excluded.expand",
-            (alias, expand),
-        )
+        personal_store.set_alias(self.conn, alias, expand)
 
     def drop_alias(self, alias: str) -> bool:
-        cursor = self.conn.execute("DELETE FROM aliases WHERE alias = ?", (alias,))
-        return cursor.rowcount > 0
-
+        return personal_store.drop_alias(self.conn, alias)
     # ---------------------------------------------------------------- tags
 
     def set_note(self, file_id: int, text: str | None) -> bool:
-        """Write (or clear, with None/empty) the human note on a file."""
-        clean = " ".join((text or "").split())[:2000]
-        if clean:
-            self.conn.execute(
-                "INSERT INTO notes(file_id, text, added_at) VALUES (?, ?, ?) "
-                "ON CONFLICT(file_id) DO UPDATE SET text = excluded.text, "
-                "added_at = excluded.added_at",
-                (int(file_id), clean, time.time()),
-            )
-        else:
-            self.conn.execute("DELETE FROM notes WHERE file_id = ?", (int(file_id),))
-        self.conn.commit()
-        return bool(clean)
+        return personal_store.set_note(self.conn, file_id, text)
 
     def notes_for(self, file_ids: Iterable[int]) -> dict[int, str]:
-        ids = [int(fid) for fid in file_ids]
-        if not ids:
-            return {}
-        marks = ",".join("?" * len(ids))
-        rows = self.conn.execute(
-            f"SELECT file_id, text FROM notes WHERE file_id IN ({marks})", ids
-        ).fetchall()
-        return {int(row[0]): str(row[1]) for row in rows}
+        return personal_store.notes_for(self.conn, file_ids)
 
     def tag_colors(self) -> dict[str, str]:
-        return {
-            str(row[0]): str(row[1])
-            for row in self.conn.execute("SELECT tag, color FROM tag_colors")
-        }
+        return personal_store.tag_colors(self.conn)
 
     def set_tag_color(self, tag: str, color: str | None) -> bool:
-        """ colour = '#rrggbb'; None removes the custom colour. """
-        clean = " ".join(str(tag or "").split())[:64]
-        if not clean:
-            return False
-        if color is None or color == "":
-            # no colour means "remove the custom colour"
-            self.conn.execute("DELETE FROM tag_colors WHERE tag = ?", (clean,))
-            self.conn.commit()
-            return True
-        if not (len(color) == 7 and color.startswith("#")):
-            return False  # a bad literal is rejected, never stored
-        self.conn.execute(
-            "INSERT INTO tag_colors(tag, color) VALUES (?, ?) "
-            "ON CONFLICT(tag) DO UPDATE SET color = excluded.color",
-            (clean, color),
-        )
-        self.conn.commit()
-        return True
+        return personal_store.set_tag_color(self.conn, tag, color)
 
     def tags_for(self, file_ids: Iterable[int]) -> dict[int, list[str]]:
-        """Tags per file, in one query — a page of results must not cost N."""
-        ids = [int(file_id) for file_id in file_ids]
-        if not ids:
-            return {}
-        out: dict[int, list[str]] = {}
-        for start in range(0, len(ids), 400):
-            block = ids[start:start + 400]
-            try:
-                rows = self.conn.execute(
-                    "SELECT file_id, tag FROM tags WHERE file_id IN "
-                    f"({','.join('?' * len(block))}) ORDER BY lower(tag)",
-                    block,
-                ).fetchall()
-            except sqlite3.OperationalError as exc:
-                _reraises_unless_missing(exc)
-                return {}
-            for row in rows:
-                out.setdefault(int(row["file_id"]), []).append(str(row["tag"]))
-        return out
+        return personal_store.tags_for(self.conn, file_ids)
 
     def all_tags(self, limit: int = 200) -> list[dict]:
-        try:
-            rows = self.conn.execute(
-                "SELECT MIN(tag) AS tag, COUNT(*) AS n FROM tags "
-                "GROUP BY lower(tag) ORDER BY n DESC, lower(tag) LIMIT ?",
-                (limit,),
-            ).fetchall()
-        except sqlite3.OperationalError as exc:
-            _reraises_unless_missing(exc)
-            return []
-        return [{"tag": str(row["tag"]), "count": int(row["n"])} for row in rows]
+        return personal_store.all_tags(self.conn, limit)
 
     def set_tag(self, file_id: int, tag: str, on: bool = True) -> bool:
-        clean = " ".join(str(tag or "").split())[:64]
-        if not clean:
-            return False
-        if on:
-            self.conn.execute(
-                "INSERT INTO tags(file_id, tag, added_at) VALUES(?, ?, ?) "
-                "ON CONFLICT(file_id, tag) DO NOTHING",
-                (int(file_id), clean, time.time()),
-            )
-        else:
-            self.conn.execute(
-                "DELETE FROM tags WHERE file_id = ? AND lower(tag) = lower(?)",
-                (int(file_id), clean),
-            )
-        return on
+        return personal_store.set_tag(self.conn, file_id, tag, on)
 
     def set_tags(self, file_ids: Iterable[int], tag: str, on: bool = True) -> int:
-        changed = 0
-        for file_id in {int(item) for item in file_ids}:
-            self.set_tag(file_id, tag, on)
-            changed += 1
-        return changed
-
+        return personal_store.set_tags(self.conn, file_ids, tag, on)
     def ocr_scope(self, terms: Sequence[str]) -> set[int]:
         """Files whose images' OCR text carries every term (AND).
 
@@ -3605,124 +3621,31 @@ class Store:
     # ---------------------------------------------------------- collections
 
     def collections(self) -> list[dict]:
-        try:
-            rows = self.conn.execute(
-                "SELECT c.id, c.name, c.created, COUNT(cf.file_id) AS n "
-                "FROM collections c LEFT JOIN collection_files cf "
-                "ON cf.collection_id = c.id GROUP BY c.id "
-                "ORDER BY lower(c.name)"
-            ).fetchall()
-        except sqlite3.OperationalError as exc:
-            _reraises_unless_missing(exc)
-            return []
-        return [
-            {
-                "id": int(row["id"]),
-                "name": str(row["name"]),
-                "created": float(row["created"] or 0.0),
-                "count": int(row["n"] or 0),
-            }
-            for row in rows
-        ]
+        return personal_store.collections(self.conn)
 
     def collection_by_name(self, name: str) -> sqlite3.Row | None:
-        clean = " ".join(str(name or "").split())[:96]
-        if not clean:
-            return None
-        try:
-            return self.conn.execute(
-                "SELECT id, name, created FROM collections WHERE name = ? COLLATE NOCASE",
-                (clean,),
-            ).fetchone()
-        except sqlite3.OperationalError as exc:
-            _reraises_unless_missing(exc)
-            return None
+        return personal_store.collection_by_name(self.conn, name)
 
     def create_collection(self, name: str) -> int:
-        clean = " ".join(str(name or "").split())[:96]
-        if not clean:
-            return 0
-        existing = self.collection_by_name(clean)
-        if existing is not None:
-            return int(existing["id"])
-        self.conn.execute(
-            "INSERT INTO collections(name, created) VALUES(?, ?)",
-            (clean, time.time()),
-        )
-        row = self.collection_by_name(clean)
-        return int(row["id"]) if row else 0
+        return personal_store.create_collection(self.conn, name)
 
     def rename_collection(self, collection_id: int, name: str) -> bool:
-        clean = " ".join(str(name or "").split())[:96]
-        if not clean:
-            return False
-        cursor = self.conn.execute(
-            "UPDATE collections SET name = ? WHERE id = ?", (clean, int(collection_id))
-        )
-        return cursor.rowcount > 0
+        return personal_store.rename_collection(self.conn, collection_id, name)
 
     def drop_collection(self, collection_id: int) -> bool:
-        self.conn.execute(
-            "DELETE FROM collection_files WHERE collection_id = ?", (int(collection_id),)
-        )
-        cursor = self.conn.execute(
-            "DELETE FROM collections WHERE id = ?", (int(collection_id),)
-        )
-        return cursor.rowcount > 0
+        return personal_store.drop_collection(self.conn, collection_id)
 
     def collection_ids(self, collection_id: int) -> set[int]:
-        try:
-            rows = self.conn.execute(
-                "SELECT file_id FROM collection_files WHERE collection_id = ?",
-                (int(collection_id),),
-            ).fetchall()
-        except sqlite3.OperationalError as exc:
-            _reraises_unless_missing(exc)
-            return set()
-        return {int(row["file_id"]) for row in rows}
+        return personal_store.collection_ids(self.conn, collection_id)
 
     def collection_ids_for_names(self, names: Sequence[str]) -> set[int]:
-        """Files in any of these collections (union: a collection is a place)."""
-        clean = [" ".join(str(name or "").split())[:96] for name in names]
-        clean = [name for name in clean if name]
-        if not clean:
-            return set()
-        marks = ",".join("?" * len(clean))
-        try:
-            rows = self.conn.execute(
-                "SELECT DISTINCT cf.file_id FROM collection_files cf "
-                "JOIN collections c ON c.id = cf.collection_id "
-                f"WHERE c.name COLLATE NOCASE IN ({marks})",
-                clean,
-            ).fetchall()
-        except sqlite3.OperationalError as exc:
-            _reraises_unless_missing(exc)
-            return set()
-        return {int(row["file_id"]) for row in rows}
+        return personal_store.collection_ids_for_names(self.conn, names)
 
     def add_to_collection(self, collection_id: int, file_ids: Iterable[int]) -> int:
-        now = time.time()
-        rows = [(int(collection_id), int(file_id), now) for file_id in {int(x) for x in file_ids}]
-        if not rows:
-            return 0
-        self.conn.executemany(
-            "INSERT INTO collection_files(collection_id, file_id, added_at) "
-            "VALUES(?, ?, ?) ON CONFLICT(collection_id, file_id) DO NOTHING",
-            rows,
-        )
-        return len(rows)
+        return personal_store.add_to_collection(self.conn, collection_id, file_ids)
 
     def remove_from_collection(self, collection_id: int, file_ids: Iterable[int]) -> int:
-        ids = [int(item) for item in {int(x) for x in file_ids}]
-        if not ids:
-            return 0
-        marks = ",".join("?" * len(ids))
-        cursor = self.conn.execute(
-            f"DELETE FROM collection_files WHERE collection_id = ? AND file_id IN ({marks})",
-            [int(collection_id), *ids],
-        )
-        return max(0, cursor.rowcount)
-
+        return personal_store.remove_from_collection(self.conn, collection_id, file_ids)
     # -------------------------------------------------------------- symbols
 
     def replace_symbols(self, file_id: int, symbols: Sequence[tuple[str, str, int, str]]) -> int:
@@ -3847,6 +3770,16 @@ class Store:
         self._vec_gen += 1
         self._vec_key = None
 
+    def generation_token(self, domain: str) -> tuple | None:
+        """Opaque committed domain clock, or None for conservative fallback."""
+        if not store_generation.enabled():
+            return None
+        identity = getattr(self, "_generation_identity", None)
+        if identity is None:
+            return None
+        with self._generation_lock:
+            return store_generation.read_token(self.conn, self.path, domain, identity)
+
     def index_stamp(self) -> tuple[int, int]:
         """Cheap token that changes whenever the index file is written."""
         return self._stamps()
@@ -3874,6 +3807,8 @@ class Store:
             self._invalidate_vectors()
 
     def close(self) -> None:
+        with packed_content.LOCK:
+            packed_content.clear(self)
         # The pack, if one was checked out, goes back to the process-wide cache
         # (and closes only when this Store was its last user): unmapping it
         # here re-created it on the next request, ~55 ms on Windows per query.
@@ -3886,9 +3821,14 @@ class Store:
     def __enter__(self) -> Store:
         return self
 
-    def __exit__(self, *exc_info) -> None:
-        self.commit()
-        self.close()
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        try:
+            if exc_type is None:
+                self.commit()
+            else:
+                self.rollback()
+        finally:
+            self.close()
 
 
 def _file_stamps(path: Path) -> tuple[int, int]:
@@ -3934,18 +3874,7 @@ class VectorCache:
             self._key = None
             self._ids = None
             self._matrix = None
-
-
-def _top_k(ids: np.ndarray, matrix: np.ndarray, query: np.ndarray, limit: int) -> list[tuple[int, float]]:
-    if not len(ids) or matrix.size == 0:
-        return []
-    if matrix.shape[1] != query.shape[0]:
-        return []
-    scores = matrix @ query.astype(np.float32)
-    take = min(limit, len(ids))
-    top = np.argpartition(-scores, take - 1)[:take]
-    top = top[np.argsort(-scores[top])]
-    return [(int(ids[i]), float(scores[i])) for i in top]
+        file_vector_store.clear()
 
 
 def reclassify_kinds(db_path: Path) -> int:
@@ -3961,6 +3890,10 @@ def reclassify_kinds(db_path: Path) -> int:
 
     conn = sqlite3.connect(str(db_path), timeout=30)
     try:
+        # Classification and update must use the same write transaction. A
+        # concurrent delete/insert can reuse an id after the SELECT; updating
+        # that id from an obsolete pathname would misclassify another file.
+        conn.execute("BEGIN IMMEDIATE")
         rows = conn.execute(
             "SELECT r.id, d.path || ? || r.name, r.kind FROM file_rows r "
             "JOIN dirs d ON d.dir_id = r.dir_id",
@@ -3983,7 +3916,13 @@ def reclassify_kinds(db_path: Path) -> int:
             updates.append((fresh, file_id))
         if updates:
             conn.executemany("UPDATE file_rows SET kind = ? WHERE id = ?", updates)
-            conn.commit()
+            # Kind is part of the persisted name index and facets, even when
+            # row counts, ids and file timestamps are unchanged.
+            _set_meta(conn, "name_path_revision", str(int(_meta(conn, "name_path_revision") or 0) + 1))
+        conn.commit()
         return len(updates)
+    except BaseException:
+        conn.rollback()
+        raise
     finally:
         conn.close()

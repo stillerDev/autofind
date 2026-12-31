@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 import zipfile
@@ -113,6 +114,50 @@ class TransferTests(unittest.TestCase):
                     zf.writestr(name, blob)
             with self.assertRaises(ValueError):
                 transfer.import_index(archive, Path(tmp) / "home")
+
+    def test_import_rejects_invalid_archives_before_replacing_current_index(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = _build_index(tmp)
+            original = Path(tmp) / "original.zip"
+            transfer.export_index(db, original)
+            with zipfile.ZipFile(original) as zf:
+                base = {name: zf.read(name) for name in zf.namelist()}
+
+            invalid_archives = []
+
+            missing_db_entry = dict(base)
+            manifest = json.loads(missing_db_entry[transfer.MANIFEST_NAME])
+            del manifest["entries"]["index.db"]
+            missing_db_entry[transfer.MANIFEST_NAME] = json.dumps(manifest).encode()
+            invalid_archives.append(("missing-db-entry", missing_db_entry))
+
+            invalid_hash = dict(base)
+            manifest = json.loads(invalid_hash[transfer.MANIFEST_NAME])
+            manifest["entries"]["index.db"] = "0" * 64
+            invalid_hash[transfer.MANIFEST_NAME] = json.dumps(manifest).encode()
+            invalid_archives.append(("wrong-hash", invalid_hash))
+
+            unknown_file = dict(base)
+            unknown_file["unknown.bin"] = b"unexpected"
+            invalid_archives.append(("unknown-file", unknown_file))
+
+            malformed_manifest = dict(base)
+            malformed_manifest[transfer.MANIFEST_NAME] = b"{"
+            invalid_archives.append(("malformed-manifest", malformed_manifest))
+
+            for label, contents in invalid_archives:
+                with self.subTest(archive=label):
+                    archive = Path(tmp) / f"{label}.zip"
+                    with zipfile.ZipFile(archive, "w") as zf:
+                        for name, blob in contents.items():
+                            zf.writestr(name, blob)
+                    home = Path(tmp) / f"home-{label}"
+                    home.mkdir()
+                    current_db = home / "index.db"
+                    current_db.write_bytes(b"current index must survive")
+                    with self.assertRaises(ValueError):
+                        transfer.import_index(archive, home, force=True)
+                    self.assertEqual(current_db.read_bytes(), b"current index must survive")
 
     def test_newer_schema_archive_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

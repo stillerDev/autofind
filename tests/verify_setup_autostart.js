@@ -28,6 +28,10 @@ const { BASE_URL, browserOptions } = require("./browser_env");
     };
   });
   console.log("initial:", JSON.stringify(state));
+  const original = await page.evaluate(() => window.api("/api/autostart"));
+  if (state.checked !== Boolean(original.enabled)) {
+    throw new Error("setup autostart control did not reflect /api/autostart");
+  }
 
   try {
     const wanted = !state.checked;
@@ -38,10 +42,13 @@ const { BASE_URL, browserOptions } = require("./browser_env");
     }, wanted);
     await page.waitForTimeout(400);
     const afterSet = await page.evaluate(async () => {
-      const api = await fetch("/api/autostart").then((r) => r.json());
+      const api = await window.api("/api/autostart");
       return { apiEnabled: api.enabled, box: document.getElementById("setup-autostart").checked };
     });
     console.log("after toggle:", JSON.stringify(afterSet));
+    if (afterSet.apiEnabled !== wanted || afterSet.box !== wanted) {
+      throw new Error("autostart UI and /api/autostart did not agree after toggle");
+    }
   } finally {
     // Restore the original state even when the check throws.
     await page.evaluate((w) => {
@@ -51,11 +58,15 @@ const { BASE_URL, browserOptions } = require("./browser_env");
     }, state.checked);
     await page.waitForTimeout(400);
     const restored = await page.evaluate(async () =>
-      (await fetch("/api/autostart").then((r) => r.json())).enabled);
+      (await window.api("/api/autostart")).enabled);
     console.log("restored to:", restored);
+    if (restored !== Boolean(original.enabled)) {
+      throw new Error("autostart setting was not restored after browser check");
+    }
   }
 
   await page.screenshot({ path: "tests/real_setup_autostart.png" });
   console.log("page errors:", errors.length ? errors : "none");
   await browser.close();
+  if (errors.length) throw new Error(errors.join("\n"));
 })();

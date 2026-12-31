@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "label": "deterministic search control smoke",
+  "corpus": "Synthetic text files seeded by tests/test_eval_control.py; not a user-corpus acceptance set.",
+  "note": "Each query records its query language, expected file extension, and judged relevant path. This set checks evaluator/search wiring and metric stability only; it does not represent real-world search quality.",
+  "queries": [
+    { "id": "ru-md-budget", "language": "ru", "file_type": ".md", "q": "бюджет проекта расходы квартальный ext:md", "expected": ["budget-2026.md"] },
+    { "id": "en-py-fusion", "language": "en", "file_type": ".py", "q": "ranked candidate search fusion ext:py", "expected": ["fusion.py"] },
+    { "id": "ru-txt-order", "language": "ru", "file_type": ".txt", "q": "заказ подтверждён доставка сумма 4821 ext:txt", "expected": ["order-4821.txt"] },
+    { "id": "en-md-build", "language": "en", "file_type": ".md", "q": "cannot find module react dom build failure ext:md", "expected": ["setup.md"] },
+    { "id": "ru-md-proxy", "language": "ru", "file_type": ".md", "q": "настройка прокси сервера ошибка подключения ext:md", "expected": ["proxy.md"] }
+  ]
+}

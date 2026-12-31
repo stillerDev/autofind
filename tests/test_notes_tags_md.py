@@ -55,6 +55,17 @@ class NotesTagsMdTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_note_write_commits_for_an_independent_reader(self):
+        writer = self._store(False)
+        reader = self._store(True)
+        try:
+            writer.set_note(self.file_id, "уже сохранено")
+            self.assertEqual(
+                reader.notes_for([self.file_id])[self.file_id], "уже сохранено",
+            )
+        finally:
+            reader.close()
+            writer.close()
     def test_note_text_is_whitespace_collapsed(self):
         store = self._store(False)
         try:

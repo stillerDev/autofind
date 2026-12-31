@@ -5,10 +5,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 from . import DEFAULT_PORT
 
@@ -18,6 +19,7 @@ if TYPE_CHECKING:
 
 ROOTS_META_KEY = "index_roots"
 MAX_SERVER_RESPONSE_BYTES = 8 * (1 << 20)
+VECTOR_BACKENDS = ("pack", "sqlite-vec", "blob")
 
 # The command modules are imported inside `main`/handlers: importing them here
 # would make every cold start pay for search/store machinery the command may
@@ -42,6 +44,33 @@ def get_visual_embedder(*args, **kwargs):
 # startup (doctor alone pulls the OCR stack) for machinery it never touches.
 
 BAR_WIDTH = 28
+
+
+def _add_serve_arguments(
+    parser: argparse.ArgumentParser, *, include_backend_overrides: bool = True
+) -> None:
+    """Add the canonical `serve` options to a full or lightweight parser."""
+    if include_backend_overrides:
+        parser.add_argument(
+            "--db", type=Path, default=argparse.SUPPRESS,
+            help="path to index.db (default: <AUTOFIND_HOME>/index.db)",
+        )
+        parser.add_argument(
+            "--vector-backend", default=argparse.SUPPRESS, choices=VECTOR_BACKENDS,
+        )
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--no-browser", action="store_true")
+
+
+def _serve_argument_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="autofind serve")
+    _add_serve_arguments(parser)
+    return parser
+
+
+def parse_serve_arguments(argv: list[str]) -> argparse.Namespace:
+    """Parse the same `serve` options for the lightweight compatibility entry."""
+    return _serve_argument_parser().parse_args(argv)
 
 
 def _path_root(path: str) -> str:
@@ -72,18 +101,9 @@ def _record_roots(store, roots) -> None:
 
 
 def _default_backup_dir() -> Path:
-    """Desktop, whether it is local, OneDrive-redirected or localised."""
-    home = Path.home()
-    onedrive = os.environ.get("OneDrive")
-    if onedrive:
-        candidate = Path(onedrive) / "Desktop"
-        if candidate.is_dir():
-            return candidate
-    desktop = home / "Desktop"
-    if desktop.is_dir():
-        return desktop
-    localized = home / "Рабочий стол"  # common on Russian Windows
-    return localized if localized.is_dir() else desktop
+    from .transfer import default_backup_dir
+
+    return default_backup_dir()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -95,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--vector-backend",
         default="pack",
-        choices=["pack", "sqlite-vec", "blob"],
+        choices=VECTOR_BACKENDS,
         help="how chunk vectors are stored and searched (default: pack)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
@@ -160,8 +180,7 @@ def main(argv: list[str] | None = None) -> int:
                             help="search this process even when the app server is running")
 
     serve_cmd = sub.add_parser("serve", help="start the local web UI in a browser")
-    serve_cmd.add_argument("--port", type=int, default=DEFAULT_PORT)
-    serve_cmd.add_argument("--no-browser", action="store_true")
+    _add_serve_arguments(serve_cmd, include_backend_overrides=False)
 
     app_cmd = sub.add_parser("app", help="open the desktop window (tray + global hotkey)")
     app_cmd.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -460,8 +479,8 @@ def main(argv: list[str] | None = None) -> int:
         import importlib.util
         spec = importlib.util.spec_from_file_location(
             "autofind_fetch_clip", Path(__file__).resolve().parents[1] / "tools" / "fetch_clip.py")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        module = importlib.util.module_from_spec(cast(Any, spec))
+        cast(Any, spec).loader.exec_module(module)
         return module.main()
 
     if args.command == "update":
@@ -986,7 +1005,7 @@ def _cmd_connect(args, config: IndexConfig, db_path: Path) -> int:
         print(f"unknown target: {args.target}", file=sys.stderr)
         return 2
 
-    results = []
+    results: list[dict[str, object]] = []
     for target in chosen:
         exists = target.path.exists()
         # "all" only touches configs that already exist: creating a Cursor config
@@ -1267,11 +1286,23 @@ def _cmd_privacy(args, config: IndexConfig, db_path: Path) -> int:
         return 2
     embedder = get_embedder("auto", config.model_dir)
     if args.action == "purge":
-        store = Store(db_path, embedder.name, embedder.dim, vector_backend=config.vector_backend)
+        from .applock import release, try_acquire
+
+        lock = try_acquire(config.home)
+        if lock is None:
+            print("privacy purge failed: close AutoFind before deleting index artifacts", file=sys.stderr)
+            return 1
         try:
-            result = purge_indexed(store)
+            store = Store(db_path, embedder.name, embedder.dim, vector_backend=config.vector_backend)
+            try:
+                result = purge_indexed(store, categories=config.privacy_categories)
+            finally:
+                store.close()
+        except (OSError, sqlite3.Error) as exc:
+            print(f"privacy purge failed: {exc}", file=sys.stderr)
+            return 1
         finally:
-            store.close()
+            release(lock)
         if args.json:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
@@ -1282,7 +1313,7 @@ def _cmd_privacy(args, config: IndexConfig, db_path: Path) -> int:
 
     store = Store(db_path, embedder.name, embedder.dim, readonly=True, vector_backend=config.vector_backend)
     try:
-        found = indexed_sensitive(store)
+        found = indexed_sensitive(store, categories=config.privacy_categories)
     finally:
         store.close()
     if args.json:
@@ -1382,9 +1413,9 @@ def _cmd_pin(args, config: IndexConfig, db_path: Path) -> int:
     finally:
         store.close()
     if args.json:
-        print(json.dumps({"id": file_id, "pinned": state, "path": row["path"]}, ensure_ascii=False))
+        print(json.dumps({"id": file_id, "pinned": state, "path": cast(sqlite3.Row, row)["path"]}, ensure_ascii=False))
     else:
-        print(f"{'pinned' if state else 'unpinned'} {row['path']}")
+        print(f"{'pinned' if state else 'unpinned'} {cast(sqlite3.Row, row)['path']}")
     return 0
 
 
@@ -1407,17 +1438,27 @@ def _cmd_backup(args, config: IndexConfig, db_path: Path) -> int:
 
 def _cmd_restore(args, config: IndexConfig) -> int:
     """Restore a backup with the same verified path the API/transfer layer uses."""
+    from .applock import release, try_acquire
     from .transfer import import_index, import_status
 
     archive = Path(args.archive).expanduser()
     if not archive.is_file():
         print(f"no archive at {archive}", file=sys.stderr)
         return 2
+    # A running desktop app holds live SQLite connections and mmapped sidecars.
+    # Hold the same instance lock for the entire restore so a concurrent launch
+    # cannot reopen half-installed data.
+    lock = try_acquire(config.home)
+    if lock is None:
+        print("restore failed: close AutoFind before restoring an index", file=sys.stderr)
+        return 1
     try:
         manifest = import_index(archive, config.home, force=bool(args.force))
     except (ValueError, FileExistsError, OSError) as exc:
         print(f"restore failed: {exc}", file=sys.stderr)
         return 1
+    finally:
+        release(lock)
     if args.json:
         print(json.dumps(manifest, ensure_ascii=False))
     else:
@@ -1662,9 +1703,9 @@ def _cmd_config(args, config: IndexConfig) -> int:
               file=sys.stderr)
         return 2
     if args.value is None:
-        value = (window_start_minimized() if args.key == "start_minimized"
-                 else settings.get(args.key, [] if args.key == "excluded_dirs" else 0))
-        print(json.dumps(value, indent=2, ensure_ascii=False))
+        current_value = (window_start_minimized() if args.key == "start_minimized"
+                         else settings.get(args.key, [] if args.key == "excluded_dirs" else 0))
+        print(json.dumps(current_value, indent=2, ensure_ascii=False))
         return 0
     raw = args.value
     if args.key == "excluded_dirs":
@@ -2032,6 +2073,7 @@ def _import_file_list(args, config: IndexConfig, db_path: Path) -> int:
         return 0
     print(f"seeded {report['added']} names from the {fmt} list "
           f"({report['skipped']} already indexed); the next `autofind index` run fills their text")
+    return 0
 
 
 def _import_rules(args, config: IndexConfig) -> int:
@@ -2094,6 +2136,7 @@ def _import_rules(args, config: IndexConfig) -> int:
         print(f"copied {saved.get('queries', 0)} saved search(es)")
     if rules.bookmarks:
         print(f"pinned {saved.get('bookmarks', 0)} bookmarked file(s) found in the index")
+    return 0
 
 
 def _guess_tool_config(source: str) -> str | None:

@@ -194,12 +194,12 @@ def extract_pptx(path: str | Path) -> str:
     parts: list[str] = []
     budget = Budget()
     with zipfile.ZipFile(path) as archive:
-        slides = sorted(
-            (name for name in archive.namelist()
-             if re.fullmatch(r"ppt/slides/slide\d+\.xml", name)),
-            key=lambda name: int(re.search(r"(\d+)", name.rsplit("/", 1)[-1]).group(1)),
-        )[:MAX_SLIDES]
-        for name in slides:
+        slides = [
+            (int(match.group(1)), name)
+            for name in archive.namelist()
+            if (match := re.fullmatch(r"ppt/slides/slide(\d+)\.xml", name)) is not None
+        ]
+        for _, name in sorted(slides, key=lambda item: item[0])[:MAX_SLIDES]:
             texts: list[str] = []
             try:
                 for _, node in xml_events(archive, name, budget):
@@ -239,12 +239,12 @@ def extract_xlsx(path: str | Path) -> str:
             except _DEATHS:
                 pass  # rows below read whatever strings made it through
 
-        sheets = sorted(
-            (name for name in names
-             if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", name)),
-            key=lambda name: int(re.search(r"(\d+)", name.rsplit("/", 1)[-1]).group(1)),
-        )
-        for name in sheets:
+        sheets = [
+            (int(match.group(1)), name)
+            for name in names
+            if (match := re.fullmatch(r"xl/worksheets/sheet(\d+)\.xml", name)) is not None
+        ]
+        for _, name in sorted(sheets, key=lambda item: item[0]):
             # The row cap is per sheet: one 20k-row sheet must not silence every
             # sheet that follows it in the workbook.
             rows_on_sheet = 0

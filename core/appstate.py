@@ -34,6 +34,7 @@ class AppState:
     soft_limit: Any = None
     log: Any = None
     ready: dict = field(default_factory=dict)
+    health: dict = field(default_factory=dict)
     mcp: Any = None
     mcp_token: str = ""
     session_token: str = ""
@@ -43,3 +44,4 @@ class AppState:
     dup_cache: dict = field(default_factory=dict)
     search_cache: dict = field(default_factory=dict)
     search_cache_bytes: int = 0
+    search_revision: int = 0

@@ -135,6 +135,31 @@ class WriteRouteTests(ApiFixture):
 
     # -------------------------------------------------------------- tags
 
+    def test_seal_route_starts_once_and_reports_conflict(self):
+        with api._SEAL_LOCK:
+            original = dict(api._SEAL)
+            api._SEAL.update({
+                "working": False, "action": None, "done": 0, "total": 0,
+                "stage": "", "error": None,
+            })
+        try:
+            thread = unittest.mock.Mock()
+            thread_factory = unittest.mock.Mock(return_value=unittest.mock.Mock(start=thread))
+            thread_module = unittest.mock.Mock(Thread=thread_factory)
+            with unittest.mock.patch("core.vault_service.threading", thread_module), \
+                 unittest.mock.patch.object(api, "evict_caches"):
+                status, body = self._request("POST", "/api/seal", {"action": "on"})
+                self.assertEqual(status, 202)
+                self.assertEqual(body, {"working": True, "action": "on"})
+                status, body = self._request("POST", "/api/seal", {"action": "off"})
+                self.assertEqual(status, 409)
+                self.assertEqual(body, {"working": True, "action": "on"})
+                thread.assert_called_once()
+        finally:
+            with api._SEAL_LOCK:
+                api._SEAL.clear()
+                api._SEAL.update(original)
+
     def test_tag_round_trip_through_the_http_seam(self):
         status, body = self._request("POST", "/api/tag", {"tag": "  budget   report ", "ids": [1]})
         self.assertEqual(status, 200)
@@ -292,6 +317,19 @@ class BrowserOriginTests(ApiFixture):
         self.assertTrue(body["ok"])
         if launch.called:
             self.assertEqual(Path(launch.call_args.args[0]).name, "alpha.txt")
+
+    def test_open_refuses_indexed_executable_paths(self):
+        target = self.root / "blocked.exe"
+        target.write_text("test data", encoding="utf-8")
+        row = {"path": str(target)}
+        with unittest.mock.patch.object(api.Store, "file_by_id", return_value=row), \
+             unittest.mock.patch.object(api.os, "startfile", create=True) as launch:
+            status, body = self._browser(
+                "POST", "/api/open", token=api.STATE.session_token, payload={"id": 1},
+            )
+        self.assertEqual(status, 400)
+        self.assertIn("refusing to launch an executable file", body["error"])
+        launch.assert_not_called()
 
     def test_open_without_an_id_is_a_client_error(self):
         status, body = self._browser("POST", "/api/open", token=api.STATE.session_token, payload={})

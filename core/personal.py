@@ -69,7 +69,10 @@ def expand_aliases(store: Store, text: str) -> tuple[str, list[Applied]]:
         # and group references are emitted literally.
         # Bind the expansion now: `sub` calls back synchronously today, but a
         # closure over the loop variable breaks the moment it stops doing so.
-        out = pattern.sub(lambda _m, _value=expand: _value, out)
+        def replacement(_match: re.Match[str], value: str = expand) -> str:
+            return value
+
+        out = pattern.sub(replacement, out)
         applied.append(Applied(alias, expand))
         if len(out) > MAX_EXPANDED_CHARS:
             break

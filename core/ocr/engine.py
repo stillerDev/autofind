@@ -27,7 +27,7 @@ import sys
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from PIL import Image
 
@@ -66,7 +66,7 @@ class WindowsOcr:
 
     def __init__(self, language: str | None = None) -> None:
         self.language = language
-        self._engine = None
+        self._engine: Any = None
         self._error: str | None = None
 
     def available(self) -> bool:
@@ -285,7 +285,7 @@ class RapidOcrMulti:
         self.lang = lang
         self.model_dir = model_dir
         self.require_downloaded = require_downloaded
-        self._engine = None
+        self._engine: Any = None
         self._error: str | None = None
         self._lock = threading.Lock()
 
@@ -399,7 +399,7 @@ class RapidOcr:
     def __init__(self, rec_model: str | None = None, rec_keys: str | None = None) -> None:
         self.rec_model = rec_model
         self.rec_keys = rec_keys
-        self._engine = None
+        self._engine: Any = None
         self._lock = threading.Lock()
 
     def available(self) -> bool:
@@ -514,9 +514,9 @@ def available_engines(languages_hint: str = "rus+eng") -> list[OcrEngine]:
     try:
         from .indra import IndraEngine
 
-        engine = IndraEngine()
-        if engine.available():
-            found.append(engine)
+        indra_engine: OcrEngine = IndraEngine()
+        if indra_engine.available():
+            found.append(indra_engine)
     except Exception:
         pass
     return found
@@ -563,10 +563,10 @@ def fallback_engines(
     try:
         from .indra import IndraEngine
 
-        engine = IndraEngine()
-        if engine.available() and engine.name not in skip and len(found) < limit:
-            found.append(engine)
-            skip.add(engine.name)
+        indra_engine: OcrEngine = IndraEngine()
+        if indra_engine.available() and indra_engine.name not in skip and len(found) < limit:
+            found.append(indra_engine)
+            skip.add(indra_engine.name)
     except Exception:
         pass
 
@@ -581,7 +581,11 @@ def fallback_engines(
             skip.add(model)
 
     add("multi")
-    covered = {languages.for_tag(tag).model for tag in windows_language_tags() if languages.for_tag(tag)}
+    covered = set()
+    for tag in windows_language_tags():
+        language = languages.for_tag(tag)
+        if language is not None:
+            covered.add(language.model)
     for model in languages.MODELS:
         if model == "multi" or model in covered:
             continue
@@ -618,9 +622,9 @@ def cjk_engines(rec_model: str | None = None, rec_keys: str | None = None) -> li
     try:
         from .indra import IndraEngine
 
-        engine = IndraEngine()
-        if engine.available():
-            found.append(engine)
+        indra_engine: OcrEngine = IndraEngine()
+        if indra_engine.available():
+            found.append(indra_engine)
     except Exception:
         pass
     multi = RapidOcrMulti("multi")
@@ -646,7 +650,7 @@ def coverage() -> dict:
     # greeting_pool falls back to English when nothing is installed so the boot
     # screen always has a greeting; make coverage agree with that list instead
     # of reporting a language whose model is missing.
-    models.update(language.model for language in readable)
+    models.update(language.model for language in readable if language.model is not None)
     return {
         "windows": packs,
         "models": sorted(models),

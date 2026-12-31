@@ -1,4 +1,4 @@
-// Static contract for the minimal menu: the reference palette, the flat card
+// Static contract for the minimal menu: the dark catalog palette, the inset card
 // grid, no inline scripts (the server CSP rejects them) and real API wiring.
 const fs = require("fs");
 const path = require("path");
@@ -14,10 +14,17 @@ function check(name, condition) {
 }
 
 // Palette taken from the reference screenshot.
-check("canvas is near-black", css.includes("--bg: #0e0e10"));
-check("card surface is dark gray", css.includes("--surface: #1b1b1e"));
+check("catalog canvas is near-black", css.includes("--bg: #101113"));
+check("catalog card surface is dark gray", css.includes("--surface: #1c1e22"));
 check("status green matches the app accent", css.includes("--green: #3ecf8e"));
-check("flat cards, no thumbnail layer", !js.includes("<img src=") && !css.includes(".thumb img"));
+check("catalog uses typed inset cards and local thumbnail layer",
+  js.includes("tile-badge") && js.includes("tile-open") &&
+  js.includes('loading="lazy"') && js.includes("/api/thumb?id=${id}") &&
+  css.includes(".tile-visual") && css.includes(".tile-watermark"));
+check("thumbnail failures retain typed placeholder", js.includes('classList.remove("has-image")'));
+check("Kensaku comparison starts hidden inside the gear menu",
+  /id="menu-compare"[^>]*hidden/s.test(html) &&
+  !/<div class="filters"[^>]*>[\s\S]*?id="compare-toggle"[^>]*>[\s\S]*?<\/div>/.test(html.split('id="compare-settings"')[0]));
 
 // Markup and CSP.
 for (const id of ["q", "gear", "menu", "grid", "status", "refresh", "details"]) {
@@ -71,7 +78,7 @@ check("small labels use the readable muted color",
   /\.grid\.detailed \.details-line\s*\{[^}]*color:\s*var\(--muted\);/s.test(css));
 check("search placeholder keeps the dim tone",
   /#q::placeholder\s*\{\s*color:\s*var\(--muted-dim\);/.test(css));
-check("reference palette is unchanged",
+check("legacy palette tokens remain for detailed view",
   ["--bg: #0e0e10", "--surface: #1b1b1e", "--border: #2b2b30", "--text: #f4f4f6",
    "--muted: #8a8a92", "--green: #3ecf8e"].every((token) => css.includes(token)));
 check("settings swallow the wheel", js.includes('"wheel"'));
@@ -104,7 +111,8 @@ check("gear is the smooth cog in both styles",
 const i18nSource = fs.readFileSync(path.join(root, "web/i18n.js"), "utf8");
 
 check("quick filter chips sit above the grid",
-  /id="grid-filters"[\s\S]{0,900}id="grid"/.test(html));
+  html.indexOf('id="grid-filters"') >= 0 &&
+  html.indexOf('id="grid-filters"') < html.indexOf('id="grid"'));
 check("filter chips cover docs, images and screenshots",
   ["docs", "image", "screenshot"]
     .every((kind) => html.includes(`data-filter="${kind}"`)));
@@ -127,8 +135,9 @@ for (const lang of ["en", "ru", "zh"]) {
 check("chips drive both endpoints",
   /state\.filter[\s\S]{0,200}state\.order[\s\S]{0,600}\/api\/search/.test(js) &&
   js.includes("state.filter") && js.includes("state.order"));
-check("search keeps the chosen date direction",
-  /state\.order === "asc" \? "oldest" : "newest"/.test(js));
+check("search starts with relevance and still allows both date directions",
+  /searchSort:\s*"best"/.test(js) && js.includes('const modes = ["best", "newest", "oldest"]') &&
+  js.includes('const sort = state.searchSort'));
 check("recent flips with the order chip",
   js.includes("&order=asc"));
 check("chip clicks reload the grid",
@@ -154,7 +163,7 @@ check("toggles keep the dot in step",
   /applyWatch[\s\S]{0,700}syncWatchDot\(\)/.test(js));
 check("an idle dot looks idle",
   css.includes(".dot.off") && !/\.dot\.off\s*{[^}]*background:\s*var\(--green\)/.test(css));
-check("the live dot breathes, unless reduced motion wins",
+check("watch motion remains optional in detailed view",
   css.includes("@keyframes") && css.includes("watch-pulse") &&
   css.split("@media (prefers-reduced-motion").length >= 2);
 check("watch dot labels are translated",

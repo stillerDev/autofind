@@ -8,6 +8,7 @@ stable across runs and handles Russian morphology through the char n-grams.
 
 from __future__ import annotations
 
+import os
 import re
 import zlib
 from collections.abc import Iterable
@@ -42,12 +43,18 @@ class HashingEmbedder:
         return self._vector(text)
 
     def _vector(self, text: str) -> np.ndarray:
-        vector = np.zeros(DIM, dtype=np.float32)
-        for feature, weight in _features(text).items():
-            digest = zlib.crc32(feature.encode("utf-8"))
-            index = digest % DIM
-            sign = 1.0 if (digest >> 20) & 1 else -1.0
-            vector[index] += sign * weight
+        vector = None
+        if os.environ.get("AUTOFIND_NATIVE_HASHING") == "1" and (DIM, NGRAM, NGRAM_WEIGHT) == (384, 4, 0.35):
+            from .native_hashing import accelerate
+
+            vector = accelerate(text, TOKEN_RE)
+        if vector is None:
+            vector = np.zeros(DIM, dtype=np.float32)
+            for feature, weight in _features(text).items():
+                digest = zlib.crc32(feature.encode("utf-8"))
+                index = digest % DIM
+                sign = 1.0 if (digest >> 20) & 1 else -1.0
+                vector[index] += sign * weight
         vector = np.sign(vector) * np.log1p(np.abs(vector))
         norm = float(np.linalg.norm(vector))
         if norm > 0:

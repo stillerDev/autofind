@@ -24,16 +24,17 @@ import mmap
 import os
 import re
 import struct
+import threading
 import time
 from array import array
+from collections import OrderedDict
+from collections.abc import Iterable
+from typing import Any, cast
 
 try:
     import zstandard as _zstd
 except ImportError:  # optional: uncompressed AFS2 stays valid
-    _zstd = None
-import threading
-from collections import OrderedDict
-from collections.abc import Iterable
+    _zstd = cast(Any, None)
 
 from .cjk import cjk_bigrams
 from .lazynp import np
@@ -74,6 +75,8 @@ def tokenize(text: str) -> list[str]:
     so its IDF is high and it wins on its own.
     """
     tokens = [t.lower() for t in TOKEN_RE.findall(text)]
+    if "_" not in text:
+        return tokens
     for match in RUN_RE.finditer(text):
         run = match.group(0)
         if "_" in run:
@@ -116,7 +119,7 @@ class InRamBM25:
         self.flat_pos = flat_pos  # int32 row positions, grouped by term
         self.flat_tfs = flat_tfs  # float32 term frequencies, same order
         self.built_in = built_in
-        self.fingerprint = None  # (chunks count, max id) when a sealed sidecar carries it
+        self.fingerprint: tuple[int, ...] | None = None  # (chunks count, max id) in sealed sidecars
 
     @classmethod
     def build(cls, rows: Iterable[tuple[int, str]]) -> InRamBM25:
@@ -248,7 +251,7 @@ class InRamBM25:
         lo, hi = self.indptr[index], self.indptr[index + 1]
         return self.flat_pos[lo:hi], self.flat_tfs[lo:hi]
 
-    def search(self, text: str, limit: int) -> list[tuple[int, float]]:
+    def search(self, text: str, limit: int, *, allowed_chunks: list[int] | None = None) -> list[tuple[int, float]]:
         """Rank chunks for free text; returns (chunk_id, score) best first.
 
         Every query token matches its exact term plus every vocabulary term
@@ -283,7 +286,8 @@ class InRamBM25:
             token_best.fill(0.0)
             matched = 0
             index = lo
-            while index < n_terms:
+            # Only the first MAX_PREFIX_TERMS terms ever contribute to scoring.
+            while index < n_terms and matched < MAX_PREFIX_TERMS:
                 term = self._term(index)
                 if not term.startswith(token):
                     break
@@ -319,6 +323,14 @@ class InRamBM25:
             keep = mask if keep is None else (keep & mask)
         if keep is not None and keep.any():
             scores[~keep] = 0.0
+        if allowed_chunks is not None:
+            # Score the same global statistics and terms, mask before top-k.
+            # On the bounded scope, sort ties by chunk id for reproducibility.
+            hits = np.flatnonzero(scores * np.isin(self.ids, allowed_chunks))
+            if not len(hits) or limit <= 0:
+                return []
+            top = hits[np.lexsort((self.ids[hits], -scores[hits]))[:limit]]
+            return [(int(self.ids[i]), float(scores[i])) for i in top]
         hits = np.flatnonzero(scores)
         if not len(hits):
             return []
@@ -403,7 +415,7 @@ def write_sealed_segments(path, index: InRamBM25, vault, seg_postings: int = SEG
         "compressed": np.asarray([1 if compressor is not None else 0], dtype=np.int64),
     }
     bio = io.BytesIO()
-    np.savez(bio, **header)
+    cast(Any, np.savez)(bio, **header)
     header_plain = bio.getvalue()
     # The header is ~23 MB of vocab blob + CSR offsets; zstd cuts it roughly
     # in half before sealing, so every process open decrypts and holds less.
@@ -515,8 +527,8 @@ class SealedSegmentBM25(InRamBM25):
             if fp is not None and fp.size and int(fp[0]) >= 0
             else None
         )
-        self.flat_pos = None  # postings live on disk; slices materialise below
-        self.flat_tfs = None
+        self.flat_pos = cast(Any, None)  # postings live on disk; slices materialise below
+        self.flat_tfs = cast(Any, None)
         self.built_in = 0.0
         self._map = map_
         self._file = file

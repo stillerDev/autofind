@@ -7,6 +7,7 @@ the binary rejection.
 
 from __future__ import annotations
 
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,6 +19,7 @@ from core.extract.delimited import (
     _cell_kind,
     _sniff,
     extract_delimited,
+    extract_delimited_with_digest,
 )
 
 
@@ -38,6 +40,16 @@ class SniffTests(unittest.TestCase):
 
 
 class RowShapeTests(unittest.TestCase):
+    def test_combined_read_hashes_the_full_file_and_matches_bounded_extract(self):
+        content = b"n,value\n" + b"1,alpha\n" * 200
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "large.csv"
+            path.write_bytes(content)
+            digest, combined = extract_delimited_with_digest(path, max_bytes=128)
+            expected = extract_delimited(path, max_bytes=128)
+        self.assertEqual(digest, hashlib.sha256(content).digest())
+        self.assertEqual(combined, expected)
+
     def test_rows_become_column_value_pairs(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "table.csv"

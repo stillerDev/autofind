@@ -42,6 +42,14 @@ class RoutingTests(unittest.TestCase):
         ):
             self.assertTrue(run._is_cli(argv), argv)
 
+    def test_serve_uses_the_lightweight_entry_point(self):
+        with mock.patch("core.server_cli.main", return_value=0) as server_cli, \
+                mock.patch("core.cli.main") as cli_main:
+            self.assertEqual(run.main(["serve", "--port", "9123"]), 0)
+
+        server_cli.assert_called_once_with(["serve", "--port", "9123"])
+        cli_main.assert_not_called()
+
     def test_launcher_flags_stay_with_the_launcher(self):
         for argv in (
             ["--port", "9000"],

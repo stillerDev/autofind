@@ -71,6 +71,7 @@ def get_embedder(prefer: str = "auto", model_dir: str | Path | None = None):
         cached = _EMBEDDER_CACHE.get(key)
         if cached is not None:
             return cached
+        built: StaticEmbedder | OnnxE5 | HashingEmbedder
         if prefer in ("auto", "static") and model_dir is not None:
             try:
                 built = StaticEmbedder(model_dir)

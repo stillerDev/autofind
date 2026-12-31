@@ -1,0 +1,243 @@
+"""Worker-side extraction, OCR, chunking and embedding preparation."""
+
+from __future__ import annotations
+
+import hashlib
+import time
+from typing import Any
+
+import numpy as np
+
+from . import filevec, lifespan
+from .config import IndexConfig
+from .extract import PLAIN_KINDS, extract_text
+from .extract.dates import find_doc_date
+from .extract.plain import extract_plain_bytes
+from .group import dhash
+from .images import load_image, thumbnail_bytes, visual_features
+from .index_content import chunk_text
+from .index_image_dedupe import find_twin_image as _worker_twin_image
+from .index_image_dedupe import same_pixels as _same_pixels
+from .index_native import native_reader as _native_reader
+from .index_results import FileResult
+from .index_workers import worker_embedder as _worker_embedder
+from .index_workers import worker_visual as _worker_visual
+from .ocr import OcrUnavailable, ocr_image
+from .scanner import sha256_file
+from .store import _pack_text
+from .symbols import extract_for
+
+
+def _extract_batch_job(jobs, config: IndexConfig) -> list[FileResult]:
+    """Worker side of a batch of light files: one pickle round-trip instead of
+    one per file. Returns results in the same order as the jobs it received,
+    so the main process can zip them back with their positions."""
+    results = []
+    for _, entry in jobs:
+        try:
+            payload = (
+                _extract_image_job(entry, config)
+                if entry.kind == "image"
+                else _extract_text_job(entry, config)
+            )
+            results.append(FileResult.from_payload(entry.kind, payload))
+        except Exception as exc:
+            # One unreadable file must not discard the other prepared results
+            # from a multi-file extraction batch.
+            results.append(FileResult.failed(f"{type(exc).__name__}: {exc}"))
+    return results
+
+
+
+def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=True) -> dict:
+    """Worker side of a document: read, extract, chunk, embed. Everything that
+    costs seconds happens here; the main process only writes.
+
+    Plain text and code — the bulk of any corpus — are read ONCE: the digest
+    and the text both come out of the same bytes. A file used to pay two
+    open/read round-trips (one for the hash, one for extraction), which at
+    small file sizes is nearly all the per-file cost."""
+    timing: dict[str, float] = {}
+    mark = time.perf_counter()
+    # A previous digest is only an advisory skip: the parent validates it
+    # again under its write transaction before using a metadata-only result.
+    known_digest = getattr(entry, "indexed_digest", None) if allow_reuse else None
+    if entry.kind == "other":
+        # Name-only entry: no read, no hash, no chunks. The filename is the
+        # searchable surface, which is all a binary or unknown format offers.
+        return {"status": "name-only", "digest": "", "timing": timing}
+    if entry.kind in PLAIN_KINDS and not str(entry.path).lower().endswith((".csv", ".tsv")):
+        # csv/tsv are "text" to the store, but they read better row-shaped,
+        # so they go through extract_text (see core/extract/__init__.py).
+        # Read 1 MB first: read(n) preallocates n bytes, and a 20 MB buffer per
+        # 200-byte file costs more than the file does. Only oversized files
+        # trigger the second read.
+        cap = config.max_file_bytes
+        native_read = _native_reader()
+        if native_read is not None:
+            # One C call: wide-path CRT read, SHA-256 and the same encoding
+            # ladder as extract_plain_bytes, without Python reader/encoder
+            # object churn.
+            text, digest = native_read(entry.path, cap)
+            text = text or ""
+        else:
+            with open(entry.path, "rb") as handle:
+                data = handle.read(min(cap, 1 << 20))
+                if len(data) == min(cap, 1 << 20) and cap > (1 << 20):
+                    data += handle.read(cap - len(data))
+            digest = hashlib.sha256(data).digest()  # covers the indexed prefix
+            text = extract_plain_bytes(data)
+        timing["read"] = time.perf_counter() - mark
+        mark = time.perf_counter()
+    else:
+        if entry.kind in PLAIN_KINDS and str(entry.path).lower().endswith((".csv", ".tsv")):
+            from .extract.delimited import extract_delimited_with_digest
+
+            digest, text = extract_delimited_with_digest(entry.path, config.max_file_bytes)
+            timing["sha_extract"] = time.perf_counter() - mark
+        else:
+            digest = sha256_file(entry.path)
+            timing["sha"] = time.perf_counter() - mark
+            if known_digest and digest == known_digest:
+                return {"digest": digest, "status": "same-content", "timing": timing}
+            mark = time.perf_counter()
+            text = extract_text(entry.path, entry.kind, config.max_file_bytes, ocr=config.ocr_enabled)
+            timing["extract"] = time.perf_counter() - mark
+    if known_digest and digest == known_digest:
+        return {"digest": digest, "status": "same-content", "timing": timing}
+    # content_skip_over_mb keeps the file's name and digest searchable but
+    # omits its full text — the whole point of the `autofind config` setting.
+    if config.content_skip_over_mb and entry.size > config.content_skip_over_mb * 1024 * 1024:
+        text = ""
+    if not text.strip():
+        return {"digest": digest, "status": "no-text", "timing": timing}
+    mark = time.perf_counter()
+    # chunk_spans() normalises internally; slice the same normalised copy so
+    # CRLF/leading space cannot shift a span away from its text.
+    content = chunk_text(text, config.chunk_chars, config.chunk_overlap)
+    norm, spans, chunks = content.text, content.spans, content.chunks
+    timing["chunk"] = time.perf_counter() - mark
+    mark = time.perf_counter()
+    vectors = (embedder if embedder is not None else _worker_embedder()).encode_passages(chunks)
+    timing["embed"] = time.perf_counter() - mark
+    mark = time.perf_counter()
+    # Compressing the text and hashing it is CPU work the worker can do while
+    # the main process is still writing an earlier file. Only the compressed
+    # blocks cross the pipe, too, so the transfer shrinks.
+    packed = _pack_text(norm)
+    timing["pack"] = time.perf_counter() - mark
+    prepared: dict[str, Any] = {
+        "digest": digest,
+        # The document text travels once and the spans point into it, instead
+        # of shipping a list of overlapping chunk strings that the writer then
+        # has to store a second time.
+        "text": norm,
+        "spans": spans,
+        "vector": (
+            filevec.mean_pool(vectors).astype(np.float32).tobytes() if vectors is not None else None
+        ),
+        "packed": packed,
+        "doc_date": find_doc_date(norm),
+        "timing": timing,
+    }
+    if entry.kind == "code":
+        prepared["symbols"] = [s.as_tuple() for s in extract_for(entry.path, norm)]
+    return prepared
+
+
+def _extract_image_job(entry, config: IndexConfig) -> dict:
+    """Worker side of a screenshot: decode, OCR, thumbnail, hash, embed."""
+    timing: dict[str, float] = {}
+    mark = time.perf_counter()
+    image = load_image(entry.path)
+    if image is None:
+        return {"status": "undecodable", "digest": sha256_file(entry.path)}
+    timing["decode"] = time.perf_counter() - mark
+    mark = time.perf_counter()
+    digest = sha256_file(entry.path)
+    timing["sha"] = time.perf_counter() - mark
+    phash = dhash(image)
+
+    # Same bytes or same exact pixels already indexed? OCR costs a real
+    # inference per copy, and a re-saved screenshot decodes to identical
+    # pixels — one lookup covers the whole family. A phash match alone is
+    # not proof (near-duplicate screenshots share the gradient hash while
+    # differing by a line of text), so the decoded frames are compared
+    # before any OCR is skipped.
+    mark = time.perf_counter()
+    # The worker config is the argument passed into this job; _WORKER_CONFIG is
+    # only initialised inside worker processes, so reading it here gave the
+    # main process (sequential/retry path) a None db_path and always "no twin".
+    twin = _worker_twin_image(config.db_path, digest, phash)
+    timing["twin"] = time.perf_counter() - mark
+    if twin is not None:
+        if twin == entry.path:
+            # A phash identifies a candidate, not identical content. Only a
+            # stored byte digest match can skip a modified in-place image.
+            exact = _worker_twin_image(config.db_path, digest, phash, exact_only=True)
+            if exact == entry.path:
+                return {"status": "same-content", "digest": digest, "phash": phash, "timing": timing}
+        elif _same_pixels(entry.path, twin):
+            # Prove the candidate actually still represents indexed bytes.
+            # Otherwise its old thumbnail/OCR may be stale despite its current
+            # pixels matching this file.
+            try:
+                twin_digest = sha256_file(twin)
+                exact = _worker_twin_image(config.db_path, twin_digest, phash, exact_only=True)
+            except OSError:
+                exact = None
+            if exact == twin:
+                return {"status": "seen-image", "digest": digest, "phash": phash, "timing": timing}
+
+    ocr_text = ""
+    engine_name = None
+    # Bound before the try: OcrUnavailable must not leave the dict-building
+    # code below reading an unassigned name.
+    ocr_boxes = None
+    # A laptop on battery skips the OCR pass: minutes of CPU per
+    # screenshot is not worth a drained battery. The name and the
+    # visual vector still index; text comes with the next plugged run.
+    if config.ocr_enabled and not lifespan.on_battery():
+        mark = time.perf_counter()
+        try:
+            result = ocr_image(
+                entry.path, config.ocr_languages, config.ocr_engine,
+                cjk=config.ocr_cjk,
+                cjk_model=config.ocr_cjk_model,
+                cjk_keys=config.ocr_cjk_keys,
+            )
+            ocr_text = result.text
+            engine_name = result.engine
+            import json as _json
+            ocr_boxes = _json.dumps(result.boxes, ensure_ascii=False) if result.boxes else None
+        except OcrUnavailable:
+            ocr_text = ""
+        timing["ocr"] = time.perf_counter() - mark
+
+    mark = time.perf_counter()
+    content = chunk_text(ocr_text, config.chunk_chars, config.chunk_overlap)
+    norm, spans, chunks = content.text, content.spans, content.chunks
+    vectors = _worker_embedder().encode_passages(chunks) if chunks else None
+    timing["embed"] = time.perf_counter() - mark
+    mark = time.perf_counter()
+    visual = _worker_visual()
+    vector = visual.encode_image(image) if visual is not None else visual_features(image)
+    timing["visual"] = time.perf_counter() - mark
+    return {
+        "digest": digest,
+        "text": norm,
+        "spans": spans,
+        "vector": (
+            filevec.mean_pool(vectors).astype(np.float32).tobytes() if vectors is not None else None
+        ),
+        "ocr_text": ocr_text,
+        "ocr_boxes": ocr_boxes if config.ocr_enabled else None,
+        "engine": engine_name,
+        "width": image.size[0],
+        "height": image.size[1],
+        "thumb": thumbnail_bytes(image, config.thumb_size),
+        "phash": phash,
+        "visual": np.asarray(vector, dtype=np.float32).tobytes() if vector is not None else None,
+        "doc_date": find_doc_date(norm),
+        "timing": timing,
+    }

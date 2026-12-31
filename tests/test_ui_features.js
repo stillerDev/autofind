@@ -5,16 +5,22 @@ const path = require("path");
 const vm = require("vm");
 
 const root = path.resolve(__dirname, "..");
-const source = fs.readFileSync(path.join(root, "web", "app.js"), "utf8");
+const appSource = fs.readFileSync(path.join(root, "web", "app.js"), "utf8");
+const settingsSource = fs.readFileSync(path.join(root, "web", "app-settings.js"), "utf8");
+const filtersSource = fs.readFileSync(path.join(root, "web", "app-filters.js"), "utf8");
+const previewSource = fs.readFileSync(path.join(root, "web", "app-preview.js"), "utf8");
+const searchSource = fs.readFileSync(path.join(root, "web", "app-search.js"), "utf8");
+const userDataSource = fs.readFileSync(path.join(root, "web", "app-user-data.js"), "utf8");
+const source = `${settingsSource}\n${filtersSource}\n${previewSource}\n${searchSource}\n${userDataSource}\n${appSource}`;
 
 const START = "/* ------------------------------------------------- convenience: pure helpers */";
 const END = "/* ------------------------------------------------------------------ state */";
-const start = source.indexOf(START);
-const end = source.indexOf(END);
+const start = appSource.indexOf(START);
+const end = appSource.indexOf(END);
 if (start < 0 || end < 0 || end <= start) {
   throw new Error("convenience helper region not found in web/app.js");
 }
-const region = source.slice(start, end);
+const region = appSource.slice(start, end);
 
 const state = {
   folder: "C:\\Docs",

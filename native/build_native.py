@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "native" / "afnative.c"
 
 if __name__ == "__main__":
-    sys.argv = [sys.argv[0], "build_ext", "--inplace", "--force", "--build-lib", str(ROOT)]
+    sys.argv = [sys.argv[0], "build_ext", "--inplace", "--force"]
     setup(
         name="afnative",
         version="1.0",

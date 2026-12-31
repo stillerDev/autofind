@@ -1,0 +1,513 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AutoFind — поиск файлов для Windows</title><link rel="icon" href="icon.png"><style>*{box-sizing:border-box}
+html{scroll-behavior:smooth;scroll-padding-top:50px}
+body{--bg:#0e0e10;--ink:#f4f4f6;--muted:#acacb5;--line:#ffffff20;--green:#3ecf8e;--card:#1b1b1e;margin:0;background:var(--bg);color:var(--ink);font:16px 'Segoe UI',Arial,sans-serif}
+a,button{color:inherit;text-decoration:none;cursor:pointer;transition:color .2s,transform .2s,background .2s}
+button,input{font:inherit;border:0;background:none;color:inherit}
+button:hover,.cta:hover{transform:translateY(-3px)}
+button:active,.cta:active{transform:scale(.97)}
+a:hover,summary:hover{color:var(--green)}
+:focus-visible{outline:2px solid var(--green);outline-offset:3px}
+header,footer,.brand,nav,.actions,.bar,.status,.tabs,.cta,.result{display:flex;align-items:center;gap:24px}
+header,footer{width:min(90%,1200px);margin:auto;height:88px;justify-content:space-between;font-size:15px;position:relative;z-index:3}
+.brand{font-weight:700;font-size:21px;letter-spacing:-.8px;gap:9px}
+.brand img{border-radius:8px}
+nav{gap:36px}
+.hero{text-align:center;position:relative;padding:0 5% 90px}
+.orbit .hero:before{content:'';position:absolute;inset:-88px 0 0;background:radial-gradient(ellipse at 50% 24%,#19513d88,transparent 58%),radial-gradient(#ffffff25 1px,transparent 1px) center/24px 24px;mask-image:linear-gradient(black,transparent 85%);z-index:-1}
+
+.scene{height:clamp(280px,39vh,460px);position:relative;display:grid;place-items:center;max-width:780px;margin:auto;perspective:950px}
+.folder{width:260px;height:176px;position:relative;transform-style:preserve-3d;transform:rotateX(var(--x,-10deg)) rotateY(var(--y,-24deg)) rotateZ(-8deg);transition:transform .35s ease-out;animation:float 6s ease-in-out infinite}
+.back,.front,.folder i{position:absolute;inset:0;border-radius:22px;background:linear-gradient(145deg,#8fffc6,#058b56);box-shadow:inset 2px 3px 4px #ffffff90,0 6px 0 #08744a,0 24px 50px #0005}
+.back:before{content:'';position:absolute;top:-23px;left:0;width:44%;height:46px;background:#8efbc4;border-radius:19px 24px 0 0}
+.folder i{inset:0 13px 10px;background:linear-gradient(#fff,#94b6ae);transform:translateZ(14px) rotate(7deg) translateY(-25px);box-shadow:0 3px 15px #0005;border-radius:12px}
+.folder i:nth-child(3){transform:translateZ(26px) rotate(-5deg) translateY(-12px)}
+.folder i:nth-child(4){transform:translateZ(37px) rotate(3deg)}
+.front{transform-origin:bottom;transform:translateZ(40px) rotateX(-19deg);display:grid;place-items:center;background:linear-gradient(150deg,#adffd4,#41d996 50%,#069860)}
+.lens{display:inline-block;width:17px;height:17px;border:2px solid;border-radius:50%;position:relative;flex:none}
+.lens:after{content:'';position:absolute;width:60%;height:14%;background:currentColor;right:-43%;bottom:-19%;rotate:45deg;border-radius:8px}
+.front .lens{color:#095c40;width:58px;height:58px;border-width:8px;filter:drop-shadow(0 2px 1px #ffffff88)}
+.scene button{position:absolute;background:var(--card);border:1px solid #ffffff26;padding:11px 16px;border-radius:14px;box-shadow:0 12px 25px #0004;font-size:14px}
+em{font:700 11px monospace;color:#ff9b86;margin-right:10px}
+.scene button:nth-of-type(2) em{color:#b69bff}
+.scene button:last-child em{color:#8acbff}
+
+small{font-size:14px;color:var(--green);font-weight:600}
+small:before,.status:before{content:'';display:inline-block;width:7px;height:7px;border-radius:50%;background:currentColor;margin-right:9px}
+h1,h2{font-weight:600;letter-spacing:-.055em;line-height:1.04;margin:18px 0}
+h1{font-size:clamp(44px,6.1vw,98px);text-wrap:balance}
+h2{font-size:clamp(34px,4vw,62px);margin-bottom:46px}
+p{line-height:1.6;color:var(--muted);max-width:580px}
+.intro p{margin:20px auto 30px;font-size:clamp(17px,1.4vw,21px);text-wrap:balance}
+.actions{justify-content:center;font-weight:600}
+.cta{background:var(--green);color:#082619;border-radius:13px;padding:17px 23px;gap:12px}
+.cta:hover{background:#75e7b5;color:#082619}
+u{width:17px;height:17px;background:conic-gradient(currentColor 0 0);mask:repeating-linear-gradient(90deg,black 0 8px,transparent 8px 9px),repeating-linear-gradient(black 0 8px,transparent 8px 9px);mask-composite:intersect}
+
+section,article,footer{border-top:1px solid var(--line)}
+section{max-width:990px;width:90%;margin:auto;padding:90px 0}
+article{display:grid;grid-template-columns:35% auto;padding:26px 0}
+article p{margin:0}
+b,summary{font-size:20px;font-weight:500}
+details{border-bottom:1px solid var(--line)}
+summary{list-style:none;padding:24px 0;cursor:pointer}
+summary:after{content:'+';float:right}
+details[open] summary:after{content:'−'}
+details p{margin:0 0 24px}
+details a{color:var(--green)}
+
+#demo{background:var(--bg);padding:18px;color:var(--ink);border:1px solid var(--line);border-radius:24px;text-align:left;box-shadow:0 32px 80px #0005;max-width:720px;margin:auto;width:100%;min-width:0;transition:transform .4s}
+.bar,.result{background:var(--card);border-radius:10px;padding:14px 18px;gap:16px}
+.bar input{width:100%;min-width:0}
+.bar button{font-size:24px}
+.tabs{gap:4px;overflow:auto;padding:14px 0}
+.tabs button{border-radius:8px;padding:8px;font-size:14px;color:var(--muted)}
+.tabs [aria-pressed=true]{color:var(--ink);background:var(--card)}
+.result{display:flex;width:100%;text-align:left;margin-bottom:6px;min-height:64px}
+.result em{width:30px;margin:0;color:var(--green)}
+.result span{font-size:13px;color:var(--muted);display:block;margin-top:3px}
+.result[aria-expanded=true]{outline:1px solid var(--green)}
+.status{font-size:13px;color:var(--muted);gap:0;margin:16px 4px 0}
+.status:before{color:var(--green)}
+#count{margin-left:auto}
+#demo.light,.desk{--bg:#f4f4f6;--card:#e9e9ed;--ink:#17171b;--muted:#575760;--green:#09744c;--line:#17171b24}
+.desk .hero{display:grid;grid-template-columns:46% 50%;gap:4%;align-items:center;min-height:78vh;text-align:left;max-width:1640px;margin:auto;padding-block:70px 100px;perspective:1400px}
+.desk .actions{justify-content:start}
+.desk .cta{color:white}
+.desk .cta:hover{background:#08563c}
+.desk .intro p{margin-left:0}
+.desk #demo{transform:rotateY(-12deg) rotateX(5deg);background:var(--bg);box-shadow:0 1px 0 var(--line),8px 9px var(--card),10px 11px var(--line),20px 24px 0 #3ecf8e,20px 50px 90px #15593b30}
+.desk #demo:is(:hover,:focus-within){transform:none}
+#demo.dark{--bg:#0e0e10;--card:#1b1b1e;--ink:white;--muted:#acacb5;--green:#3ecf8e;--line:#ffffff20}
+
+@keyframes float{50%{translate:0 -12px}
+}
+@keyframes enter{from{opacity:0;translate:0 16px}
+}
+.intro>*,.scene,#demo{animation:enter .72s both}
+.intro p{animation-delay:.15s}
+.actions{animation-delay:.25s}
+
+@media(max-width:950px){.desk .hero{display:block}
+.desk #demo{transform:none;margin-top:52px}
+.desk h1{font-size:68px}
+.desk .intro{max-width:720px;margin:auto}
+}
+
+@media(max-width:680px){header{height:70px}
+nav{gap:16px}
+nav a:not(:last-child){display:none}
+.scene{height:280px}
+.folder{scale:.68}
+.scene button{font-size:12px;padding:8px}
+.scene button:nth-of-type(1){left:0;top:7%}
+.scene button:nth-of-type(2){right:0;top:72%}
+.scene button:last-child{left:0;bottom:12%}
+.actions{flex-direction:column;gap:20px}
+.desk .actions{align-items:start}
+.desk .hero{padding-top:36px}
+.desk h1{font-size:54px}
+section{padding:60px 0}
+article{display:block}
+article p{margin-top:14px}
+#demo{padding:10px}
+.tabs{flex-wrap:wrap}
+.tabs button{font-size:12px;padding:6px}
+.result{padding:12px;gap:10px}
+.status,footer{font-size:12px}
+summary,b{font-size:17px}
+.desk #demo{box-shadow:5px 9px var(--green)}
+}
+
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important;scroll-behavior:auto!important}
+.folder,.desk #demo{transform:none}
+}
+.ic{width:20px;height:20px;vertical-align:middle;flex:none}
+header>a:last-child,.actions a,footer a,.hint,[data-q] span:first-child{display:inline-flex;align-items:center;gap:8px}
+header .arrow-up-right{width:16px}
+summary:after{display:none}
+summary svg{float:right}
+details[open] summary svg,.open .hint svg{rotate:180deg}
+
+.scene{height:405px;max-width:920px}
+.scene .folder{position:relative;background:transparent;border:none;box-shadow:none;padding:0;transition:transform .55s,translate .6s,scale .6s}
+.scene .hint{position:absolute;bottom:15px;left:auto;top:auto;rotate:none;background:none;border:none;box-shadow:none;color:var(--muted);padding:4px}
+.scene .hint:hover{color:var(--green)}
+.front,.folder i{transition:transform .5s,opacity .45s}
+.open .folder{animation:none;translate:0 105px;scale:.52;transform:rotateX(-10deg);z-index:2}
+.open .front{transform:translateZ(40px) rotateX(-48deg)}
+.open .folder i{opacity:0}
+
+.scene button[data-q]{width:218px;height:186px;background:linear-gradient(145deg,#fff,#e4eee9);color:#15211c;text-align:left;border-radius:12px;padding:17px;top:50%;left:50%;translate:-50% -50%;rotate:0deg;transform:translateY(40px) scale(.25);opacity:0;visibility:hidden;transition:transform .55s cubic-bezier(.2,.8,.25,1),opacity .24s,visibility .55s;box-shadow:0 14px 28px #0005;font-size:14px}
+
+.scene [data-q] span,.scene strong{display:block;line-height:1.55}
+.scene strong{font-size:18px;margin:12px 0 5px}
+.scene [data-q] span:first-child{display:flex;color:#28654a;border-bottom:1px solid #163a2826;padding-bottom:9px;font-weight:600}
+.scene.open [data-q]{visibility:visible;opacity:1;transform:translate(var(--dx),var(--dy)) rotate(var(--angle))}
+.scene.open [data-q]:is(:hover,:focus-visible){transform:translate(var(--dx),calc(var(--dy) - 8px)) scale(1.05);z-index:4}
+
+[data-q]:nth-of-type(2){--dx:-112%;--dy:-34px;--angle:-9deg}
+[data-q]:nth-of-type(3){--dx:0%;--dy:-80px;--angle:0deg}
+[data-q]:nth-of-type(4){--dx:112%;--dy:-34px;--angle:9deg}
+
+#demo{max-width:820px}
+.bar{background:none;padding:0;gap:12px}
+.bar label{display:flex;gap:12px;align-items:center;flex:1;min-width:0;background:var(--card);border-radius:10px;padding:12px;color:var(--muted)}
+.bar input{color:var(--ink)}
+.bar input::placeholder{color:var(--muted)}
+#theme{position:relative;width:42px;height:24px;border:1px solid var(--line);border-radius:12px;background:var(--card);flex:none}
+#theme span{position:absolute;top:2px;left:2px;display:grid;place-items:center;width:18px;height:18px;border-radius:50%;background:var(--muted);color:var(--bg);transition:transform 160ms cubic-bezier(.2,.7,.3,1)}
+#theme[data-dark=true] span{transform:translateX(18px);background:var(--green)}
+#theme svg{width:12px;height:12px;stroke-width:2}
+#theme[data-dark=true] .sun-light,#theme[data-dark=false] .half-moon{display:none}
+
+.tabs button{border:1px solid var(--line);border-radius:999px;font-size:12px;padding:5px 10px}
+.tabs{gap:6px;flex-wrap:wrap}
+#results{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,165px),1fr));gap:14px;min-height:180px;align-content:start}
+#results[data-size="1"]{grid-template-columns:repeat(auto-fill,minmax(120px,1fr))}
+#results[data-size="2"]{grid-template-columns:repeat(auto-fill,minmax(min(100%,220px),1fr))}
+.result{display:block;background:none;padding:0;font-size:14px;align-self:start;outline-offset:4px}
+.thumb{display:grid;place-content:center;justify-items:center;gap:6px;background:var(--card);border:1px solid var(--line);border-radius:10px;aspect-ratio:1.6;margin-bottom:8px}
+.thumb svg{width:34px;height:34px;color:var(--muted)}
+.thumb em{text-align:center}
+.result:hover .thumb{border-color:var(--green)}
+
+#prefs:not([hidden]){display:grid;grid-template-columns:155px 1fr;gap:16px;min-height:280px;align-content:start}
+.prefhead{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;padding-top:20px}
+aside button{display:block;border-radius:8px;padding:10px;text-align:left;font-size:14px;width:100%}
+aside [aria-pressed=true],#prefs label{background:var(--card)}
+#prefs label{display:flex;justify-content:space-between;align-items:center;gap:6px;margin-top:8px;border-radius:8px;padding:12px;font-size:14px}
+#prefs input{accent-color:var(--green);width:18px;height:18px}
+select{font:inherit;background:var(--bg);color:inherit;border:1px solid var(--line);padding:5px;border-radius:6px}
+
+@media(max-width:850px){.scene{height:340px}
+.scene.open{height:535px}
+.scene.open button[data-q]{width:min(310px,95%);height:127px;padding:10px 15px;--dx:0%;--angle:0deg;font-size:13px}
+.scene strong{font-size:15px;margin:2px 0}
+.scene [data-q] span:first-child{padding-bottom:2px}
+[data-q]:nth-of-type(2){--dy:-195px}
+[data-q]:nth-of-type(3){--dy:-60px}
+[data-q]:nth-of-type(4){--dy:75px}
+.open .folder{translate:0 180px;scale:.36}
+.scene .hint{bottom:3px}
+.open .hint{right:0;font-size:12px}
+.scene.open .folder{translate:-75px 190px}
+}
+
+@media(max-width:600px){#results{grid-template-columns:repeat(2,minmax(0,1fr))}
+#prefs:not([hidden]){grid-template-columns:1fr}
+aside{display:flex;flex-wrap:wrap}
+aside button{width:auto;padding:7px;font-size:12px}
+.bar{gap:5px}
+.tabs button{padding:5px 7px}
+header .arrow-up-right{display:none}
+.scene{height:300px}
+}
+
+@media(prefers-reduced-motion:reduce){.scene .folder{animation:none}
+}
+.scene .folder{animation:none;top:auto;left:auto;rotate:0deg}
+.scene .folder:hover{transform:rotateX(var(--x,-10deg)) rotateY(var(--y,-24deg)) rotateZ(-8deg)}
+.scene.open .folder:hover{transform:rotateX(-10deg)}
+@media(max-width:850px){.scene button.hint:last-child{left:auto;bottom:6px;rotate:0deg}
+.scene.open button.hint:last-child{right:2%;bottom:46px}
+.scene.open button.folder{translate:-75px 170px;scale:.29}
+.scene.open .front{transform:translateZ(40px) rotateX(-24deg)}
+}
+.tools,.tools a,#language{display:flex;align-items:center;gap:8px}.tools{gap:20px}#language{font-size:13px;font-weight:600;letter-spacing:.04em;border:1px solid var(--line);border-radius:24px;padding:8px 12px;min-width:76px;justify-content:center;background:#ffffff06}#language:hover{background:var(--card)}#language i{width:21px;height:15px;position:relative;overflow:hidden;border-radius:3px;background:linear-gradient(white 33.333%,#174eb3 33.333% 66.667%,#df3a42 66.667%)}html:lang(en) #language i{background:repeating-linear-gradient(#bf2840 0 7.6923%,white 7.6923% 15.3846%)}html:lang(en) #language i:before{content:'';position:absolute;inset:0 55% 46% 0;background:radial-gradient(white .48px,transparent .6px) 0 0/2px 2px,#273771}#language i{animation:flag-in .36s ease-out}html:lang(en) #language i{animation-name:flag-return}@keyframes flag-in{from{transform:rotateY(-85deg)}}@keyframes flag-return{from{transform:rotateY(85deg)}}@media(max-width:680px){header,.tools{gap:10px}.tools a{font-size:0;gap:0}.tools .github{width:23px;height:23px}.brand{font-size:18px}#language{padding:7px;min-width:66px}}</style>
+<body class="orbit"><header><a class="brand" href="#top"><img width="30" height="30" src="icon.png" alt="">AutoFind</a><nav><a href="#demo">Поиск</a><a href="#tech">Технологии</a><a href="#faq">FAQ</a></nav><div class="tools"><button id="language" type="button" aria-label="Россия · English"><i aria-hidden="true"></i><span>RU</span></button><a href="https://github.com/stillerDev/autofind"><svg aria-hidden="true" class="ic github" width="24" height="24" stroke-width="1.5" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M16 22.0268V19.1568C16.0375 18.68 15.9731 18.2006 15.811 17.7506C15.6489 17.3006 15.3929 16.8902 15.06 16.5468C18.2 16.1968 21.5 15.0068 21.5 9.54679C21.4997 8.15062 20.9627 6.80799 20 5.79679C20.4558 4.5753 20.4236 3.22514 19.91 2.02679C19.91 2.02679 18.73 1.67679 16 3.50679C13.708 2.88561 11.292 2.88561 8.99999 3.50679C6.26999 1.67679 5.08999 2.02679 5.08999 2.02679C4.57636 3.22514 4.54413 4.5753 4.99999 5.79679C4.03011 6.81549 3.49251 8.17026 3.49999 9.57679C3.49999 14.9968 6.79998 16.1868 9.93998 16.5768C9.61098 16.9168 9.35725 17.3222 9.19529 17.7667C9.03334 18.2112 8.96679 18.6849 8.99999 19.1568V22.0268" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M9 20.0267C6 20.9999 3.5 20.0267 2 17.0267" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+</svg> GitHub <svg aria-hidden="true" class="ic arrow-up-right" width="24" height="24" viewBox="0 0 24 24" stroke-width="1.5" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M6.00005 19L19 5.99996M19 5.99996V18.48M19 5.99996H6.52005" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+</svg></a></div></header>
+<main id="top"><div class="hero"><div class="scene"><button class="folder" aria-expanded="false" aria-label="Открыть папку"><span class="back"></span><i></i><i></i><i></i><span class="front"><span class="lens"></span></span></button>
+<button data-q="отчёт"><span><svg aria-hidden="true" class="ic page" width="24" height="24" viewBox="0 0 24 24" stroke-width="1.5" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M4 21.4V2.6C4 2.26863 4.26863 2 4.6 2H16.2515C16.4106 2 16.5632 2.06321 16.6757 2.17574L19.8243 5.32426C19.9368 5.43679 20 5.5894 20 5.74853V21.4C20 21.7314 19.7314 22 19.4 22H4.6C4.26863 22 4 21.7314 4 21.4Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M8 10L16 10" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M8 18L16 18" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M8 14L12 14" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M16 2V5.4C16 5.73137 16.2686 6 16.6 6H20" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>Отчёт.pdf</span><strong>Расходы за июнь</strong><span>Поездка в Казань</span><span>Билеты　 4 200 ₽</span><span>Отель　 8 600 ₽</span></button><button data-q="билет"><span><svg aria-hidden="true" class="ic page" width="24" height="24" viewBox="0 0 24 24" stroke-width="1.5" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M4 21.4V2.6C4 2.26863 4.26863 2 4.6 2H16.2515C16.4106 2 16.5632 2.06321 16.6757 2.17574L19.8243 5.32426C19.9368 5.43679 20 5.5894 20 5.74853V21.4C20 21.7314 19.7314 22 19.4 22H4.6C4.26863 22 4 21.7314 4 21.4Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M8 10L16 10" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M8 18L16 18" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M8 14L12 14" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M16 2V5.4C16 5.73137 16.2686 6 16.6 6H20" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>Билет.png</span><strong>Москва → Казань</strong><span>Поезд 024</span><span>14 июня　 20:40</span><span>Вагон 03 · Место 16</span></button><button data-q="заметки"><span><svg aria-hidden="true" class="ic page" width="24" height="24" viewBox="0 0 24 24" stroke-width="1.5" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M4 21.4V2.6C4 2.26863 4.26863 2 4.6 2H16.2515C16.4106 2 16.5632 2.06321 16.6757 2.17574L19.8243 5.32426C19.9368 5.43679 20 5.5894 20 5.74853V21.4C20 21.7314 19.7314 22 19.4 22H4.6C4.26863 22 4 21.7314 4 21.4Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M8 10L16 10" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M8 18L16 18" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M8 14L12 14" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M16 2V5.4C16 5.73137 16.2686 6 16.6 6H20" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>Заметки.txt</span><strong>Поход в горы</strong><span>Взять с собой</span><span>01　Термос и карта</span><span>02　Аптечка</span></button><button class="hint">Открыть папку <svg aria-hidden="true" class="ic nav-arrow-down" width="24" height="24" stroke-width="1.5" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M6 9L12 15L18 9" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+</svg></button></div><div class="intro"><small>Локальный поиск для Windows</small><h1>Найдётся всё своё.</h1><p>Ищите по имени, содержимому документов и тексту на скриншотах. Всё остаётся на вашем компьютере.</p><div class="actions"><a class="cta" href="https://github.com/stillerDev/autofind/releases"><u></u>Скачать для Windows</a><a href="#demo">Попробовать <svg aria-hidden="true" class="ic arrow-down" width="24" height="24" viewBox="0 0 24 24" stroke-width="1.5" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M12 3L12 21M12 21L20.5 12.5M12 21L3.5 12.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+</svg></a></div></div></div><section><small>AutoFind Minimal</small><h2>Попробуйте найти «поезд»</h2><div id="demo"><div class="bar"><label><svg aria-hidden="true" class="ic search" width="24" height="24" viewBox="0 0 24 24" stroke-width="1.5" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M17 17L21 21" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M3 11C3 15.4183 6.58172 19 11 19C13.213 19 15.2161 18.1015 16.6644 16.6493C18.1077 15.2022 19 13.2053 19 11C19 6.58172 15.4183 3 11 3C6.58172 3 3 6.58172 3 11Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+</svg><input type="search" aria-label="Поиск по примерам" placeholder="Искать везде" autocomplete="off"></label><button id="theme" aria-label="Сменить тему меню" aria-pressed="false"><span><svg aria-hidden="true" class="ic sun-light" width="24" height="24" stroke-width="1.5" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M12 18C15.3137 18 18 15.3137 18 12C18 8.68629 15.3137 6 12 6C8.68629 6 6 8.68629 6 12C6 15.3137 8.68629 18 12 18Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M22 12L23 12" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M12 2V1" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M12 23V22" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M20 20L19 19" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M20 4L19 5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M4 20L5 19" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M4 4L5 5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M1 12L2 12" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+</svg><svg aria-hidden="true" class="ic half-moon" width="24" height="24" stroke-width="1.5" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M3 11.5066C3 16.7497 7.25034 21 12.4934 21C16.2209 21 19.4466 18.8518 21 15.7259C12.4934 15.7259 8.27411 11.5066 8.27411 3C5.14821 4.55344 3 7.77915 3 11.5066Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+</svg></span></button><button id="gear" aria-label="Настройки" aria-expanded="false"><svg aria-hidden="true" class="ic settings" width="24" height="24" stroke-width="1.5" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M12 15C13.6569 15 15 13.6569 15 12C15 10.3431 13.6569 9 12 9C10.3431 9 9 10.3431 9 12C9 13.6569 10.3431 15 12 15Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M19.6224 10.3954L18.5247 7.7448L20 6L18 4L16.2647 5.48295L13.5578 4.36974L12.9353 2H10.981L10.3491 4.40113L7.70441 5.51596L6 4L4 6L5.45337 7.78885L4.3725 10.4463L2 11V13L4.40111 13.6555L5.51575 16.2997L4 18L6 20L7.79116 18.5403L10.397 19.6123L11 22H13L13.6045 19.6132L16.2551 18.5155C16.6969 18.8313 18 20 18 20L20 18L18.5159 16.2494L19.6139 13.598L21.9999 12.9772L22 11L19.6224 10.3954Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+</svg></button></div><div id="browser"><div class="tabs"></div><div id="results" aria-live="polite"></div><div class="status">Демо · поиск по примерам <span id="count"></span></div></div>
+<div id="prefs" hidden><div class="prefhead"><b>Настройки</b><button aria-label="Закрыть настройки" id="closePrefs"><svg aria-hidden="true" class="ic xmark" width="24" height="24" stroke-width="1.5" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M6.75827 17.2426L12.0009 12M17.2435 6.75736L12.0009 12M12.0009 12L6.75827 6.75736M12.0009 12L17.2435 17.2426" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+</svg></button></div>
+<aside><button data-tab="general">Общие</button><button data-tab="look">Внешний вид</button><button data-tab="exclude">Исключения</button></aside>
+<div id="general"><b>Поиск</b><label>Искать в содержимом<input type="checkbox" checked id="bodySearch"></label><label>Сортировка<select id="order"><option>По умолчанию</option><option>По имени</option></select></label></div>
+<div id="look"><b>Внешний вид</b><label>Размер карточек<select id="size"><option>Обычный</option><option>Компактный</option><option>Подробный</option></select></label><label>Показывать расширения<input type="checkbox" checked id="ext"></label></div>
+<div id="exclude"><b>Скрыть из поиска</b></div></div></div></section>
+<section id="tech"><small>Под капотом</small><h2>Как устроен поиск</h2><article><b>01　Индекс</b><p>Вы выбираете папки. Python извлекает текст из документов, писем и архивов. SQLite хранит индекс на компьютере, а AutoFind отслеживает изменения файлов.</p></article><article><b>02　Распознавание</b><p>Windows OCR и Tesseract читают скриншоты и сканы PDF. Если текста мало, подключаются RapidOCR и Indra при наличии моделей.</p></article><article><b>03　Ранжирование</b><p>AutoFind ищет похожие имена, точные слова через BM25 и близкие по смыслу документы через векторы. Алгоритм RRF объединяет результаты.</p></article><article><b>04　Интерфейс</b><p>Rust и WebView2 открывают окно поверх рабочего стола по Ctrl + Alt + Space. В Minimal есть быстрые фильтры, в Classic — календарь, заметки, коллекции и поиск дубликатов.</p></article></section>
+<section id="faq"><small>FAQ</small><h2>Частые вопросы</h2>
+<details><summary>Как начать пользоваться?<svg aria-hidden="true" class="ic nav-arrow-down" width="24" height="24" stroke-width="1.5" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M6 9L12 15L18 9" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+</svg></summary><p>Откройте релизы на GitHub, выберите сборку Windows и следуйте инструкции к выпуску. При первом запуске задайте язык и папки. Дождитесь индексации и введите слово из файла.</p></details>
+<details><summary>Файлы отправляются в облако?<svg aria-hidden="true" class="ic nav-arrow-down" width="24" height="24" stroke-width="1.5" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M6 9L12 15L18 9" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+</svg></summary><p>Поиск и обработка работают локально без учётной записи. Приложение использует локальный сервер 127.0.0.1. Интернет понадобится для загрузки обновлений или дополнительных моделей.</p></details>
+<details><summary>Что нужно для запуска?<svg aria-hidden="true" class="ic nav-arrow-down" width="24" height="24" stroke-width="1.5" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M6 9L12 15L18 9" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+</svg></summary><p>Windows 10 или 11 и WebView2 Runtime. Для запуска из исходников нужен Python 3.11 или новее. Инструкции по сборке есть в <a href="https://github.com/stillerDev/autofind#readme">README <svg aria-hidden="true" class="ic arrow-up-right" width="24" height="24" viewBox="0 0 24 24" stroke-width="1.5" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M6.00005 19L19 5.99996M19 5.99996V18.48M19 5.99996H6.52005" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+</svg></a>.</p></details>
+<details><summary>Как искать текст на скриншоте?<svg aria-hidden="true" class="ic nav-arrow-down" width="24" height="24" stroke-width="1.5" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M6 9L12 15L18 9" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+</svg></summary><p>Добавьте папку со снимками в индекс и выберите язык распознавания. В Minimal откройте «Скриншоты» и введите видимую на снимке фразу. Качество зависит от разрешения и языковых пакетов.</p></details>
+<details><summary>Сколько стоит AutoFind?<svg aria-hidden="true" class="ic nav-arrow-down" width="24" height="24" stroke-width="1.5" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M6 9L12 15L18 9" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+</svg></summary><p>Проект бесплатный, исходный код доступен на GitHub по лицензии MIT.</p></details></section></main>
+<footer>AutoFind　·　MIT <a href="https://github.com/stillerDev/autofind/releases">Скачать для Windows <svg aria-hidden="true" class="ic arrow-down" width="24" height="24" viewBox="0 0 24 24" stroke-width="1.5" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M12 3L12 21M12 21L20.5 12.5M12 21L3.5 12.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>
+</svg></a></footer>
+<script>const demo=document.querySelector('#demo'), input=demo.querySelector('input'), tabs=demo.querySelector('.tabs'), results=document.querySelector('#results');
+let english=false;
+let types=['Все','Документы','Изображения','Скриншоты'];
+let files=[
+ ['Отчёт.pdf',1,'Расходы за июнь · поездка в Казань · билеты 4 200 ₽ · отель 8 600 ₽'],
+ ['Горы.jpg',2,'Алтай · вид с перевала'],
+ ['Билет.png',3,'Москва — Казань · поезд 024 · 14 июня 20:40 · вагон 03 · место 16'],
+ ['Заметки.txt',1,'Список вещей в горы · термос, карта, аптечка']
+];
+let active=0;
+const byId=id=>document.getElementById(id);
+const hiddenTypes=new Set();
+for(const [id,name] of types.entries()){
+ if(!id)continue;
+ const label=document.createElement('label');
+ label.textContent=name;
+ const check=document.createElement('input');
+ check.type='checkbox';
+ check.onchange=()=>{check.checked?hiddenTypes.add(id):hiddenTypes.delete(id);render()};
+ label.append(check);
+ byId('exclude').append(label);
+}
+function render(){
+ results.replaceChildren();
+ const q=input.value.trim().toLowerCase();
+ for(const [name,type,content] of (byId("order").selectedIndex?[...files].sort((a,b)=>a[0].localeCompare(b[0],"ru")):files)){
+  if(hiddenTypes.has(type)||(active&&type!==active)||!(name+' '+(byId('bodySearch').checked?content:'')).toLowerCase().includes(q))continue;
+  const row=document.createElement('button');
+  row.className='result';
+  row.innerHTML='<div class="thumb">'+(type===2?'<svg aria-hidden="true" class="ic media-image" width="24" height="24" stroke-width="1.5" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M21 3.6V20.4C21 20.7314 20.7314 21 20.4 21H3.6C3.26863 21 3 20.7314 3 20.4V3.6C3 3.26863 3.26863 3 3.6 3H20.4C20.7314 3 21 3.26863 21 3.6Z" stroke="currentColor"  stroke-linecap="round" stroke-linejoin="round"/><path d="M3 16L10 13L21 18" stroke="currentColor"  stroke-linecap="round" stroke-linejoin="round"/><path d="M16 10C14.8954 10 14 9.10457 14 8C14 6.89543 14.8954 6 16 6C17.1046 6 18 6.89543 18 8C18 9.10457 17.1046 10 16 10Z" stroke="currentColor"  stroke-linecap="round" stroke-linejoin="round"/></svg>':'<svg aria-hidden="true" class="ic page" width="24" height="24" viewBox="0 0 24 24" stroke-width="1.5" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M4 21.4V2.6C4 2.26863 4.26863 2 4.6 2H16.2515C16.4106 2 16.5632 2.06321 16.6757 2.17574L19.8243 5.32426C19.9368 5.43679 20 5.5894 20 5.74853V21.4C20 21.7314 19.7314 22 19.4 22H4.6C4.26863 22 4 21.7314 4 21.4Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 10L16 10" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 18L16 18" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M8 14L12 14" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/><path d="M16 2V5.4C16 5.73137 16.2686 6 16.6 6H20" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>')+'<em>'+name.split('.')[1].toUpperCase()+'</em></div><div>'+(byId('ext').checked?name:name.split('.')[0])+'<span>'+types[type]+'</span></div>';
+  row.setAttribute('aria-expanded','false');
+  row.onclick=()=>{
+   const open=row.getAttribute('aria-expanded')==='false';
+   row.setAttribute('aria-expanded',String(open));
+   row.querySelector('span').textContent=open?content:types[type];
+  };
+  results.append(row);
+ }
+ const n=results.childElementCount;
+ document.querySelector('#count').textContent=(english?'Found: ':'Найдено: ')+n;
+ if(!n)results.textContent=english?'No matches. Try another search or filter.':'Совпадений нет. Измените запрос или фильтр.';
+}
+function select(index){
+ active=index;
+ Array.from(tabs.children).forEach((el,i)=>el.setAttribute('aria-pressed',String(i===index)));
+ render();
+}
+types.forEach((name,i)=>{
+ const button=document.createElement('button');
+ button.textContent=name;
+ button.onclick=()=>select(i);
+ tabs.append(button);
+});
+input.oninput=render;
+select(0);
+const theme=document.querySelector('#theme');
+const alternate=document.body.classList.contains('desk')?'dark':'light';
+function setTheme(on){
+ demo.classList.toggle(alternate,on);
+ theme.setAttribute('aria-pressed',String(on));
+ theme.dataset.dark=String(alternate==='dark'?on:!on);
+ theme.setAttribute('aria-label',theme.dataset.dark==='true'?(english?'Light theme':'Светлая тема'):(english?'Dark theme':'Тёмная тема'));
+}
+try{setTheme(localStorage.getItem(alternate)==='1')}catch{setTheme(false)}
+theme.onclick=()=>{
+ const on=!demo.classList.contains(alternate);
+ setTheme(on);
+ try{localStorage.setItem(alternate,Number(on))}catch{theme.title='Тема действует до перезагрузки'}
+};
+document.querySelectorAll('[data-q]').forEach(button=>button.onclick=()=>{
+ setPrefs(false);
+ input.value=button.dataset.q;
+ select(0);
+ input.focus({preventScroll:true});
+ demo.scrollIntoView({block:'center'});
+});
+const scene=document.querySelector('.scene');
+if(scene&&!matchMedia('(prefers-reduced-motion: reduce)').matches){
+ scene.onpointermove=e=>{
+ const r=scene.getBoundingClientRect();
+ scene.style.setProperty('--y',(-36+36*(e.clientX-r.left)/r.width)+'deg');
+ scene.style.setProperty('--x',(-18+20*(e.clientY-r.top)/r.height)+'deg');
+ };
+ scene.onpointerleave=()=>scene.removeAttribute('style');
+}
+const folder=document.querySelector('.folder');
+if(folder){
+ const hint=scene.querySelector('.hint');
+ folder.onclick=hint.onclick=()=>{
+  const open=scene.classList.toggle('open');
+  folder.setAttribute('aria-expanded',String(open));
+  updateFolderLabel();
+ };
+}
+const gear=byId('gear');
+function setPrefs(open){
+ byId('prefs').hidden=!open;
+ byId('browser').hidden=open;
+ gear.setAttribute('aria-expanded',String(open));
+ if(open)byId('closePrefs').focus();
+}
+gear.onclick=()=>setPrefs(byId('prefs').hidden);
+byId('closePrefs').onclick=()=>{setPrefs(false);gear.focus()};
+demo.onkeydown=e=>{if(e.key==='Escape'&&!byId('prefs').hidden)byId('closePrefs').click()};
+const pages=demo.querySelectorAll('[data-tab]');
+pages.forEach(btn=>btn.onclick=()=>pages.forEach(item=>{
+ item.setAttribute('aria-pressed',String(item===btn));
+ byId(item.dataset.tab).hidden=item!==btn;
+}));
+pages[0].click();
+for(const id of ['order','bodySearch','ext','size'])byId(id).onchange=()=>{
+ results.dataset.size=byId('size').selectedIndex;
+ render();
+};const language=byId('language');
+const translations={"Поиск":"Search","Технологии":"Technology","Отчёт.pdf":"Report.pdf","Расходы за июнь":"June expenses","Поездка в Казань":"Trip to Kazan","Билеты　 4 200 ₽":"Tickets　₽4,200","Отель　 8 600 ₽":"Hotel　₽8,600","Билет.png":"Ticket.png","Москва → Казань":"Moscow → Kazan","Поезд 024":"Train 024","14 июня　 20:40":"June 14　20:40","Вагон 03 · Место 16":"Car 03 · Seat 16","Заметки.txt":"Notes.txt","Поход в горы":"Mountain hike","Взять с собой":"Packing list","01　Термос и карта":"01　Thermos and map","02　Аптечка":"02　First aid kit","Открыть папку":"Open folder","Локальный поиск для Windows":"Local search for Windows","Найдётся всё своё.":"Find what’s yours.","Ищите по имени, содержимому документов и тексту на скриншотах. Всё остаётся на вашем компьютере.":"Search by file name, document contents or text in screenshots. Everything stays on your computer.","Скачать для Windows":"Download for Windows","Попробовать":"Try it","Попробуйте найти «поезд»":"Try searching for “train”","Демо · поиск по примерам":"Demo · sample files","Настройки":"Settings","Общие":"General","Внешний вид":"Appearance","Исключения":"Exclusions","Искать в содержимом":"Search file contents","Сортировка":"Sort by","По умолчанию":"Default","По имени":"Name","Размер карточек":"Card size","Обычный":"Standard","Компактный":"Compact","Подробный":"Detailed","Показывать расширения":"Show file extensions","Скрыть из поиска":"Hide from search","Под капотом":"Under the hood","Как устроен поиск":"How search works","01　Индекс":"01　Indexing","Вы выбираете папки. Python извлекает текст из документов, писем и архивов. SQLite хранит индекс на компьютере, а AutoFind отслеживает изменения файлов.":"Choose your folders. Python extracts text from documents, email and archives. SQLite stores the index on your computer, and AutoFind tracks file changes.","02　Распознавание":"02　Text recognition","Windows OCR и Tesseract читают скриншоты и сканы PDF. Если текста мало, подключаются RapidOCR и Indra при наличии моделей.":"Windows OCR and Tesseract read screenshots and scanned PDFs. When they find little text, RapidOCR and Indra can help if their models are installed.","03　Ранжирование":"03　Ranking","AutoFind ищет похожие имена, точные слова через BM25 и близкие по смыслу документы через векторы. Алгоритм RRF объединяет результаты.":"AutoFind combines fuzzy file names, BM25 keyword matches and vector similarity. Reciprocal rank fusion (RRF) brings the results together.","04　Интерфейс":"04　Interface","Rust и WebView2 открывают окно поверх рабочего стола по Ctrl + Alt + Space. В Minimal есть быстрые фильтры, в Classic — календарь, заметки, коллекции и поиск дубликатов.":"Press Ctrl + Alt + Space to open the Rust and WebView2 window over your desktop. Minimal offers quick filters. Classic adds a calendar, notes, collections and duplicate detection.","Частые вопросы":"Frequently asked questions","Как начать пользоваться?":"How do I get started?","Откройте релизы на GitHub, выберите сборку Windows и следуйте инструкции к выпуску. При первом запуске задайте язык и папки. Дождитесь индексации и введите слово из файла.":"Open GitHub Releases, choose the Windows build and follow the release instructions. On first launch, select your language and folders. Once indexing finishes, search for a word from a file.","Файлы отправляются в облако?":"Are my files uploaded to the cloud?","Поиск и обработка работают локально без учётной записи. Приложение использует локальный сервер 127.0.0.1. Интернет понадобится для загрузки обновлений или дополнительных моделей.":"Search and processing run locally without an account. AutoFind uses a local server at 127.0.0.1. You only need an internet connection to download updates or additional models.","Что нужно для запуска?":"What do I need to run AutoFind?","Windows 10 или 11 и WebView2 Runtime. Для запуска из исходников нужен Python 3.11 или новее. Инструкции по сборке есть в":"Windows 10 or 11 and WebView2 Runtime. Running from source requires Python 3.11 or later. See the build instructions in the","Как искать текст на скриншоте?":"How do I search text in a screenshot?","Добавьте папку со снимками в индекс и выберите язык распознавания. В Minimal откройте «Скриншоты» и введите видимую на снимке фразу. Качество зависит от разрешения и языковых пакетов.":"Index your screenshots folder and select a recognition language. In Minimal, choose Screenshots and type a phrase from the image. Accuracy depends on resolution and language packs.","Сколько стоит AutoFind?":"How much does AutoFind cost?","Проект бесплатный, исходный код доступен на GitHub по лицензии MIT.":"AutoFind is free. The source code is available on GitHub under the MIT license."};
+const sourceText=[];
+const walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
+while(walker.nextNode()){
+ const node=walker.currentNode;
+ if(node.parentElement.closest('script,h1,.hint,#results'))continue;
+ const key=node.data.trim();
+ if(Object.hasOwn(translations,key))sourceText.push([node,node.data,node.data.replace(key,translations[key])]);
+}
+const originals=files;
+const originalsTypes=types;
+const queries=[['отчёт','билет','заметки','поезд'],['report','ticket','notes','train']];
+const englishFiles=[
+ ['Report.pdf',1,'June expenses · trip to Kazan · train tickets ₽4,200 · hotel ₽8,600'],
+ ['Mountains.jpg',2,'Altai · view from the pass'],
+ ['Ticket.png',3,'Moscow — Kazan · train 024 · June 14 at 20:40 · car 03 · seat 16'],
+ ['Notes.txt',1,'Mountain packing list · thermos, map, first aid kit']
+];
+function roll(element,value,animate){
+
+ element.textContent=value;
+ element.setAttribute("aria-label",value);
+ if(!animate||matchMedia('(prefers-reduced-motion: reduce)').matches)return;
+ const letters=[];
+ const words=value.split(' ').map(word=>{
+  const group=document.createElement('span');
+  group.style.whiteSpace='nowrap';
+  for(const char of word){
+   const glyph=document.createElement('span');
+   glyph.textContent=char;
+   glyph.style.display='inline-block';
+   group.append(glyph);
+   letters.push(glyph);
+  }
+  return group;
+ });
+ element.replaceChildren(...words.flatMap((word,i)=>i?[' ',word]:[word]));
+
+ letters.forEach((glyph,i)=>{
+  glyph.animate([{opacity:0,transform:'translateY(.46em) rotateX(-76deg)',filter:'blur(3px)'},{opacity:1,transform:'none',filter:'blur(0px)'}],{duration:380,delay:i*19,easing:'cubic-bezier(.16,.85,.25,1)',fill:'backwards'});
+ });
+}
+function updateFolderLabel(){
+ const open=scene.classList.contains('open');
+ const title=english?(open?'Close folder':'Open folder'):(open?'Закрыть папку':'Открыть папку');
+ scene.querySelector('.hint').firstChild.textContent=title+' ';
+ folder.setAttribute('aria-label',title);
+}
+function changeLanguage(next,animate){
+ const oldQuery=queries[+english].indexOf(input.value.trim().toLowerCase());
+ english=next;
+ document.documentElement.lang=english?'en':'ru';
+ document.title=english?'AutoFind — File search for Windows':'AutoFind — поиск файлов для Windows';
+ for(const [node,ru,en] of sourceText)node.data=english?en:ru;
+ roll(language.querySelector('span'),english?'EN':'RU',animate);
+ roll(document.querySelector('h1'),english?'Find what’s yours.':'Найдётся всё своё.',animate);
+ language.setAttribute('aria-label',english?'United States · Switch to Russian':'Россия · Переключить на английский');
+ language.title=english?'United States · Русский':'Россия · English';
+ types=english?['All','Documents','Images','Screenshots']:originalsTypes;
+ files=english?englishFiles:originals;
+ Array.from(tabs.children).forEach((btn,i)=>btn.textContent=types[i]);
+ document.querySelectorAll('#exclude label').forEach((label,i)=>label.firstChild.data=types[i+1]);
+ document.querySelectorAll('[data-q]').forEach((btn,i)=>btn.dataset.q=queries[+english][i]);
+ if(oldQuery>=0)input.value=queries[+english][oldQuery];
+ input.placeholder=english?'Search everywhere':'Искать везде';
+ input.setAttribute('aria-label',english?'Search sample files':'Поиск по примерам');
+ gear.setAttribute('aria-label',english?'Settings':'Настройки');
+ byId('closePrefs').setAttribute('aria-label',english?'Close settings':'Закрыть настройки');
+ updateFolderLabel();
+ setTheme(demo.classList.contains(alternate));
+ render();
+}
+language.onclick=()=>{
+ changeLanguage(!english,true);
+ try{localStorage.setItem('orbit-language',document.documentElement.lang)}catch{language.title=english?'English · this session':'Русский · текущий сеанс'}
+};
+let initialEnglish=false;
+try{initialEnglish=localStorage.getItem('orbit-language')==='en'}catch{initialEnglish=false}
+changeLanguage(initialEnglish,false);
+const tryLink = document.querySelector('.actions a[href="#demo"]');
+const arrow = tryLink.querySelector('.arrow-down');
+let bounce;
+tryLink.addEventListener('click', async event => {
+ if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey ||
+     matchMedia('(prefers-reduced-motion: reduce)').matches || !arrow.animate) return;
+ event.preventDefault();
+ bounce?.cancel();
+ bounce = arrow.animate([
+  {transform:'translateY(0)', offset:0},
+  {transform:'translateY(-4px) scaleY(.88)', offset:.11, easing:'ease-in'},
+  {transform:'translateY(32px) scaleY(1.22)', offset:.36, easing:'ease-out'},
+  {transform:'translateY(-7px) scaleY(.9)', offset:.59, easing:'ease-in-out'},
+  {transform:'translateY(5px)', offset:.77, easing:'ease-in-out'},
+  {transform:'translateY(-2px)', offset:.9, easing:'ease-out'},
+  {transform:'translateY(0)', offset:1}
+ ], {duration:590});
+ try {
+  await bounce.finished;
+ } catch (error) {
+  if (error.name === 'AbortError') return;
+  throw error;
+ }
+ if (location.hash === '#demo') demo.scrollIntoView();
+ else location.hash = 'demo';
+});
+</script></body></html>

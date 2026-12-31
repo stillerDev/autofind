@@ -117,6 +117,10 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
 
     if _is_cli(argv):
+        if argv and argv[0] == "serve":
+            from core.server_cli import main as server_cli_main
+
+            return server_cli_main(argv)
         from core.cli import main as cli_main
 
         return cli_main(argv)

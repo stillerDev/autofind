@@ -14,22 +14,21 @@
   * { box-sizing: border-box; }
   html, body {
     margin: 0; padding: 0; width: 100%; height: 100%;
-    /* The window itself has no rounded region: paint the same colour as the
-       card so no white corner pixels can show through. */
-    background: var(--card); overflow: hidden; color: var(--text);
+    background: transparent; overflow: hidden; color: var(--text);
     font: 500 12px/1.45 "Segoe UI", system-ui, sans-serif;
   }
   .card {
+    position: relative;
     display: flex; align-items: flex-start; gap: 11px;
     width: 100%; height: 100%; padding: 13px 13px 11px;
     background: var(--card);
-    border: 1px solid var(--border); border-radius: 0;
-    box-shadow: none;
-    opacity: 0; transform: translateY(14px);
+    border: 1px solid var(--border); border-radius: 12px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, .28);
+    opacity: 0; transform: translateY(8px);
     transition: transform 220ms var(--ease), opacity 170ms linear;
   }
   .card.in { opacity: 1; transform: none; }
-  .card.out { opacity: 0; transform: translateY(10px); }
+  .card.out { opacity: 0; transform: translateY(8px); }
   .icon {
     flex: none; width: 30px; height: 30px;
     display: grid; place-items: center;
@@ -39,18 +38,20 @@
   .title { display: flex; align-items: center; gap: 8px; }
   .title b { font-size: 12.5px; font-weight: 650; }
   .pill {
-    font-size: 9px; font-weight: 700; letter-spacing: .04em;
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 10px; font-weight: 600;
     color: var(--green); border: 1px solid rgba(16, 185, 129, .35);
-    background: rgba(16, 185, 129, .12); border-radius: 999px; padding: 1px 7px;
+    background: rgba(16, 185, 129, .1); border-radius: 999px; padding: 2px 7px;
   }
-  .message { margin: 3px 0 8px; color: var(--muted); font-size: 11.5px; }
+  .pill svg { width: 12px; height: 12px; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+  .message { margin: 5px 0 8px; color: var(--muted); font-size: 11.5px; line-height: 1.4; }
   .open {
-    appearance: none; min-height: 26px; padding: 5px 10px;
-    border: 1px solid var(--border); border-radius: 7px;
-    background: #f1f3f4; color: #24272b; font: 650 11px/1.2 inherit;
+    appearance: none; min-height: 28px; padding: 5px 10px;
+    border: 1px solid #454a52; border-radius: 7px;
+    background: #34383e; color: var(--text); font: 600 11px/1.2 "Segoe UI", system-ui, sans-serif;
     cursor: pointer;
   }
-  .open:hover, .open:focus-visible { background: #fff; outline: none; }
+  .open:hover, .open:focus-visible { background: #41464e; outline: 2px solid #aeb5bd; outline-offset: 2px; }
   .close {
     flex: none; width: 26px; height: 26px; border: 0; border-radius: 7px;
     background: transparent; color: var(--muted); font-size: 17px;
@@ -65,7 +66,7 @@
     display: block; width: 100%; height: 100%; background: var(--green);
     transform-origin: left center;
   }
-  .card.in .progress i { transform: scaleX(0); transition: transform 2500ms linear; }
+  .card.in .progress i { transform: scaleX(0); transition: transform 4200ms linear; }
   .title, .message, .open {
     opacity: 0; transform: translateY(3px);
     transition: transform 200ms var(--ease), opacity 160ms linear;
@@ -74,7 +75,8 @@
   .card.in .message { opacity: 1; transform: none; transition-delay: 60ms; }
   .card.in .open { opacity: 1; transform: none; transition-delay: 90ms; }
   @media (prefers-reduced-motion: reduce) {
-    .card, .title, .message, .open { transform: none; }
+    .card, .title, .message, .open { transform: none; transition-duration: 100ms; }
+    .progress i, .card.in .progress i { transform: none; transition: none; }
   }
 </style>
 </head>
@@ -82,7 +84,10 @@
   <div class="card" id="card">
     <div class="icon"><img src="{ICON_DATA}" alt=""></div>
     <div class="body">
-      <div class="title"><b>AutoFind</b><span class="pill">{PILL}</span></div>
+      <div class="title"><b>AutoFind</b><span class="pill">
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 6h12v7H2zM5 6V3h6v3M5 9h1M10 9h1"></path></svg>
+        {PILL}
+      </span></div>
       <p class="message">{MESSAGE}</p>
       <button class="open" id="open" type="button">{OPEN}</button>
     </div>
@@ -108,12 +113,12 @@
     card.classList.remove('out');
     clearTimeout(timer);
     requestAnimationFrame(() => card.classList.add('in'));
-    timer = setTimeout(close, 2500);
+    timer = setTimeout(close, 4200);
   };
   document.getElementById('open').addEventListener('click', () => post('open'));
   document.getElementById('close').addEventListener('click', close);
   requestAnimationFrame(() => card.classList.add('in'));
-  timer = setTimeout(close, 2500);
+  timer = setTimeout(close, 4200);
 </script>
 </body>
 </html>

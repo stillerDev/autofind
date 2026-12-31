@@ -841,3 +841,406 @@ CPU-задачей-заместителем рендерера показал, �
 браузер, то есть после всех `Object.assign`, и сверяет плейсхолдеры каждого
 вызова `t("key", {...})` с шаблоном — этот класс ошибок больше не проходит
 незамеченной.
+
+## Базовая карта контрактов (этап 0)
+
+Срез от 2026-12-17: AutoFind 1.0.2, HEAD `9aa4b3f` плюс существующие
+локальные изменения. Этот раздел фиксирует условия проверки перед переносами.
+Исторические обоснования находятся выше, замеры — в локальных отчётах.
+
+### Запуск и клиенты
+
+| Участок | Фактическая связь |
+|---|---|
+| `run.py` | Без команды выбирает native shell, pywebview или браузер. Список `COMMANDS` определяет передачу в CLI по совпадению токена. Первый токен `serve` передаётся в быстрый путь. `--url` принимает `autofind:`, передаёт `q` веб-странице. |
+| `core/server_cli.py`, `core/cli.py` | Console script `autofind` входит через `server_cli:main`. `core.cli` владеет backend argparse опциями и строит full CLI parser и lightweight `serve` parser из общего определения. `server_cli` сохраняет дешёвый serve путь; остальные команды идут в `core.cli`. Launcher GUI-флаги остаются в `run.py`. |
+| `core/launcher.py` | Реализует запросы запуска и открытие целей, участвует в сценариях поиска и открытия. Диспетчер аргументов приложения находится в `run.py`. |
+| `AutoFind.bat`, `shell-app/src/main.rs`, `AutoFind.spec` | Батник предпочитает собранный shell. Shell выбирает порт из окружения (по умолчанию 8765), переиспользует слушатель или запускает backend. Source-команда в текущем дереве — `python -m core.server_cli serve [--db PATH] --no-browser --port PORT`, frozen — `AutoFind.exe serve …`. Рабочий каталог source — корень проекта, frozen — каталог исполняемого файла. Shell ждёт доступности порта, а WebView отдельно сообщает о загрузке страницы. Повторный запуск использует `shell.pid` и `shell-show.flag`. При выходе shell завершает принадлежащий ему дочерний процесс. Spec включает каталог web и включает shell при наличии сборки. |
+| `core/api.py` | Локальный HTTP-сервер, статический документ, поиск, работа с индексом и watcher, персональные данные и настройки, MCP и общие ресурсы процесса. Клиенты — обе веб-страницы, shell, Python GUI и внешние MCP-клиенты. |
+| `core/mcp.py` | Собственный JSON-RPC диспетчер для stdio и общий диспетчер для HTTP. Пользуется Store, разбором запросов и поиском. |
+| `core/indexer.py`, `core/store.py` | CLI, HTTP и watcher координируют индексацию. Store владеет SQLite и обслуживает запись, поиск, метаданные, персональные данные и запечатанный индекс. CLI, API и MCP открывают Store со своим временем жизни. |
+| `core/query.py`, `core/search.py`, `core/nameindex.py`, `core/bm25.py`, `core/vectors.py` | `understand` компилирует естественный язык и возвращает `ParsedQuery` с текстом, фильтрами, исключениями и чипами. `search_page` отделяет листинг от ранжирования. Store даёт FTS/BM25, кандидатов по имени и векторы. `nameindex` предоставляет индекс имён в памяти, `bm25` — лексическое ранжирование, `vectors` — векторные вычисления. Поиск сводит каналы, вычисляет итоговую оценку, дедуплицирует и формирует страницу. Визуальный поиск также имеет отдельные входы. |
+| `web/index.html`, `web/minimal.html` | Полная страница подключает `style.css`, затем `i18n.js → app-settings.js → app-filters.js → app-preview.js → app-search.js → app-user-data.js → app.js`; `app-settings.js` содержит appearance, панель настроек и privacy/seal UI, `app-filters.js` — query chips, filter undo/redo, query history, filter builder, calendar и autocomplete, `app-preview.js` — preview/similar/why, `app-search.js` — поиск, карточки, facets и OCR overlays, `app-user-data.js` — idle/recent feed, загрузку личных индексов и операции aliases/types, duplicates, pins, saved searches и annotations. Минимальная — `minimal.css`, `minimal-screens.css`, затем `i18n.js → minimal.js → minimal-screens.js`. Обе вызывают локальный API. Полная содержит расширенные панели и результаты, минимальная — компактную сетку, ленту последних файлов и отдельные экраны настройки/запуска. |
+
+### Текущая семантика поиска
+
+- `understand(raw)` возвращает изменяемый `ParsedQuery`: свободные слова (`any`)
+  доступны каналам BM25 и embedder, `name:` и `content:` остаются отдельными
+  полями, а фильтры, исключения, сортировка, режим и UI-чипы хранятся рядом.
+  `ParsedQuery.matches` применяет тип/расширение/путь/имя/размер/дату; текстовые,
+  символные, OCR, mail, tag и collection-предикаты обслуживаются поиском и Store.
+- Ранжированный поиск получает кандидатов из BM25/FTS, typo-BM25, векторов,
+  имени, regex и символов. Name канал принимает `parsed.text` либо `name_text`;
+  BM25 принимает `text` вместе с `content_text`. Vector использует тот же текст,
+  если он есть. Векторный канал для hashing embedder пропускается при наличии
+  точного/typo-лексического сигнала без фильтров; при чистом промахе hashing
+  результаты отбрасываются как шум. Regex и symbol — дополнительные каналы.
+- Ограничения кандидатов: обычно `candidates`, при фильтрах — `candidates * 4`,
+  в exhaustive — размер таблицы `files`. Scope `in:` разрешается до fusion;
+  остальные фильтры и отрицания применяются к общему candidate pool до счёта
+  facets и fusion. При fusion ранг повышается только для допустимого file id.
+  RRF использует `k=60` и веса из `RRF_WEIGHTS`, с `embedder.rrf_weight` для
+  vector и пользовательскими weights поверх defaults. Затем RRF нормализуется
+  по непустым каналам, добавляются бонусы имени/свежести/pin/frecency и штраф
+  глубины, сортируются hits, а `search_page` делает группировку и пагинацию.
+- Этап поиска отделяется постепенно: `core/search_candidates.py` сейчас владеет
+  FTS/in-memory BM25 retrieval, его узким OR fallback, fuzzy/name retrieval и
+  низкоуровневыми text-vector и CLIP image-vector adapters; gating text-vector
+  pass остаётся у координатора, image metadata hydration — у `search.py`;
+  `core.search.fuzzy_files` остаётся совместимым фасадом. `core/search_fusion.py`
+  выполняет только RRF-слияние уже ранжированных каналов. Финальные score и
+  sort policy выделены в `core/search_ranking.py`; orchestration фильтров,
+  regex/symbol retrieval, hit hydration и page formation остаются в
+  `core/search.py`.
+- Визуальный поиск (`visual_text_search`) — отдельная операция: CLIP/visual
+  ранжирует изображения и выдаёт `ImageHit`; это не канал обычного текстового
+  RRF поиска.
+- Базовая проверка Stage 4: перед первым переносом выполнены 99 тестов:
+  `tests/test_query.py`, `test_search_features.py`, `test_audit_search.py`,
+  `test_sketch_search.py`, `test_dedup_search.py`, `test_scale.py` и
+  `test_phrase_order.py`. Ошибочно указанный `test_search_scale.py` не существует,
+  его запуск не считается проверкой.
+- Для метрик есть 20-query `tests/queries/queries.json`, но ожидаемые ответы там
+  обозначены как placeholders. `labels_demo.json` — 14-query smoke set; текущая
+  `.demo-corpus/screens` содержит 6 файлов. Следовательно, повторяемые Recall/MRR
+  на acceptance corpus этим деревом не подтверждаются. Таблица README с 8.4k
+  файлов — историческая запись, а не baseline текущего dirty tree.
+
+### Stage 5: CLI parser ownership
+
+- Backend argparse option definitions теперь находятся в `core/cli.py`.
+  `server_cli.py` сохраняет отдельный быстрый `serve` lifecycle, но использует
+  тот же parser/helper; `run.py` продолжает разбирать только launcher/UI flags.
+  Глобальные `--db` и `--vector-backend` перед `serve` сохраняют значение,
+  `server_cli` принимает прежнюю форму этих overrides после команды. Полная
+  команда `core.cli serve` сохраняет прежнюю позицию глобальных options.
+- Проверка: 45 passed для launcher, server CLI, CLI export/audit и packaging
+  test modules. Ruff и targeted MyPy прошли. `cargo build --manifest-path
+  shell-app/Cargo.toml --release` и `python -m PyInstaller AutoFind.spec
+  --noconfirm` завершились успешно. PyInstaller сообщил warnings для optional
+  Android/GStreamer и `pycparser` hooks; packaged runtime lifecycle ещё не
+  запускался и остаётся проверкой Stage 7.
+
+### Внешние контракты
+
+- **CLI.** Полный перечень флагов и значений задаёт построение argparse в
+  `core/cli.py`, справка — `python -m core.cli --help` и справка каждой команды.
+  Глобальные `--db` и `--vector-backend` в обычном CLI идут перед командой.
+  Быстрый `serve` принимает их после команды, как и `--port`, `--no-browser`.
+  Бэкенды для него — `pack` (по умолчанию), `sqlite-vec`, `blob`.
+  `index` принимает один или несколько корней, настройки workers/OCR/prune.
+  `search QUERY...` поддерживает `--limit` (10), `--offset` (0),
+  `--candidates` (50), `--kind`, `--sort`, `--files`, `--json`,
+  `--embedder` (hashing) и `--local`. Пустой поиск возвращает 1 для
+  текстового вывода и 0 для JSON. 0 — также нормальный возврат из `serve`,
+  2 — ошибки использования (argparse пишет usage и ошибку в stderr).
+  Пример отдельной ошибки запуска — `unsupported link scheme: <scheme>`
+  с кодом 2. Смысл 1 и 2 в остальных командах проверяется по соответствующим
+  обработчикам. Быстрый вход перенастраивает stdout/stderr на UTF-8 с replace.
+- **HTTP.** Реестр методов и псевдонимов — `GET_ROUTES` и `POST_ROUTES`
+  в `core/api.py`. `/api/open`, `/api/reveal` и `/mcp` на GET отвечают
+  405 и `Allow: POST`. Вне `/api/` GET обслуживает статику, `/` выбирает
+  `index.html`. Ответ через `_json` — UTF-8 в компактном JSON. Ошибка
+  `_error` — `{"error":"…"}`. Общие ответы: 403 `bad host`,
+  `cross-site request refused` или ошибка токена, 404 `unknown route`,
+  400 `invalid content length` или `invalid json`, 413 `payload too large`
+  при отрицательной длине или теле свыше 32 MiB, 415
+  `Content-Type must be application/json` для POST без Origin и без JSON
+  типа, 500 с именем исключения и сообщением. Токен браузера передаётся
+  в `X-AutoFind-Token` или `t`; исключения перечисляет `TOKEN_EXEMPT_ROUTES`.
+  Общее формирование ответа задаёт длину, `no-store`, CSP, `nosniff` и
+  `Referrer-Policy: no-referrer`. Отдельно проверять бинарные превью,
+  экспорт, SSE и MCP. Формы полезной нагрузки задают обработчики, потребление
+  видно в `web/app.js` и `web/minimal.js`; для поиска особенно важны
+  `hits`, идентификаторы `file_id`, счётчик, фасеты и продолжение страницы.
+- **MCP.** `python run.py mcp` использует stdio, HTTP-клиент POST-ит
+  JSON-RPC на `/mcp`. Схемы входов публикует `tools/list` из `TOOLS`
+  (включая legacy aliases): `search`, `answer`, `batch`, `filter_results`,
+  `read_snippet`, `read_matches`, `index_state`/`index_status`,
+  `regex_search`, `similar_images`/`find_similar_image`, `find_symbol`,
+  `read_symbol`, `project_map`, `file_outline`, `guide`, `open`, `tag`,
+  `summarize_recent`. `search` требует `query`, ограничивает `page_size`,
+  принимает непрозрачный `cursor` и возвращает JSON в текстовом блоке с
+  `query`, `interpreted_as`, `total`, `total_is_approximate`,
+  `next_cursor` и `hits`. Строка может содержать короткий ID файла вместо
+  пути, а ответ — таблицу `files`. Конец — `next_cursor: null`.
+  Ошибка протокола идёт в JSON-RPC `error`, ошибка инструмента — в
+  `result` с `isError` и текстом. `open` и `tag` имеют эффекты,
+  хотя помощь CLI называет MCP read-only. HTTP GET на `/mcp` возвращает
+  отдельное тело с полями `transport` и `endpoint`.
+
+### Инвентарь команд и маршрутов
+
+CLI: `alias`, `app`, `autostart`, `backup`, `big`, `changelog`, `cheat`, `clip`, `compact`, `config`, `connect`, `dead`, `doctor`, `dupes`, `eval`, `export`, `import`, `index`, `install`, `mcp`, `model`, `note`, `ocr`, `open`, `pin`, `pin-top`, `pins`, `privacy`, `register-url`, `restore`, `saved`, `screen`, `seal`, `search`, `serve`, `share`, `shortcut`, `stale`, `stats`, `sym`, `tag`, `top`, `uninstall`, `update`, `vault`, `verify`, `watch`, `watch-status`.
+
+- **GET**: `/api/search`, `/api/stats`, `/api/status`, `/api/progress`, `/api/ready`, `/api/ocr`, `/api/log`, `/api/onboarding`, `/api/import/kensaku`, `/api/compare/kensaku/status`, `/api/compare/kensaku/search`, `/api/compare/autofind/search`, `/api/thumb`, `/api/ocr-boxes`, `/api/preview`, `/api/similar`, `/api/images`, `/api/watch`, `/api/privacy`, `/api/screen`, `/api/seal`, `/api/self-test`, `/api/health`, `/api/personal`, `/api/background`, `/api/pins`, `/api/saved`, `/api/aliases`, `/api/types`, `/api/tags`, `/api/notes`, `/api/tag-colors`, `/api/collections`, `/api/hotkeys`, `/api/audit`, `/api/openapi.json`, `/api/export`, `/api/symbols`, `/api/duplicates`, `/api/duplicates/stream`, `/api/vault`, `/api/vault/status`, `/api/autostart`, `/api/rules`, `/api/index-rules`, `/api/backup`, `/api/backup/status`, `/api/portable`, `/api/similar-files`, `/api/history`, `/api/query-history`, `/api/recent`, `/api/exclusions`, `/api/ignore`, `/api/privacy/categories`, `/api/open`, `/api/reveal`.
+- **POST**: `/api/open`, `/api/reveal`, `/api/index`, `/api/screen`, `/mcp`, `/api/reindex`, `/api/watch`, `/api/delete`, `/api/privacy`, `/api/seal`, `/api/privacy/purge`, `/api/pin`, `/api/saved`, `/api/saved/drop`, `/api/alias`, `/api/alias/drop`, `/api/types`, `/api/tag`, `/api/reindex-one`, `/api/screenshot`, `/api/note`, `/api/tag-color`, `/api/collections`, `/api/hotkeys`, `/api/background`, `/api/onboarding/done`, `/api/onboarding/reset`, `/api/autostart`, `/api/import/kensaku`, `/api/compare/kensaku/start`, `/api/compare/kensaku/stop`, `/api/focus`, `/api/vault`, `/api/vault/passphrase`, `/api/rules`, `/api/index-rules`, `/api/backup`, `/api/exclusions`, `/api/ignore`, `/api/reindex-folder`, `/api/reindex/folder`, `/api/privacy/categories`, `/api/note/drop`.
+
+### Store и индексатор
+
+- Экземпляр Store владеет одним основным соединением. Writer включает WAL,
+  внешние ключи и по умолчанию synchronous NORMAL. Reader открывается с
+  `mode=ro`, но для старой схемы конструктор может выполнить миграцию через
+  отдельное временное writer-соединение. Конструктор сверяет embedder и
+  размерность. API использует как короткие Store, так и резидентные ресурсы.
+  MCP лениво удерживает reader и закрывает его через `close`.
+- Статический SQL схемы находится в `core/store_schema.py`; low-level
+  операции metadata — в `core/store_metadata.py`. Временным writer для
+  upgrade, который запускается при открытии старого индекса read-only,
+  владеет `core/store_migrations.py`: он закрывает соединение в `finally` и
+  сохраняет прежнюю терпимость к `sqlite3.Error`. Сам алгоритм миграций пока
+  остаётся в `core/store.py` рядом с text/vector helpers. `core.store`
+  импортирует прежние имена `SCHEMA`, `_meta` и `_set_meta`, а внешние методы
+  остаются на фасаде `Store`.
+- Чтение и ранжирование SQLite-векторов изображений вынесено в
+  `core/store_image_vectors.py`. `Store.image_index()` и blob-fallback
+  `knn_images()` остались совместимыми фасадными методами. Путь
+  `sqlite-vec`, его таблицы и порядок score остались в `Store`; SQL-фильтр
+  размерности в новом модуле параметризован.
+- Общая загрузка упакованных file vectors вынесена в
+  `core/store_file_vectors.py`. Ключ по SQLite file/WAL stamps и локальному
+  generation, двойная проверка под одним lock и порядок `file_id` сохранены.
+  `Store._load_vectors()` оставлен адаптером.
+- Шифрование OCR-текста, OCR boxes и thumbnails отделено в
+  `core/store_sealed.py`; Store оставляет совместимые `_seal_pair`,
+  `_seal_optional_text`, `_unseal_text` и `thumb`. Ключ берётся тем же
+  process-wide `vault.current()`, форматы AFS1 и обработка legacy plaintext
+  не менялись.
+- Закрытие глобального BM25-кэша вынесено в `core/store_bm25_cache.py`:
+  под lock очищается состояние кэша, затем старый mmap reader закрывается вне
+  lock. Публичная функция `clear_bm25_cache()` сохранена.
+- В `core/store_personal.py` находятся note/tag-color/tag SQL-сценарии;
+  фасадные методы `Store` сохраняют имена и commit-поведение. Общее правило
+  tolerant чтения legacy-таблиц перенесено вместе с тегами.
+- Pins, saved searches и aliases также реализованы в `core/store_personal.py`;
+  транзакцию по-прежнему завершает вызывающий код. Уникальность query,
+  сортировка saved, обновление счётчиков и tolerant-чтение сохранены.
+- Операции коллекций переданы в `core/store_personal.py`. Создание повторно
+  использует case-insensitive lookup; чтение коллекций и membership сохраняет
+  tolerant-обработку только отсутствующих таблиц. Методы не коммитят
+  самостоятельно, как и до переноса.
+- Кодирование legacy и block-compressed текста находится в
+  `core/store_text_codec.py`. Формат блоков, zlib level, hash и offsets не
+  менялись; `core.store` сохраняет старые внутренние имена `_pack_text`,
+  `_unpack_text` и `TEXT_BLOCK_CHARS` как импорты для текущих вызовов.
+- Наблюдаемое владение соединениями в текущей реализации:
+
+  | Владелец | Соединение и срок жизни | Кто закрывает |
+  |---|---|---|
+  | `Store` | Один SQLite connection на экземпляр; `close()` дополнительно возвращает vector pack и снимает его process-wide ссылку. `release_pack()` сам SQLite не закрывает. | Код, создавший Store, либо тот, кому он явно передан во владение. |
+  | HTTP search | `_ReadStores` выдаёт до четырёх Store одновременно и возвращает их в пул после запроса; `Handler._store()` также создаёт короткий отдельный Store для других чтений. | Обработчик через `release()` или `close()` в `finally`; shutdown закрывает свободные Store пула. |
+  | HTTP startup | `STATE.reader` удерживает резидентный reader для prewarm; `STATE.write_store` удерживает один writer для пользовательских записей и закрывается при eviction/shutdown. Запись проходит под `write_store_lock`. | `serve()` закрывает reader/writer; cache eviction закрывает пул свободных readers и общий writer. |
+  | Индексация | `IndexJob` и CLI открывают writer для одного запуска и передают его в `run_index`; `run_index` соединение не закрывает. Watcher открывает Store на цикл обработки. | `IndexJob`, CLI-команда или watcher после завершения своего запуска. |
+  | MCP | `McpServer` лениво удерживает один read-only Store; lock сериализует вызовы HTTP MCP. Запись тега открывает отдельный краткоживущий writer. | `McpServer.close()`/завершение stdio цикла и `finally` у краткого writer. |
+  | Seal worker | Фоновый worker открывает отдельный writer и обновляет общую задачу прогресса под lock. | Worker в `finally`. |
+
+- Наблюдаемые границы транзакций: `Store.commit()` сначала сбрасывает отложенные
+  FTS-строки и затем коммитит connection; `rollback()` очищает очередь FTS и
+  откатывает SQL. `run_index` фиксирует порциями по `commit_every` и в конце,
+  поэтому уже закоммиченный префикс переживает позднюю ошибку. API `_write`
+  сериализует каждую пользовательскую запись, коммитит после успешного action,
+  а при исключении делает rollback и повторно поднимает ошибку. Purge и seal
+  имеют собственные commit-точки в вызываемых методах Store/privacy.
+- Важные текущие семантики для сохранения при фасадном переносе:
+  `Store.__exit__` вызывает `commit()` и при выходе с исключением тоже, а затем
+  `close()`; он не делает rollback по `exc_info`. Напротив, прямой `close()`
+  не вызывает `commit()` явно. Read-only Store открывает основной URI с
+  `mode=ro`, однако обновление старой схемы может создать временное writable
+  connection; оно закрывается в `finally`, а SQLite-ошибка миграции
+  перехватывается, чтобы оставить tolerant read path.
+- При карте lifecycle обнаружен риск: прежний `_ReadStores.close_all()`
+  закрывал свободные Store, а заёмный `release()` после очистки снова
+  помещал соединение в пул. Исправление добавило поколения leases,
+  `shutdown()`/`reopen()` и закрытие устаревшего lease при возврате; source-
+  и desktop shutdown вызывают `shutdown()`. Тесты воспроизводят возврат после
+  очистки, пробуждение ожидающего запроса и повторное открытие пула. Это
+  проверка lifecycle-логики на fake Store; полный desktop shutdown здесь не
+  запускался.
+- `set_meta`/`get_meta` обслуживают метаданные, методы файла/текста/чанков
+  и FTS образуют общий путь записи. `commit()` сбрасывает отложенные FTS
+  строки перед коммитом. `rollback()` откатывает SQL и чистит очередь FTS.
+  Часть персональных и обслуживающих методов фиксирует запись внутри себя.
+  `with Store(...)` вызывает commit даже при исключении в теле и затем
+  close. `release_pack()` отдаёт текущий checkout, `close()` также
+  снимает ссылку на pack и закрывает SQLite. Проверки должны учитывать
+  инвалидацию name/BM25/vector кэшей и видимость после открытия reader.
+- `run_index(roots, config, store, embedder, visual=None, prune=False,
+  progress=None, commit_every=10000, workers=None, interactive=False)`
+  возвращает `IndexStats`. Store передаёт и закрывает вызывающая сторона.
+  Scan нормализует корни и применяет правила, decide определяет изменения,
+  extract/OCR готовит контент, затем chunk/embed/persist, prune/finalize.
+  Во время scan общий объём неизвестен. Ошибки файлов идут в статистику с
+  путём и диагностикой, другие файлы могут сохраниться. Индексация коммитит
+  порциями, поэтому прерывание может оставить зафиксированный префикс.
+  Публичного cancel token в `run_index` нет. Worker выполняет подготовку,
+  пишет в индекс только родитель переданным Store. Stream ограничивает
+  число ожидающих batch futures до `workers * 4`. При поломке пула есть ограниченный бюджет
+  перезапусков (2), затем последовательный остаток. При штатном завершении
+  выполняется shutdown, при обработке поломки используется
+  `shutdown(cancel_futures=True)`. Интерактивный режим отдельно резервирует
+  ядра. В локальном baseline крупная лёгкая очередь ограничена пятью
+  workers вместо прежних семи.
+- В worker-контракте `FileResult` помечает success, допустимый skip, partial
+  image result без OCR и error с диагностикой. Его `Mapping`-адаптер сохраняет
+  текущий payload для Store. Worker и retry ошибки по-прежнему отражаются в
+  `IndexStats.errors`; SQLite пишет только родительский процесс.
+- Правила обхода корней, exclusion-файлы, per-root size limits и privacy scan
+  вынесены в `core/index_scan.py`; возвращается ленивый iterator и тот же
+  filtered root list для prune. `run_index` сохраняет порядок scan → decide →
+  extract/OCR → chunk/embed → persist → prune/finalize и progress sidecar.
+- Проверка неизменённого файла по size/mtime вынесена как чистая политика в
+  `core/index_decide.py`; допуск mtime остаётся меньше `1e-6` секунды.
+- Результаты worker пишет только родитель через `core/index_persist.py`;
+  `IndexStats` живёт в `core/index_stats.py` и по-прежнему экспортируется
+  через `core.indexer`. Внешние параметры `run_index` не меняются.
+- Состояние моделей и инициализация дочернего процесса вынесены в
+  `core/index_workers.py`; старые имена worker-функций остаются доступны из
+  `core.indexer` для совместимых вызывающих сторон.
+- Выбор optional `afnative` reader и per-process cache вынесены в
+  `core/index_native.py`; переключатели `AUTOFIND_NO_NATIVE` и
+  `AUTOFIND_NATIVE_CRT` сохраняют прежнюю семантику.
+- Проверка image twins вынесена в `core/index_image_dedupe.py`: worker делает
+  только read-only lookup, предпочитает точный SHA перед phash и сверяет
+  декодированные пиксели перед пропуском OCR.
+- Подготовка worker payload для text и image файлов вынесена в
+  `core/index_extract.py`; scheduler в `core.indexer` отправляет туда те же
+  функции, а старые имена остаются импортируемыми из фасада.
+- Общая нормализация и разбиение текста worker-путей живут в чистом
+  `core/index_content.py`; embedder и stage timing остаются у вызывающей стороны.
+- Prune, backfills, commit-границы, проверка integrity после worker restart и
+  reseal sealed BM25 sidecar собраны в `core/index_finalize.py`; порядок и
+  ошибки финализации остаются частью контракта `run_index`.
+- Подбор размера, bounded batching и создание process/thread pool находятся в
+  `core/index_pool.py`; facade сохраняет тестируемые override-точки для числа
+  ядер и cpu count без изменения worker-count эвристики.
+
+### Несовпадения и границы доказательства
+
+- Быстрый `serve` и полный CLI принимают глобальные флаги в разных местах.
+  Быстрый ручной parser передаёт неизвестный аргумент argparse и затем
+  бросает AssertionError, если argparse распознал сокращённое имя опции.
+  При замене parser это различие требует явной проверки.
+- «Read-only» в справке MCP и URI SQLite описывают разные гарантии.
+  MCP выставляет инструменты открытия и тегирования, а Store reader может
+  инициировать миграцию.
+- Исходный UI-тест падал, когда название ветки попало в заголовок.
+  Точная проверка зелёная после возврата названия AutoFind.
+- В `core.shortcut._known_folder` `path_ref` имеет ctypes-тип
+  `POINTER(WCHAR)`, но код читает `path_ref.value`; такой pointer не имеет
+  свойства `.value`. При успешном `SHGetKnownFolderPath` исключение
+  перехватывается, и `_start_menu()` использует фиксированный per-user fallback
+  вместо redirectable Known Folder. Это существующее поведение; изменение
+  затронуло бы расположение ярлыка и оставлено за пределами рефакторинга.
+- В комментариях к изменению workers приведено сравнение 5 и 7 workers
+  на 100k чисто текстовых файлов. Это пояснение автора, не измерение этапа 0.
+
+### Минимальная матрица проверок
+
+| Область | Проверка и граница |
+|---|---|
+| Source | `test_launcher.py`, `test_server_cli.py`. Отдельно нужен запуск `python run.py serve --no-browser --port PORT --db PATH` с временным профилем, проверка HTTP и освобождения порта после выхода. |
+| Packaged | `test_packaging.py` проверяет определения упаковки. Runtime: собрать по [RELEASE.md](RELEASE.md), запустить EXE с тестовым профилем, проверить окно, повторный запуск, выход из tray, завершение дочернего процесса и освобождение порта. |
+| HTTP/CLI/MCP | `test_api_features.py`, `test_openapi.py`, `test_cli_export.py`, `test_mcp_http.py`, `test_mcp_pagination.py`. Перед переносом каждой группы дополнить соответствующими проверками протокольных ошибок, мутаций и фактических клиентов. |
+| SQLite и индексирование | `test_parallel_index.py`, `test_store_embedder_guard.py`. Для переноса добавить к выборке FTS batch, перенос персональных данных при переименовании, старые БД, vault/seal, OCR, prune и progress sidecar. |
+| Поиск | `test_query.py`, `test_dedup_search.py`. Перед переносом ранжирования зафиксировать выдачу, Recall@k и MRR на одном неизменном индексе; отправная точка — `python -m core.cli eval tests/queries/labels_demo.json --ablate --verbose`. |
+| UI | `npm test` проверяет JS и DOM-контракты по исходникам. `npm run verify:browser` запускает отдельные проверки. Перед переносом UI также загрузить обе страницы и проверить сеть, переходы, клавиатуру и native IPC на собранном shell. |
+
+Этап 0, Windows, Python 3.13 / pytest 8.3.4, Node 24.14.0:
+
+```text
+python -m pytest -q tests/test_launcher.py tests/test_server_cli.py tests/test_api_features.py tests/test_openapi.py tests/test_mcp_http.py tests/test_mcp_pagination.py tests/test_parallel_index.py tests/test_store_embedder_guard.py tests/test_cli_export.py tests/test_query.py tests/test_dedup_search.py tests/test_packaging.py
+105 passed in 17.01s
+
+npm test
+10 passed, 1 failed (tests/test_minimal_screens.js), exit 1
+```
+
+Дополнение к базовой проверке запуска. Команда `python run.py serve
+--no-browser --port 51375 --db <temp>/index.db` выполнена с отдельным
+`AUTOFIND_HOME=<temp>`. GET `/api/ready`, `/` и `/minimal.html` вернули
+200 и непустые ответы. Поле `ready` отдельно не проверялось. После
+`subprocess.terminate()` дочерний процесс завершился с кодом 1, порт
+освободился. Это проверка принудительного завершения на Windows. Выход
+через tray, Ctrl+C и жизненный цикл packaged-сборки не проверены.
+
+Результаты сравнительных замеров хранятся локально. Для воспроизводимости сохраняются версия кода, конфигурация, корпус, условия запуска и показатели качества.
+
+### Этап 7: группы проверок и их границы
+
+Группировка ниже помогает запускать узкую проверку после изменения; она не
+заменяет полный CI-набор и не удаляет его покрытие.
+
+| Назначение | Команда и покрытие | Ограничение |
+|---|---|---|
+| Быстрые Python unit | `python -m unittest tests.test_query tests.test_search_candidates tests.test_search_fusion tests.test_index_results tests.test_index_decide` | Не проверяет HTTP, реальную файловую систему целиком или packaged runtime. |
+| Быстрые JS/DOM | `npm test` | Проверяет исходники и DOM-контракты в Node, но не реальный браузер. |
+| API/SQLite integration | `python -m unittest tests.test_api_features tests.test_api_writes tests.test_store_bm25_cache tests.test_store_sealed tests.test_parallel_index tests.test_transfer` | Целевые протоколы, Store и индексатор; полного покрытия API/MCP это не заменяет. |
+| Полная Python suite + coverage | `python -m coverage run -m unittest discover -s tests -t . -q` затем `python -m coverage report -m` | Именно этот полный набор запускает Windows CI на Python 3.11–3.13. |
+| UI/browser | `npm run verify:browser` при запущенном локальном сервере и доступном Chromium из `playwright-core` | В CI не запускается; проверяет четыре сценария `verify_*.js`, не native WebView IPC. |
+| Packaged lifecycle | `python -m unittest tests.test_packaging`; one-folder build во временный `--distpath/--workpath`; packaged `AutoFind.exe serve --no-browser --port PORT --db PATH` и UI smoke в Edge | 18.12.2026 сборка прошла; `/` и `/minimal.html`, их 6+2 внешних скрипта и `/api/search` проверены; процесс остановлен, порт освобождён, повторный запуск с тем же профилем прошёл. Native WebView/tray lifecycle здесь отдельно не проверялся. |
+| Поисковая корректность | `python -m unittest tests.test_eval_control`; CLI: `python -m core.cli eval tests/queries/labels_demo.json --ablate --verbose` | `control_smoke.json` фиксирует язык запроса, расширение и релевантные пути на синтетическом test corpus; Recall@10/MRR проверяются как smoke-контракт. Это не независимая acceptance-разметка реального корпуса. CLI demo corpus также не является acceptance. |
+| Производительность | `python tools/bench_startup.py --runs 3` | Записывать только фактически выполненные повторы и конфигурацию; разные корпуса и режимы не сравнивать. |
+
+В CI остаются отдельные jobs lint/static, полные Python tests с coverage,
+JS, requirements/install smoke и Ubuntu import smoke. Browser и packaged
+runtime считаются отдельными проверками, пока они не выполняются в CI.
+
+MyPy ratchet на 2026-12-18: исключения сняты с `core.extract.pdf`,
+`core.extract.dates` и `core.extract.email` после чистой scoped-проверки
+каждого модуля; `core.personal` очищен scoped-проверкой с сохранением
+регрессионных тестов alias/pin, `core.extract.archive` — с тестами zip/gzip;
+`core.images` прошёл image/API tests и точную сверку нормализации;
+`core.embed` очищен scoped-проверкой с factory/default/indexing тестами;
+`core.extract.office` очищен проверками PPTX/XLSX и budget limits;
+`core.doctor` очищен audit/self-test проверками без изменения JSON-ответов;
+`core.scanner` очищен после rename локальной переменной и scanner/privacy tests;
+`core.maintenance` очищен cleanup/reset, inventory и live-PID проверками;
+`core.watch` очищен после аннотации nullable lock path и проверок watcher;
+`core.ocr.indra` очищен после типизации индексов fallback flood fill и прямой
+проверки 4-связной разметки без OpenCV; затем `core.cli` очищен после scoped-
+проверки и тестов parser/commands/importers. Осталось 12 legacy-модулей;
+текущие CLI-контракты сохранены. `core.ocr.engine` очищен после согласования
+Indra с общим протоколом и OCR-тестов. `core.query` очищен после сохранения
+ленивого lowercase для path-фильтров. `core.vectors` очищен без изменения
+порядка сброса ndarray views и mmap; `core.bm25` — без изменения AFS2 sidecar,
+zstd fallback и очистки mmap-полей; `core.app` — после проверки app/lock/
+launcher lifecycle; `core.search` — без изменения порядка кандидатов, fusion
+или grouping. Осталось 6 legacy-модулей. Полный
+`python -m mypy` проверяет 112 файлов и проходит.
+Следующие исключения снимаются по одному после чистой проверки модуля и
+полного запуска.
+
+Проверка `core.nameindex` без исключения обнаружила 31 текущую ошибку MyPy
+(2026-12-18); исключение сохранено. Ошибки сосредоточены в lazy views,
+NumPy sidecar и ветвлении массивов и требуют отдельного поведенческого разбора.
+Проверка `core.mcp` без исключения обнаружила 19 ошибок в динамических
+параметрах и строках SQLite (2026-12-18); исключение оставлено, так как
+исправление затрагивает внешние MCP tool handlers и должно идти с отдельной
+проверкой контрактов.
+
+Smoke-сравнение выдачи 2026-12-18 использовало один `control_smoke.json`,
+шесть фиксированных синтетических файлов, `HashingEmbedder`, стандартные
+каналы BM25/vector и `limit=10`. Обе проверки прошли на committed `HEAD`
+`9aa4b3fef7cd714c350e87eafe439f603893ff65` и на текущем dirty tree;
+проверка evaluator получила Recall@10 `1.0` и MRR `1.0` по пяти запросам в
+обоих запусках. Базовый запуск
+выполнялся во временной копии `core/`, без переключения рабочего дерева.
+Это подтверждает только smoke-эквивалентность на заданной synthetic fixture:
+корпус не является независимым acceptance-набором, а сравнение всего dirty
+tree с commit не позволяет приписать результат исключительно рефакторингу.
+
+Packaged smoke 2026-12-18 выполнялся из отдельного временного профиля и
+каталога сборки: PyInstaller положил новые classic scripts в `_internal/web`;
+Edge загрузил полную и минимальную страницы, все ожидаемые скрипты и вызов
+поиска. После остановки и повторного запуска процесса порт освобождался.
+`python tools/bench_startup.py --runs 1` также достиг `page-ready` для source
+shell на cold и warm запусках.
+
+Нативный packaged smoke повторно использовал `tools/bench_startup.py` с
+`_internal/autofind-shell.exe`, `AUTOFIND_FROZEN=1` и собранным `AutoFind.exe`
+как backend: окно достигло `page-ready` после `main-enter`,
+`WM_CLOSE` прошёл через graceful-close путь, а порт backend освободился.
+Ручной harness запускался один раз, с tray и hotkey отключёнными, поэтому
+выход через tray и Ctrl+C здесь не проверялись. Затем два последовательных
+packaged запуска с тем же временным профилем оба достигли `page-ready`, прошли
+graceful close и освободили порт backend.

@@ -29,8 +29,10 @@ import sqlite3
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
+from .config import IndexConfig
+from .embed import get_embedder
 from .store import Store
 
 # Where a Tauri app keeps its data. `kensaku` is the bundle identifier's last
@@ -92,6 +94,14 @@ class Source:
             "saved": len(self.saved),
             "aliases": len(self.aliases),
         }
+
+
+class ImportReport(TypedDict):
+    sources: list[dict[str, Any]]
+    pins: int
+    saved: int
+    aliases: int
+    missing: list[str]
 
 
 def _inside(directory: Path) -> list[Path]:
@@ -278,8 +288,11 @@ def _read_sqlite(path: Path) -> Source:
             ).fetchall()
         ]
         for table in tables:
+            quoted_table = table.replace('"', '""')
             try:
-                columns = [row["name"] for row in conn.execute(f'PRAGMA table_info("{table}")')]
+                columns = [
+                    row["name"] for row in conn.execute(f'PRAGMA table_info("{quoted_table}")')
+                ]
             except sqlite3.Error:
                 continue
             if not columns:
@@ -291,7 +304,7 @@ def _read_sqlite(path: Path) -> Source:
             expand_column = next((lowered[key] for key in lowered if key in ("expand", "to", "value", "means")), None)
             label_column = next((lowered[key] for key in lowered if key in ("label", "name", "title")), None)
             try:
-                rows = conn.execute(f'SELECT * FROM "{table}" LIMIT 5000').fetchall()
+                rows = conn.execute(f'SELECT * FROM "{quoted_table}" LIMIT 5000').fetchall()
             except sqlite3.Error:
                 continue
             table_lower = table.lower()
@@ -321,9 +334,11 @@ def _read_sqlite(path: Path) -> Source:
 # ---------------------------------------------------------------- apply
 
 
-def apply(store: Store, sources: Iterable[Source], write: bool = True) -> dict:
+def apply(store: Store, sources: Iterable[Source], write: bool = True) -> ImportReport:
     """Copy everything found into the index. Returns what happened, per source."""
-    report = {"sources": [], "pins": 0, "saved": 0, "aliases": 0, "missing": []}
+    report: ImportReport = {
+        "sources": [], "pins": 0, "saved": 0, "aliases": 0, "missing": [],
+    }
     pins: list[str] = []
     saved: list[dict] = []
     aliases: dict[str, str] = {}
@@ -353,3 +368,39 @@ def apply(store: Store, sources: Iterable[Source], write: bool = True) -> dict:
         report["saved"] = len(saved)
         report["aliases"] = len(aliases)
     return report
+
+
+def scan_report() -> dict:
+    """Summarize the discovered configuration without writing to the index."""
+    sources = find_sources()
+    return {
+        "found": bool(sources),
+        "sources": [source.as_dict() for source in sources],
+        "pins": len({path for source in sources for path in source.pins}),
+        "saved": sum(len(source.saved) for source in sources),
+        "aliases": len({alias for source in sources for alias in source.aliases}),
+    }
+
+
+def import_discovered(db_path: Path, config: IndexConfig) -> dict:
+    """Apply discovered configuration using a writer owned by this operation."""
+    sources = find_sources()
+    if not sources:
+        return {"found": False, "pins": 0, "saved": 0, "aliases": 0, "missing": []}
+
+    embedder = get_embedder("auto", config.model_dir)
+    store = Store(
+        db_path, embedder.name, embedder.dim,
+        readonly=False, vector_backend=config.vector_backend,
+    )
+    try:
+        report = apply(store, sources, write=True)
+    finally:
+        store.close()
+    missing = report.get("missing") or []
+    return {
+        "found": True,
+        **report,
+        "missing_count": len(missing),
+        "missing": missing[:20],
+    }

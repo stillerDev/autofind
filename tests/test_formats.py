@@ -6,8 +6,9 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
-from core.extract import extract_text
+from core.extract import EXTRACTORS, extract_text
 from core.ignore import IgnoreSet, parse
 from core.scanner import iter_entries
 
@@ -65,6 +66,65 @@ def make_rtf(path: Path, text: str) -> None:
 
 
 class ExtractorTests(unittest.TestCase):
+    def test_ofd_extracts_text_without_archive_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "normal.ofd"
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("OFD/document.xml", "<Page><TextCode>Первая страница</TextCode></Page>")
+            with mock.patch.object(zipfile.ZipFile, "read", side_effect=AssertionError("whole member read")):
+                text = extract_text(path, "ofd")
+            self.assertIn("Первая страница", text)
+
+    def test_ofd_large_compressed_xml_stays_within_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "large.ofd"
+            xml = "<Page><TextCode>" + ("слово " * 100_000) + "</TextCode></Page>"
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("OFD/large.xml", xml)
+            with mock.patch.object(zipfile.ZipFile, "read", side_effect=AssertionError("whole member read")):
+                text = extract_text(path, "ofd", max_bytes=1024)
+            self.assertEqual(text, "")
+
+    def test_ofd_limits_number_of_xml_members(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "many.ofd"
+            with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+                for index in range(4):
+                    archive.writestr(f"OFD/{index}.xml", f"<Page><TextCode>PAGE{index}</TextCode></Page>")
+            with mock.patch("core.extract.fb2._OFD_MAX_XML_FILES", 2):
+                text = extract_text(path, "ofd")
+            self.assertIn("PAGE0", text)
+            self.assertIn("PAGE1", text)
+            self.assertNotIn("PAGE2", text)
+
+    def test_budget_is_passed_to_new_format_parsers(self):
+        for kind in ("fb2", "mobi", "ofd", "wps", "pst"):
+            with self.subTest(kind=kind), mock.patch.dict(EXTRACTORS, {kind: mock.Mock(return_value="")}) as extractors:
+                extract_text("unused", kind, max_bytes=1234)
+                extractors[kind].assert_called_once_with("unused", 1234)
+
+    def test_bad_and_over_budget_ofd_do_not_stop_indexing_other_files(self):
+        from core.config import IndexConfig
+        from core.embed import HashingEmbedder
+        from core.indexer import run_index
+        from core.store import Store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "corpus"
+            root.mkdir()
+            (root / "broken.ofd").write_bytes(b"not a zip" + bytes(64))
+            with zipfile.ZipFile(root / "large.ofd", "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("OFD/page.xml", "<Page><TextCode>" + ("x" * 5000) + "</TextCode></Page>")
+            note = root / "note.txt"
+            note.write_text("This ordinary note remains indexable after bad OFD files.", encoding="utf-8")
+            embedder = HashingEmbedder()
+            store = Store(Path(tmp) / "index.db", embedder.name, embedder.dim)
+            try:
+                run_index([root], IndexConfig(home=Path(tmp) / "home", max_file_bytes=1024), store, embedder)
+                self.assertIsNotNone(store.get_file(str(note)))
+            finally:
+                store.close()
+
     def test_pptx_slides_in_order(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "deck.pptx"

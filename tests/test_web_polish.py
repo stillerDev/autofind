@@ -1,6 +1,7 @@
 """The audit leftovers a user can feel: sliders that do something, units that
 read correctly, an export Excel cannot turn into formulas, a progress bar that
-knows it failed. Each check pins a contract between app.js and style.css."""
+knows it failed. Each check pins a contract between the full classic-script
+page and style.css."""
 
 from __future__ import annotations
 
@@ -8,10 +9,12 @@ import re
 import unittest
 from pathlib import Path
 
+from tests.web_script_sources import local_page_script_source
+
 WEB = Path(__file__).resolve().parents[1] / "web"
-APP = (WEB / "app.js").read_text(encoding="utf-8")
-CSS = (WEB / "style.css").read_text(encoding="utf-8")
 HTML = (WEB / "index.html").read_text(encoding="utf-8")
+APP = local_page_script_source(WEB, HTML)
+CSS = (WEB / "style.css").read_text(encoding="utf-8")
 
 
 class LookSliderTests(unittest.TestCase):

@@ -9,8 +9,10 @@ const html = read("web/minimal.html");
 const minimal = read("web/minimal.js");
 const screens = read("web/minimal-screens.js");
 const app = read("web/app.js");
+const appSettings = read("web/app-settings.js");
 const config = read("core/config.py");
 const api = read("core/api.py");
+const indexingService = read("core/indexing_service.py");
 const idle = read("core/idle.py");
 const rust = read("shell-app/src/main.rs");
 
@@ -39,9 +41,10 @@ check("screens name the progress hide delay", /const PROGRESS_HIDE_MS\s*=/.test(
 
 const appNames = [
   "TOAST_MS", "SEARCH_DEBOUNCE_MS", "RESULT_PAGE_SIZE", "JOB_POLL_MS",
-  "DEFAULT_HUE", "HISTORY_LIMIT", "EXPORT_LIMIT", "RECENT_IMAGES_LIMIT", "HOVER_DELAY_MS",
+  "HISTORY_LIMIT", "EXPORT_LIMIT", "RECENT_IMAGES_LIMIT", "HOVER_DELAY_MS",
 ];
 for (const name of appNames) check(`app.js names ${name}`, new RegExp(`const ${name}\\s*=`).test(app));
+check("app-settings.js names DEFAULT_HUE", /const DEFAULT_HUE\s*=/.test(appSettings));
 
 check("app no longer inlines the result page size",
   !/limit=12/.test(app) && !/limit:\s*["']12["']/.test(app));
@@ -51,7 +54,7 @@ check("app no longer inlines the export ceiling", !/limit: "5000"/.test(app));
 
 check("config names the file size ceiling", /MAX_FILE_MB_CEILING\s*=/.test(config));
 check("config names the path limit", /MAX_PATH_CHARS\s*=/.test(config));
-check("api reuses the shared file cap", /MAX_FILE_BYTES/.test(api) && /MAX_FILE_BYTES\s*=/.test(config));
+check("api reuses the shared file cap", /MAX_FILE_BYTES/.test(indexingService) && /MAX_FILE_BYTES\s*=/.test(config));
 check("api names the checkpoint interval", /WAL_CHECKPOINT_INTERVAL_S\s*=/.test(api));
 check("idle names the away threshold", /IDLE_THRESHOLD_S\s*=/.test(idle));
 check("shell names the backend port", /const DEFAULT_PORT: u16 = 8765/.test(rust));

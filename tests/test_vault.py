@@ -235,5 +235,124 @@ class SealMigrationTests(unittest.TestCase):
             vault_mod.install(None)
 
 
+class SealServiceTests(unittest.TestCase):
+    def test_worker_updates_progress_and_closes_store(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        from core import vault_service
+
+        class FakeStore:
+            closed = False
+            action = None
+
+            def seal_index(self, progress):
+                self.action = "on"
+                progress(2, 7, "rewrite")
+
+            def unseal_index(self, progress):
+                self.action = "off"
+                progress(7, 7, "complete")
+
+            def close(self):
+                self.closed = True
+
+        class ImmediateThread:
+            def __init__(self, target, daemon, name):
+                self.target = target
+                self.daemon = daemon
+                self.name = name
+
+            def start(self):
+                self.target()
+
+        config = SimpleNamespace(
+            home=Path("vault-home"), model_dir=Path("models"), vector_backend="sqlite",
+        )
+        db_path = Path("index.db")
+        for action, expected_progress in (("on", (2, 7, "rewrite")),
+                                          ("off", (7, 7, "complete"))):
+            with self.subTest(action=action):
+                with vault_service.SEAL_LOCK:
+                    original = dict(vault_service.SEAL_STATE)
+                    vault_service.SEAL_STATE.update({
+                        "working": False, "action": None, "done": 0, "total": 0,
+                        "stage": "", "error": None,
+                    })
+                store = FakeStore()
+                cache_evict = Mock()
+                try:
+                    with (
+                        patch.object(vault_service, "threading", SimpleNamespace(Thread=ImmediateThread)),
+                        patch("core.vault.load"),
+                        patch("core.embed.get_embedder", return_value=SimpleNamespace(name="hash", dim=8)),
+                        patch("core.store.Store", return_value=store),
+                    ):
+                        report, status = vault_service.start_seal(action, db_path, config, cache_evict)
+                    self.assertEqual(status, 202)
+                    self.assertEqual(report, {"working": True, "action": action})
+                    self.assertEqual(store.action, action)
+                    self.assertTrue(store.closed)
+                    self.assertEqual(
+                        (vault_service.SEAL_STATE["done"], vault_service.SEAL_STATE["total"],
+                         vault_service.SEAL_STATE["stage"]),
+                        expected_progress,
+                    )
+                    self.assertFalse(vault_service.SEAL_STATE["working"])
+                    # Drop caches at entry and again after the rewritten index closes.
+                    self.assertEqual(cache_evict.call_count, 2)
+                    cache_evict.assert_called_with("seal")
+                finally:
+                    with vault_service.SEAL_LOCK:
+                        vault_service.SEAL_STATE.clear()
+                        vault_service.SEAL_STATE.update(original)
+
+    def test_worker_records_error_and_closes_store(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        from core import vault_service
+
+        class FakeStore:
+            closed = False
+
+            def seal_index(self, progress):
+                raise RuntimeError("seal failed")
+
+            def close(self):
+                self.closed = True
+
+        class ImmediateThread:
+            def __init__(self, target, daemon, name):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+        config = SimpleNamespace(
+            home=Path("vault-home"), model_dir=Path("models"), vector_backend="sqlite",
+        )
+        store = FakeStore()
+        with vault_service.SEAL_LOCK:
+            original = dict(vault_service.SEAL_STATE)
+            vault_service.SEAL_STATE["working"] = False
+        try:
+            with (
+                patch.object(vault_service, "threading", SimpleNamespace(Thread=ImmediateThread)),
+                patch("core.vault.load"),
+                patch("core.embed.get_embedder", return_value=SimpleNamespace(name="hash", dim=8)),
+                patch("core.store.Store", return_value=store),
+            ):
+                _, status = vault_service.start_seal("on", Path("index.db"), config, Mock())
+            self.assertEqual(status, 202)
+            self.assertTrue(store.closed)
+            self.assertEqual(vault_service.SEAL_STATE["error"], "seal failed")
+            self.assertFalse(vault_service.SEAL_STATE["working"])
+        finally:
+            with vault_service.SEAL_LOCK:
+                vault_service.SEAL_STATE.clear()
+                vault_service.SEAL_STATE.update(original)
+
+
 if __name__ == "__main__":
     unittest.main()

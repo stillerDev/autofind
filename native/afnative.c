@@ -22,6 +22,7 @@
 
 /* One shared default with core/config.py MAX_FILE_BYTES. */
 #define AF_DEFAULT_CAP (20 * 1024 * 1024)
+#define AF_INITIAL_READ (4 * 1024)
 
 #ifdef _WIN32
 /* Opt into extended-length paths: without \\?\ Windows caps paths at 260
@@ -197,7 +198,7 @@ static PyObject *af_read_text_digest(PyObject *self, PyObject *args) {
     FILE *f = _wfopen(path, L"rb");
     PyMem_Free((void*)path);
     if (!f) { PyErr_SetFromErrnoWithFilenameObjects(PyExc_OSError, PyTuple_GET_ITEM(args,0), NULL); return NULL; }
-    size_t first = (cap < (1 << 20)) ? (size_t)cap : (size_t)(1 << 20);
+    size_t first = (cap < AF_INITIAL_READ) ? (size_t)cap : AF_INITIAL_READ;
     unsigned char *buf = (unsigned char*)malloc(first ? first : 1);
     if (!buf) { fclose(f); return PyErr_NoMemory(); }
     int oom = 0;
@@ -246,7 +247,7 @@ static PyObject *af_read_text_digest_win32(PyObject *self, PyObject *args) {
         NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
     PyMem_Free((void*)path);
     if (h == INVALID_HANDLE_VALUE) { PyErr_SetFromWindowsErr(0); return NULL; }
-    size_t first = (cap < (1 << 20)) ? (size_t)cap : (size_t)(1 << 20);
+    size_t first = (cap < AF_INITIAL_READ) ? (size_t)cap : AF_INITIAL_READ;
     unsigned char *buf = (unsigned char*)malloc(first ? first : 1);
     if (!buf) { CloseHandle(h); return PyErr_NoMemory(); }
     DWORD got = 0;
