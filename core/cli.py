@@ -888,7 +888,7 @@ def _cmd_search(args, config: IndexConfig, db_path: Path) -> int:
         query, applied = expand_aliases(store, query)
         page = search_page(
             store, embedder, query, limit=args.limit, offset=args.offset, sort=args.sort,
-            parsed=understand(query), usage=store.usage_map(), applied=applied,
+            parsed=understand(query), load_usage=True, applied=applied,
         )
         elapsed_ms = (time.perf_counter() - started) * 1000
     finally:
@@ -1472,7 +1472,7 @@ def _results_markdown(store, embedder, query: str, limit: int) -> str:
     from .search import search_page
 
     page = search_page(store, embedder, query, limit=limit,
-                       parsed=understand(query), usage=store.usage_map())
+                       parsed=understand(query), load_usage=True)
     lines = [f"# AutoFind: {query}", ""]
     for hit in page.hits:
         lines.append(f"- **{hit.name}** — `{hit.path}` ({hit.kind}, {hit.size} B)")
@@ -1510,7 +1510,7 @@ def _top_hit(store, embedder, query: str):
     from .search import search_page
 
     page = search_page(store, embedder, query, limit=1,
-                       parsed=understand(query), usage=store.usage_map())
+                       parsed=understand(query), load_usage=True)
     return page.hits[0] if page.hits else None
 
 
@@ -2317,7 +2317,7 @@ def _cmd_export(args, config: IndexConfig, db_path: Path) -> int:
     store = Store(db_path, emb.name, emb.dim, readonly=True)
     try:
         page = search_page(store, emb, args.query, limit=args.limit,
-                          parsed=understand(args.query), usage=store.usage_map())
+                          parsed=understand(args.query), load_usage=True)
         tags = store.tags_for(hit.file_id for hit in page.hits)
     finally:
         store.close()

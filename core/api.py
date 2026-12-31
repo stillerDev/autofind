@@ -1739,7 +1739,7 @@ class Handler(BaseHTTPRequestHandler):
                     parsed.modified = Range(since_ts, None)
             page = search_page(
                 store, embedder, expanded, limit=page_limit, offset=offset, sort=sort,
-                parsed=parsed, usage=store.usage_map(), applied=applied,
+                parsed=parsed, load_usage=True, applied=applied,
                 doc_dates=docdate, fuzzy_fast=True,
             )
             tags = {} if comparison else store.tags_for(hit.file_id for hit in page.hits)

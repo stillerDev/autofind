@@ -3503,6 +3503,31 @@ class Store:
             return {}
         return {int(row["file_id"]): (int(row["opens"]), float(row["last_open"])) for row in rows}
 
+    def usage_for(self, ids: Iterable[int]) -> dict[int, tuple[int, float]]:
+        """Read only the personal-use rows needed to score/render candidates.
+
+        The primary-key lookup avoids decoding a long-lived profile's entire
+        opens history for a small page. Bounded batches support exhaustive
+        queries without exceeding SQLite's variable limit.
+        """
+        wanted = list(dict.fromkeys(int(file_id) for file_id in ids))
+        if not wanted:
+            return {}
+        out: dict[int, tuple[int, float]] = {}
+        try:
+            for start in range(0, len(wanted), 900):
+                batch = wanted[start:start + 900]
+                marks = ",".join("?" * len(batch))
+                rows = self.conn.execute(
+                    "SELECT file_id, opens, last_open FROM usage WHERE file_id IN (" + marks + ")",
+                    batch,
+                )
+                out.update((int(row["file_id"]), (int(row["opens"]), float(row["last_open"])))
+                           for row in rows)
+        except sqlite3.OperationalError:
+            return {}
+        return out
+
     # ------------------------------------------------------------- personal
 
     def pinned_ids(self) -> set[int]:

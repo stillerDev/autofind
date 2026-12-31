@@ -215,11 +215,9 @@ def _listing_hits_for_positions(store, index, positions, matched_total: int) -> 
     sizes = index.sizes
     mtimes = index.mtimes
     ids = index.ids
-    usage = store.usage_map()
     hits = []
     for position in positions:
         file_id = int(ids[position])
-        opens, last_open = usage.get(file_id, (0, 0.0))
         hits.append(Hit(
             file_id=file_id,
             path=index.path(position),
@@ -231,9 +229,10 @@ def _listing_hits_for_positions(store, index, positions, matched_total: int) -> 
             mtime=float(mtimes[position]),
             size=int(sizes[position]),
             channels=("filter",),
-            opens=int(opens),
-            last_open=float(last_open),
         ))
+    usage = store.usage_for(hit.file_id for hit in hits)
+    for hit in hits:
+        hit.opens, hit.last_open = usage.get(hit.file_id, (0, 0.0))
     image_hits = [hit for hit in hits if hit.is_image]
     if image_hits:
         meta = store.image_meta([hit.file_id for hit in image_hits])
@@ -931,6 +930,7 @@ def _rank(
     listing_keep: int | None = None,
     deferred_snippets: dict[int, int] | None = None,
     _disable_bounded_plan: bool = False,
+    load_usage: bool = False,
 ) -> tuple[list[Hit], dict[str, int]]:
     """Rank every matching file. Callers slice; `search_page` needs the total."""
     parsed = parsed or (query if isinstance(query, ParsedQuery) else understand(query))
@@ -1021,7 +1021,7 @@ def _rank(
             channels=channels, weights=weights, sort=sort, parsed=parsed,
             usage=usage, doc_dates=doc_dates, fuzzy_fast=fuzzy_fast,
             listing_keep=listing_keep, deferred_snippets=deferred_snippets,
-            _disable_bounded_plan=True,
+            _disable_bounded_plan=True, load_usage=load_usage,
         )
 
     def _lexical_channel():
@@ -1279,7 +1279,7 @@ def _rank(
     )
 
     now = time.time()
-    usage = usage if usage is not None else {}
+    usage = usage if usage is not None else (store.usage_for(fused) if load_usage else {})
     hits: list[Hit] = []
     snippet_terms = _snippet_terms(bm25_text or parsed.text)
     for file_id, score in fused.items():
@@ -1488,7 +1488,7 @@ def _supplement_exact_content(
             # row is legacy/malformed, discard the entire supplement, not a
             # misleading partial claim of completeness.
             pins = store.pinned_ids()
-            use = usage if usage is not None else store.usage_map()
+            use = usage if usage is not None else store.usage_for(missing)
             terms = _snippet_terms(parsed.content_text)
             ids = list(missing)
             for start in range(0, len(ids), 200):
@@ -1553,6 +1553,7 @@ def search_page(
     applied: list | None = None,
     doc_dates: bool = False,
     fuzzy_fast: bool | None = None,
+    load_usage: bool = False,
 ) -> SearchPage:
     """One query, with the counts and chips the UI needs to explain itself.
 
@@ -1576,7 +1577,7 @@ def search_page(
     deferred_snippets: dict[int, int] = {}
     hits, facets = _rank(
         store, embedder, parsed, sort=resolved, parsed=parsed, usage=usage,
-        doc_dates=doc_dates, fuzzy_fast=fuzzy_fast,
+        doc_dates=doc_dates, fuzzy_fast=fuzzy_fast, load_usage=load_usage,
         deferred_snippets=deferred_snippets,
         listing_keep=(
             # A fixed grouped prefix can collapse completely to one hit;

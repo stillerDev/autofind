@@ -1086,7 +1086,7 @@ class McpServer:
         query, applied = expand_aliases(store, query)
         page = search_page(
             store, embedder, query, limit=size, offset=offset, sort=sort,
-            parsed=understand(query), usage=store.usage_map(), applied=applied,
+            parsed=understand(query), load_usage=True, applied=applied,
         )
         next_offset = page.next_offset
         short = bool(arguments.get("short_paths"))
@@ -1166,7 +1166,7 @@ class McpServer:
         parsed = understand(query)
         page = search_page(
             store, embedder, query, limit=3, parsed=parsed,
-            usage=store.usage_map(), applied=applied,
+            load_usage=True, applied=applied,
         )
         if not page.hits:
             self._seen_ids.update(fresh)
