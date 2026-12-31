@@ -199,19 +199,32 @@ class SearchPage:
 
 
 class _ListingHits(list[Hit]):
-    """Filter-only hits that may hold a page-sized prefix plus exact total."""
+    """Filter-only hits with grouping anchors, visible range and exact total."""
 
-    def __init__(self, hits=(), matched_total: int | None = None):
+    def __init__(self, hits=(), matched_total: int | None = None, skipped: int = 0):
         super().__init__(hits)
         self.matched_total = len(self) if matched_total is None else matched_total
+        self.skipped = skipped
 
 
 class _BoundedRankHits(list[Hit]):
     """The full bounded candidate universe is safe to group consistently."""
 
 
-def _listing_hits_for_positions(store, index, positions, matched_total: int) -> _ListingHits:
-    """Materialize the requested prefix of a preordered filter result."""
+def _listing_hits_for_positions(
+    store, index, positions, matched_total: int, skip: tuple[int, int] | None = None,
+) -> _ListingHits:
+    """Materialize the preordered grouping anchors and potentially visible rows."""
+    skipped = 0
+    if skip is not None:
+        head, offset = skip
+        stop = min(offset, len(positions))
+        if stop > head:
+            # Only the fixed grouping head can collapse. Every omitted raw
+            # row is before offset even before collapsing, hence cannot be
+            # visible. Keep enough tail for the worst possible collapse.
+            skipped = stop - head
+            positions = [*positions[:head], *positions[stop:]]
     sizes = index.sizes
     mtimes = index.mtimes
     ids = index.ids
@@ -243,7 +256,7 @@ def _listing_hits_for_positions(store, index, positions, matched_total: int) -> 
     pins = store.pinned_ids()
     for hit in hits:
         hit.pinned = hit.file_id in pins
-    return _ListingHits(hits, matched_total)
+    return _ListingHits(hits, matched_total, skipped)
 
 
 def phrase_words_in_order(haystack: str, phrase: str) -> bool:
@@ -537,6 +550,7 @@ def _listing(
     sort: str,
     since: float | None = None,
     keep: int | None = None,
+    skip: tuple[int, int] | None = None,
 ) -> tuple[list[Hit], dict[str, int]]:
     """Filter-only queries: `type:image`, `modified:<7d`, `mode:exhaustive`.
 
@@ -605,7 +619,7 @@ def _listing(
             positions = np.frombuffer(index.newest_order, dtype=np.uint32)[start:end]
             selected = positions[:max(0, keep)].tolist()
             return _listing_hits_for_positions(
-                store, index, selected, len(positions)
+                store, index, selected, len(positions), skip
             ), _index_facets(index, positions)
 
         matched = np.ones(len(index), dtype=bool)
@@ -683,7 +697,7 @@ def _listing(
             selected = ordered[matched[ordered]][:max(0, keep)].tolist()
         if selected is not None:
             return _listing_hits_for_positions(
-                store, index, selected, len(matched_positions)
+                store, index, selected, len(matched_positions), skip
             ), facets
 
     # `sort:name` with no other filter has a stable precomputed order. A page
@@ -693,14 +707,14 @@ def _listing(
         order = index.name_order if sort == "name" else index.newest_order
         listing_positions: Sequence[int] = order[:max(0, keep)]
         return _listing_hits_for_positions(
-            store, index, listing_positions, len(index)
+            store, index, listing_positions, len(index), skip
         ), _index_facets(index)
 
     if sort in ("oldest", "largest") and keep is not None and parsed.is_empty and since is None:
         selected = _listing_numeric_prefix(index, np.arange(len(index)), sort, keep)
         if selected is not None:
             return _listing_hits_for_positions(
-                store, index, selected, len(index)
+                store, index, selected, len(index), skip
             ), _index_facets(index)
 
     path_scope = None if scope_positions is None else set(index.ids[scope_positions].tolist())
@@ -928,6 +942,7 @@ def _rank(
     doc_dates: bool = False,
     fuzzy_fast: bool | None = None,
     listing_keep: int | None = None,
+    listing_skip: tuple[int, int] | None = None,
     deferred_snippets: dict[int, int] | None = None,
     _disable_bounded_plan: bool = False,
     load_usage: bool = False,
@@ -954,7 +969,7 @@ def _rank(
     if not parsed.text and not parsed.regexes and not parsed.symbols and not parsed.content_text:
         return _listing(
             store, parsed, _resolve_sort(sort, parsed, listing=True), since,
-            keep=listing_keep,
+            keep=listing_keep, skip=listing_skip,
         )
 
     # mode:exhaustive asks for every matching file, including free text. It
@@ -1020,7 +1035,7 @@ def _rank(
             store, embedder, parsed, candidates=candidates, k=k, since=since,
             channels=channels, weights=weights, sort=sort, parsed=parsed,
             usage=usage, doc_dates=doc_dates, fuzzy_fast=fuzzy_fast,
-            listing_keep=listing_keep, deferred_snippets=deferred_snippets,
+            listing_keep=listing_keep, listing_skip=listing_skip, deferred_snippets=deferred_snippets,
             _disable_bounded_plan=True, load_usage=load_usage,
         )
 
@@ -1601,10 +1616,14 @@ def search_page(
             # keep enough raw tail for every requested grouped page.
             GROUP_WINDOW + offset + limit if group else offset + limit
         ) if listing and resolved in ("name", "newest", "oldest", "largest") else None,
+        listing_skip=(GROUP_WINDOW if group else 0, offset),
     )
     bounded_universe = isinstance(hits, _BoundedRankHits)
     hits, facets = _supplement_exact_content(store, parsed, hits, facets, resolved, usage, doc_dates=doc_dates)
     total = getattr(hits, "matched_total", len(hits))
+    # The skipped raw rows are never grouping anchors and never visible.
+    # Metadata and next_offset still use the original public offset/total.
+    page_offset = offset - getattr(hits, "skipped", 0)
 
     collapsed = 0
     if group and hits:
@@ -1635,7 +1654,7 @@ def search_page(
         hits.extend(tail)
         total -= collapsed
 
-    visible = hits[offset:offset + limit]
+    visible = hits[page_offset:page_offset + limit]
     if deferred_snippets:
         text = " ".join(part for part in (parsed.text, parsed.content_text) if part)
         _fill_snippets(store, visible, deferred_snippets, _snippet_terms(text))

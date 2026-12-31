@@ -1,6 +1,9 @@
 """Regression: grouping cannot move rows between paginated pages."""
 
-from core import nameindex
+from dataclasses import asdict
+from unittest.mock import patch
+
+from core import nameindex, search
 from core.embed import HashingEmbedder
 from core.search import search_page
 from core.store import Store
@@ -84,4 +87,59 @@ def test_small_grouped_listing_keeps_version_groups(tmp_path):
         assert first.collapsed == second.collapsed == 2
         assert first.hits[0].group_size == 3
         assert second.hits[0].name == "unique.txt"
+    nameindex.NAME_CACHE.clear()
+
+def test_deep_targeted_materialization_keeps_groups_and_metadata(tmp_path):
+    e = HashingEmbedder()
+    db = tmp_path / "index.db"
+    with Store(db, e.name, e.dim, ram_bm25=False) as w:
+        for i in range(2200):
+            if i < 700:
+                path = tmp_path / f"a-report_v{i:03d}.txt"
+                kind = "text"
+                digest = f"v{i}"
+            elif i < 1100:
+                path = tmp_path / f"copy{i:04d}" / "b-copy.txt"
+                kind = "text"
+                digest = "same"
+            else:
+                kind = "image" if i % 3 == 0 else "text"
+                path = tmp_path / f"z-unique{i:04d}.{'png' if kind == 'image' else 'txt'}"
+                digest = f"u{i}"
+            fid = w.upsert_file(str(path), 100 + i % 11, i % 31, digest, kind)
+            if i % 11 == 0:
+                w.set_pin(fid, True)
+            if kind == "image":
+                w.upsert_image(str(path), fid, digest, 800 + i % 7, 600 + i % 3,
+                               100 + i % 11, i % 31, None, None, None, None, phash=i)
+        w.conn.execute("INSERT INTO usage(file_id,opens,last_open) SELECT id, id%99, 12345 FROM files")
+        w.commit()
+    with Store(db, e.name, e.dim, readonly=True, ram_bm25=False) as r:
+        materialize = search._listing_hits_for_positions
+
+        def reference(store, index, positions, total, skip=None):
+            return materialize(store, index, positions, total, None)
+
+        usage = r.usage_for
+
+        for sort in ("name", "newest", "oldest", "largest"):
+            for group in (True, False):
+                for offset in (0, 511, 512, 513, 900, 1700, 3000):
+                    for query in ("", "type:text", "type:image", "size:>105b"):
+                        kwargs = {"group": group, "offset": offset, "limit": 17, "sort": sort}
+                        with patch.object(search, "_listing_hits_for_positions", reference):
+                            expected = search.search_page(r, e, query, **kwargs)
+                        counts = []
+
+                        def count_ids(ids, counts=counts):
+                            ids = list(ids)
+                            counts.append(len(ids))
+                            return usage(ids)
+
+                        with patch.object(r, "usage_for", count_ids):
+                            actual = search.search_page(r, e, query, **kwargs)
+                        assert asdict(actual) == asdict(expected), (query, sort, group, offset)
+                        assert actual.next_offset == expected.next_offset
+                        if offset >= 513 and counts:
+                            assert counts[0] <= (2 * search.GROUP_WINDOW + 17 if group else 17)
     nameindex.NAME_CACHE.clear()

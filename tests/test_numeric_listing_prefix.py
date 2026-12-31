@@ -54,7 +54,7 @@ def test_numeric_listing_legacy_page_parity(tmp_path, sort):
     with Store(db, e.name, e.dim, readonly=True, ram_bm25=False) as r:
         listing = search._listing
 
-        def reference(store, parsed, sort, since=None, keep=None):
+        def reference(store, parsed, sort, since=None, keep=None, skip=None):
             return listing(store, parsed, sort, since, keep=None)
 
         for q in ("", "type:text", "size:>50b type:text", "-name:report",
