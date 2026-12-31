@@ -2062,6 +2062,9 @@ class Store:
         report. Exact copies are byte-identical, so the digest settles it, and
         the name and size keep unrelated images with a digest collision out.
         """
+        if (os.environ.get("AUTOFIND_BOUNDED_DUPLICATE_IMAGES", "0") == "1"
+                and limit >= 0 and per_group >= 0):
+            return self._duplicate_images_bounded(limit, per_group)
         rows = self.conn.execute(
             "SELECT id AS file_id, path, size, mtime, sha256 FROM files "
             "WHERE kind = 'image' ORDER BY id"
@@ -2089,6 +2092,67 @@ class Store:
             }
             for items in duplicates[:limit]
         ]
+
+    def _duplicate_images_bounded(self, limit: int, per_group: int) -> list[dict]:
+        if not limit:
+            return []
+        # SQLite groups lightweight keys before Python builds any item dicts.
+        # Python functions preserve the exact casefold and legacy SHA spelling
+        # used by the original implementation, including mixed BLOB/text rows.
+        self.conn.create_function("af_dup_image_name", 1, lambda path: basename(str(path)).casefold(),
+                                  deterministic=True)
+        self.conn.create_function("af_dup_image_sha", 1, str, deterministic=True)
+        self.conn.create_function("af_dup_image_size", 1, int, deterministic=True)
+        snapshot = not self.conn.in_transaction
+        if snapshot:
+            self.conn.execute("BEGIN")
+        try:
+            keys = self.conn.execute(
+                "SELECT af_dup_image_name(path),af_dup_image_size(size),af_dup_image_sha(sha256),"
+                "COUNT(*),MIN(id) FROM files WHERE kind='image' GROUP BY 1,2,3 HAVING COUNT(*)>1 "
+                "ORDER BY 4 DESC,1,5 LIMIT ?", (limit,),
+            ).fetchall()
+            wanted: dict[tuple[str, int, str], dict] = {
+                (name, size, digest): {"name": None, "kind": "image", "items": [], "keep": None}
+                for name, size, digest, _, _ in keys
+            }
+            best: dict[tuple[str, int, str], dict] = {}
+            if not wanted:
+                return []
+            # Skip unique digest/size pairs in SQLite before constructing any
+            # path strings in Python. Wide custom limits still fall back to a
+            # bounded streaming scan instead of exceeding SQL parameters.
+            pairs = {(size, digest) for _, size, digest in wanted}
+            sql = "SELECT id AS file_id,path,size,mtime,sha256 FROM files WHERE kind='image'"
+            params: tuple = ()
+            if len(pairs) <= 400:
+                sql += (" AND (af_dup_image_size(size),af_dup_image_sha(sha256)) IN (VALUES "
+                        + ",".join("(?,?)" for _ in pairs) + ")")
+                params = tuple(value for pair in pairs for value in pair)
+            cursor = self.conn.execute(sql + " ORDER BY id", params)
+            try:
+                for row in cursor:
+                    path = str(row["path"])
+                    key = (basename(path).casefold(), int(row["size"]), str(row["sha256"]))
+                    group = wanted.get(key)
+                    if group is None:
+                        continue
+                    item = {"file_id": int(row["file_id"]), "path": path,
+                            "size": int(row["size"] or 0), "mtime": float(row["mtime"] or 0.0)}
+                    if group["name"] is None:
+                        group["name"] = basename(path)
+                    if len(group["items"]) < per_group:
+                        group["items"].append(item)
+                    previous = best.get(key)
+                    best[key] = item if previous is None else _best_copy((previous, item))
+            finally:
+                cursor.close()
+            for key, group in wanted.items():
+                group["keep"] = best[key]["file_id"]
+            return list(wanted.values())
+        finally:
+            if snapshot:
+                self.conn.rollback()
 
     @contextmanager
     def _duplicate_document_rows(self, scan_limit: int) -> Iterator[tuple[int, Iterable[sqlite3.Row]]]:
