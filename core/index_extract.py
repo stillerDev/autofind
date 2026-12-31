@@ -5,11 +5,13 @@ from __future__ import annotations
 import hashlib
 import os
 import time
+from collections.abc import Iterable
 from typing import Any
 
 import numpy as np
 
 from . import filevec, lifespan
+from .chunker import chunk_spans, normalize
 from .config import IndexConfig
 from .embed.hashing import HashingEmbedder
 from .extract import PLAIN_KINDS, extract_text
@@ -153,11 +155,20 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
     mark = time.perf_counter()
     # chunk_spans() normalises internally; slice the same normalised copy so
     # CRLF/leading space cannot shift a span away from its text.
-    content = chunk_text(text, config.chunk_chars, config.chunk_overlap)
-    norm, spans, chunks = content.text, content.spans, content.chunks
+    passages: Iterable[str]
+    # The built-in hashing encoder consumes one string at a time. Avoid a
+    # second document-sized list of overlapping chunk strings for large files;
+    # custom/semantic encoders and small files keep their existing list input.
+    if type(encoder) is HashingEmbedder and len(text) >= 65536:
+        norm = normalize(text)
+        spans = chunk_spans(norm, config.chunk_chars, config.chunk_overlap)
+        passages = (norm[start:end] for start, end in spans)
+    else:
+        content = chunk_text(text, config.chunk_chars, config.chunk_overlap)
+        norm, spans, passages = content.text, content.spans, content.chunks
     timing["chunk"] = time.perf_counter() - mark
     mark = time.perf_counter()
-    vectors = encoder.encode_passages(chunks)
+    vectors = encoder.encode_passages(passages)
     timing["embed"] = time.perf_counter() - mark
     mark = time.perf_counter()
     # Compressing the text and hashing it is CPU work the worker can do while
