@@ -243,14 +243,31 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
 def _extract_image_job(entry, config: IndexConfig) -> dict:
     """Worker side of a screenshot: decode, OCR, thumbnail, hash, embed."""
     timing: dict[str, float] = {}
+    digest = None
+    early_twin = None
+    hinted = getattr(entry, "indexed_digest", None)
+    if isinstance(hinted, bytes) and len(hinted) == 32:
+        mark = time.perf_counter()
+        digest = sha256_file(entry.path)
+        timing["sha"] = time.perf_counter() - mark
+        if digest == hinted:
+            mark = time.perf_counter()
+            early_twin = _worker_twin_image(config.db_path, digest, 0, exact_only=True)
+            timing["twin"] = time.perf_counter() - mark
+            # Only the actual image row at this path qualifies, not a
+            # name-only duplicate. The writer validates its digest and image
+            # payload again under the write lock before refreshing metadata.
+            if early_twin == entry.path:
+                return {"status": "same-content", "digest": digest, "timing": timing}
     mark = time.perf_counter()
     image = load_image(entry.path)
     if image is None:
-        return {"status": "undecodable", "digest": sha256_file(entry.path)}
+        return {"status": "undecodable", "digest": digest if digest is not None else sha256_file(entry.path)}
     timing["decode"] = time.perf_counter() - mark
-    mark = time.perf_counter()
-    digest = sha256_file(entry.path)
-    timing["sha"] = time.perf_counter() - mark
+    if digest is None:
+        mark = time.perf_counter()
+        digest = sha256_file(entry.path)
+        timing["sha"] = time.perf_counter() - mark
     phash = dhash(image)
 
     # Same bytes or same exact pixels already indexed? OCR costs a real
@@ -263,8 +280,9 @@ def _extract_image_job(entry, config: IndexConfig) -> dict:
     # The worker config is the argument passed into this job; _WORKER_CONFIG is
     # only initialised inside worker processes, so reading it here gave the
     # main process (sequential/retry path) a None db_path and always "no twin".
-    twin_match = _worker_twin_image(config.db_path, digest, phash, include_exact=True)
-    timing["twin"] = time.perf_counter() - mark
+    twin_match = ((early_twin, True) if early_twin is not None else
+                  _worker_twin_image(config.db_path, digest, phash, include_exact=True))
+    timing["twin"] = timing.get("twin", 0.0) + time.perf_counter() - mark
     if twin_match is not None:
         twin, exact_match = twin_match
         if twin == entry.path:

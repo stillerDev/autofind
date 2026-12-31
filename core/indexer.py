@@ -226,7 +226,7 @@ def run_index(
                     # would trigger work; avoid opening that file at all.
                     if entry.kind == DEFERRED_TEXT_OR_OTHER:
                         entry.kind = kind_for(entry.path)
-                    if not was_new and entry.kind != "image":
+                    if not was_new and (entry.kind != "image" or os.environ.get("AUTOFIND_IMAGE_DIGEST_HINT") == "1"):
                         entry.indexed_digest = existing["sha256"]
                 except Exception as exc:
                     stats.failed += 1
