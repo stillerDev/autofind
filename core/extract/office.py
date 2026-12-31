@@ -17,6 +17,7 @@ and never surfaces as an error.
 from __future__ import annotations
 
 import codecs
+import os
 import re
 import zipfile
 from pathlib import Path
@@ -59,6 +60,7 @@ MAX_XML_EVENTS = 2_000_000
 # by cells we still have room to keep, so holding more is pure memory risk.
 MAX_SHARED_STRINGS = 20_000
 MAX_SHARED_STRING_BYTES = 8 * 1024 * 1024
+_DETACH_XLSX_MIN_BYTES = 4 * 1024 * 1024
 
 
 class BudgetExhausted(Exception):
@@ -168,18 +170,41 @@ def declares_doctype(archive: zipfile.ZipFile, name: str) -> bool:
     return _DOCTYPE in head or _ENTITY in head
 
 
-def xml_events(archive: zipfile.ZipFile, name: str, budget: Budget, events=("end",)):
+def xml_events(archive: zipfile.ZipFile, name: str, budget: Budget, events=("end",),
+               detach_cleared: str | None = None):
     """(event, element) pairs from one member, under the input window and the
     per-archive event budget. The generator raises `BudgetExhausted` past the
     event cap; a truncated stream ends in `ET.ParseError`, which callers catch
     the same way."""
     with archive.open(name) as raw:
         reader = _NoDoctype(_BoundedReader(raw, budget, MAX_XML_INPUT_BYTES))
-        for event, elem in ET.iterparse(reader, events=events):
+        detach = (detach_cleared is not None and events == ("end",)
+                  and os.environ.get("AUTOFIND_DETACH_XLSX_XML", "0") == "1"
+                  and archive.getinfo(name).file_size >= _DETACH_XLSX_MIN_BYTES)
+        if not detach:
+            for event, elem in ET.iterparse(reader, events=events):
+                budget.events += 1
+                if budget.events > MAX_XML_EVENTS:
+                    raise BudgetExhausted("xml event budget exhausted")
+                yield event, elem
+            return
+        stack: list[ET.Element] = []
+        for event, elem in ET.iterparse(reader, events=("start", "end")):
+            if event == "start":
+                stack.append(elem)
+                continue  # Preserve the original end-event budget.
             budget.events += 1
             if budget.events > MAX_XML_EVENTS:
                 raise BudgetExhausted("xml event budget exhausted")
             yield event, elem
+            stack.pop()
+            # Callers already consumed and cleared these XLSX nodes. Leaving
+            # their empty shells attached to a large shared-string table still
+            # costs a Python object per entry. Never detach unconsumed values
+            # or descendants needed when a complete row/string is decoded.
+            if (stack and elem.tag == detach_cleared and not len(elem)
+                    and not elem.attrib and elem.text is None and elem.tail is None):
+                stack[-1].remove(elem)
 
 
 # Keep the exception tuple in one place: a dead member must cost a slide or a
@@ -224,9 +249,15 @@ def extract_xlsx(path: str | Path) -> str:
             # The table cells we keep are capped, so capping the string table
             # to match is safe: past the caps the cells read empty anyway.
             kept_bytes = 0
+            skip_full_table = os.environ.get("AUTOFIND_DETACH_XLSX_XML", "0") == "1"
             try:
-                for _, item in xml_events(archive, "xl/sharedStrings.xml", budget):
+                for _, item in xml_events(archive, "xl/sharedStrings.xml", budget, detach_cleared=S_SI):
                     if item.tag != S_SI:
+                        continue
+                    if skip_full_table and len(shared) >= MAX_SHARED_STRINGS:
+                        # Keep parsing/counting every event and byte, but the
+                        # count cap cannot admit any subsequent string.
+                        item.clear()
                         continue
                     text = "".join(node.text or "" for node in item.iter(S_T))
                     if (
@@ -249,7 +280,7 @@ def extract_xlsx(path: str | Path) -> str:
             # sheet that follows it in the workbook.
             rows_on_sheet = 0
             try:
-                for _, row in xml_events(archive, name, budget):
+                for _, row in xml_events(archive, name, budget, detach_cleared=S_ROW):
                     if row.tag != S_ROW:
                         continue
                     if rows_on_sheet >= MAX_SHEET_ROWS:
