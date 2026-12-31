@@ -48,6 +48,8 @@ RUN_RE = re.compile(r"\w+", re.UNICODE)
 K1 = 1.2
 B = 0.75
 MAX_PREFIX_TERMS = 200  # safety cap on a prefix expansion
+SCORE_TILE = 32768
+SCORE_TILE_MIN = 250000
 
 # Bumped whenever the tokenizer or the CSR layout changes: the fingerprint
 # includes it, so an old sidecar rebuilds instead of serving postings that
@@ -373,6 +375,8 @@ class InRamBM25:
             scores += token_best
         if not matched_any:
             return []
+        if os.environ.get("AUTOFIND_BOUNDED_BM25_SCORE", "0") == "1":
+            del token_best
         # A compound the caller typed is a requirement, not a hint. Typing
         # `zoom_camera_1_to_1` asks for that identifier; without this the page
         # filled with files that merely say "zoom" and "camera" (a rig widget
@@ -419,6 +423,18 @@ class InRamBM25:
         if not df:
             return
         idf = math.log((len(self.ids) - df + 0.5) / (df + 0.5) + 1.0)
+        if df >= SCORE_TILE_MIN and os.environ.get("AUTOFIND_BOUNDED_BM25_SCORE", "0") == "1":
+            # The global IDF and average document length are unchanged. Each
+            # posting is unique within a term, so independent slices preserve
+            # every element's arithmetic and the final top-k tie policy.
+            for lo in range(0, df, SCORE_TILE):
+                hi = min(lo + SCORE_TILE, df)
+                self._score_postings(positions[lo:hi], tfs[lo:hi], idf, scores)
+        else:
+            self._score_postings(positions, tfs, idf, scores)
+
+    def _score_postings(self, positions: np.ndarray, tfs: np.ndarray,
+                        idf: float, scores: np.ndarray) -> None:
         dl = self.doc_len[positions]
         contribution = idf * (tfs * (K1 + 1.0)) / (
             tfs + K1 * (1.0 - B + B * dl / self.avgdl)
