@@ -321,7 +321,9 @@ def _best_copy(items: Sequence[dict], prefer_size: bool = False) -> dict:
     return min(items, key=rank)
 
 
-@lru_cache(maxsize=1 << 18)
+# Opt-in 64k keeps medium document vocabularies warm while bounding
+# retained Python objects after a high-cardinality duplicate scan.
+@lru_cache(maxsize=(1 << 16) if os.environ.get("AUTOFIND_BOUNDED_SIMHASH_CACHE") == "1" else (1 << 18))
 def _word_hash(word: str) -> int:
     """Stable 64-bit hash of one word, shared by every shingle that contains it."""
     return int.from_bytes(
