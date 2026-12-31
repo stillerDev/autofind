@@ -226,12 +226,6 @@ async function reindexFolder() {
 
 const SIZE_UNITS = { b: 1, kb: 1024, mb: 1048576, gb: 1073741824 };
 
-function quoteFilterValue(value) {
-  // The query grammar recognizes \" and \\ inside quoted values. In
-  // particular a trailing Windows directory separator must not eat the quote.
-  return '"' + String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
-}
-
 let builderOwnedTokens = [];
 
 function builtFilterTokens() {
@@ -356,11 +350,12 @@ function setSince(value) {
 /* ---------------------------------------------------------------- suggest */
 
 let suggestIndex = -1;
+let suggestKey = null;
 
-function suggestItems(text) {
+function suggestItems(text, caret) {
   // Token completions win over saved queries: a half-typed `ext:` is an
   // unfinished filter, not the beginning of a remembered search.
-  const tokens = tokenCompletions(text);
+  const tokens = tokenCompletions(text, caret);
   if (tokens.length) return tokens.slice(0, 8);
   const needle = text.trim().toLowerCase();
   const saved = ((state.personal && state.personal.saved) || [])
@@ -382,37 +377,54 @@ function suggestItems(text) {
 function applySuggestion(item) {
   if (!item) return;
   const input = $("q");
+  let caret = null;
   if (item.start != null && item.end != null) {
     const value = input.value;
     input.value = value.slice(0, item.start) + item.value + value.slice(item.end);
+    caret = item.start + item.value.length;
   } else {
     input.value = item.value;
   }
   closeSuggest();
   runSearch();
   input.focus();
+  if (caret !== null) input.setSelectionRange?.(caret, caret);
 }
 
-function paintSuggest() {
+function currentSuggestionItems() {
+  const input = $("q");
+  const caret = input.selectionStart ?? input.value.length;
+  const key = JSON.stringify([input.value, caret]);
+  if (key !== suggestKey) {
+    suggestIndex = -1;
+    suggestKey = key;
+  }
+  return suggestItems(input.value, caret);
+}
+
+function paintSuggest(items = currentSuggestionItems()) {
   const box = $("suggest");
-  const items = suggestItems($("q").value);
   box._items = items;
   if (!items.length) { box.hidden = true; suggestIndex = -1; return; }
-  box.innerHTML = items.map((item, index) => `
-    <button type="button" class="suggestion${index === suggestIndex ? " sel" : ""}" data-suggest="${index}">
-      <span>${esc(item.value)}</span><span class="s-kind">${esc(item.kind)}</span>
-    </button>`).join("");
+  if (suggestIndex >= items.length) suggestIndex = -1;
+  box.innerHTML = items.map((item, index) =>
+    '<button type="button" class="suggestion' + (index === suggestIndex ? " sel" : "") + '" data-suggest="' + index + '">'
+      + '<span>' + esc(item.value) + '</span><span class="s-kind">' + esc(item.kind) + '</span></button>').join("");
   box.hidden = false;
 }
 
 function moveSuggest(delta) {
-  const items = suggestItems($("q").value);
-  if (!items.length) return;
-  suggestIndex = (suggestIndex + delta + items.length) % items.length;
-  paintSuggest();
+  const items = currentSuggestionItems();
+  if (!items.length) return false;
+  suggestIndex = suggestIndex < 0
+    ? (delta < 0 ? items.length - 1 : 0)
+    : (suggestIndex + delta + items.length) % items.length;
+  paintSuggest(items);
+  return true;
 }
 
 function closeSuggest() {
   $("suggest").hidden = true;
   suggestIndex = -1;
+  suggestKey = null;
 }

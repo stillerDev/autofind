@@ -197,6 +197,12 @@ function escapeRe(text) {
 
 const FILTER_TOKEN_RE = /^((?:type|ext|in|path|name|content|modified|size|re|tag|collection|sym|from|subject|lang):)(.+)$/s;
 
+function quoteFilterValue(value) {
+  // The query grammar recognizes \" and \\ inside quoted values. In
+  // particular a trailing Windows directory separator must not eat the quote.
+  return '"' + String(value).replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+}
+
 function querySegments(raw) {
   const tokens = [];
   let i = 0;
@@ -271,27 +277,32 @@ function tokenValues(kind) {
 
 /* Given the whole input value, return completion rows for the word under the
    caret. Both `type:` (values) and a half-typed `ty` (key names) are covered. */
-function tokenCompletions(value) {
+function tokenCompletions(value, caret = null) {
   const text = String(value || "");
-  const found = /(?:^|\s)(\S*)$/.exec(text);
-  if (!found) return [];
-  const word = found[1];
-  if (!word) return [];
-  const start = found.index + (/^\s/.test(found[0]) ? 1 : 0);
-  const end = start + word.length;
+  const cursor = caret == null ? text.length : Math.max(0, Math.min(caret, text.length));
+  const segment = querySegments(text).find((token) => token.start < cursor && cursor <= token.end);
+  if (!segment) return [];
+  const { start, end } = segment;
+  const word = text.slice(start, cursor);
   const keyMatch = word.match(/^([a-z]+):([\s\S]*)$/i);
   const wrap = (insert) => ({ value: insert, label: insert, kind: ui("token.hint"), start, end });
   if (keyMatch) {
     const kind = keyMatch[1].toLowerCase();
     if (!TOKEN_KINDS.includes(kind)) return [];
-    const tail = keyMatch[2].toLowerCase();
+    let tail = keyMatch[2];
+    if (tail.startsWith('"')) {
+      tail = tail.slice(1);
+      if (tail.endsWith('"')) tail = tail.slice(0, -1);
+      tail = tail.replace(/\\(["\\])/g, "$1");
+    }
+    const quoted = ["in", "path", "tag", "collection"].includes(kind);
     return tokenValues(kind)
-      .filter((item) => String(item).toLowerCase().startsWith(tail))
-      .map((item) => wrap(`${kind}:${item}`));
+      .filter((item) => String(item).toLowerCase().startsWith(tail.toLowerCase()))
+      .map((item) => wrap(kind + ":" + (quoted ? quoteFilterValue(item) : item)));
   }
   return TOKEN_KINDS
     .filter((kind) => kind.startsWith(word.toLowerCase()))
-    .map((kind) => wrap(`${kind}:`));
+    .map((kind) => wrap(kind + ":"));
 }
 
 const MONTH_NUMBERS = {
@@ -1419,11 +1430,11 @@ function wire() {
   q.addEventListener("focus", () => { if (q.value && !state.compareActive) paintSuggest(); });
   q.addEventListener("keydown", (event) => {
     if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
-    if (event.key === "ArrowDown") { event.preventDefault(); moveSuggest(1); }
-    else if (event.key === "ArrowUp") { event.preventDefault(); moveSuggest(-1); }
+    if (event.key === "ArrowDown") { if (!state.compareActive && moveSuggest(1)) event.preventDefault(); }
+    else if (event.key === "ArrowUp") { if (!state.compareActive && moveSuggest(-1)) event.preventDefault(); }
     else if (event.key === "Enter") {
-      const items = state.compareActive ? [] : suggestItems(q.value);
-      if (suggestIndex >= 0 && items[suggestIndex]) {
+      const items = state.compareActive ? [] : currentSuggestionItems();
+      if (!$("suggest").hidden && suggestIndex >= 0 && items[suggestIndex]) {
         event.preventDefault();
         applySuggestion(items[suggestIndex]);
         return;
@@ -1434,7 +1445,13 @@ function wire() {
       closeSuggest();
     }
   });
-  q.addEventListener("blur", () => setTimeout(closeSuggest, 160));
+  q.addEventListener("click", () => { if (!state.compareActive) paintSuggest(); });
+  q.addEventListener("keyup", (event) => {
+    if (!state.compareActive && ["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) paintSuggest();
+  });
+  q.addEventListener("blur", () => setTimeout(() => {
+    if (document.activeElement !== q) closeSuggest();
+  }, 160));
   $("suggest").addEventListener("mousedown", (event) => {
     const button = event.target.closest("[data-suggest]");
     if (!button) return;
