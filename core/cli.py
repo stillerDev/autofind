@@ -1833,8 +1833,20 @@ def _cmd_config(args, config: IndexConfig) -> int:
 
 def _cmd_finder(args, config: IndexConfig, db_path: Path) -> int:
     """big / stale / dupes / dead / top — corpus questions, one SQL each."""
+    import math
+
     from . import finders
 
+    # argparse's float type accepts NaN and infinity; the size conversion and
+    # SQLite's signed 64-bit integer binding cannot handle those thresholds.
+    if args.command == "big":
+        threshold = args.min_mb * 1048576
+        if not math.isfinite(threshold) or not -(1 << 63) <= threshold < (1 << 63):
+            print("big threshold must be a finite size within SQLite integer range", file=sys.stderr)
+            return 2
+    if args.command == "stale" and not math.isfinite(args.days * 86400):
+        print("stale threshold must be a finite number of days", file=sys.stderr)
+        return 2
     if args.command == "dead" and args.limit < 0:
         print("dead --limit must be non-negative", file=sys.stderr)
         return 2

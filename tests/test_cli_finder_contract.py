@@ -2,6 +2,8 @@ import json
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import pytest
+
 from core import cli, finders
 from core.config import IndexConfig
 
@@ -82,3 +84,49 @@ def test_watch_status_does_not_report_watcher_confirmed_when_probe_unavailable(t
             patch("psutil.pid_exists",side_effect=OSError("probe unavailable")):
         assert cli._cmd_watch_status(SimpleNamespace(),IndexConfig(home=tmp_path),db)==0
     assert "watcher alive: unknown" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command,field,value",[
+    ("big","min_mb",float("nan")),
+    ("big","min_mb",float("inf")),
+    ("big","min_mb",1e100),
+    ("stale","days",float("nan")),
+    ("stale","days",float("inf")),
+])
+def test_finder_invalid_numeric_threshold_reports_error_before_query(tmp_path,capsys,command,field,value):
+    # A real in-memory SQLite fixture exposes the conversion/binding failure,
+    # without reading the user's filesystem or index.
+    import sqlite3
+    db,store,_=fixture(tmp_path)
+    conn=sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE files(path,name,kind,size,mtime)")
+    conn.execute("INSERT INTO files VALUES('fixture','fixture','text',1048576,1)")
+    store.conn=conn
+    args=SimpleNamespace(command=command,limit=10,json=True,**{field:value})
+    try:
+        with patch.object(cli,"_open_store",return_value=store) as open_store:
+            assert cli._cmd_finder(args,IndexConfig(home=tmp_path),db)==2
+        open_store.assert_not_called()
+        captured=capsys.readouterr()
+        assert "threshold" in captured.err
+        assert not captured.out
+    finally:
+        conn.close()
+
+
+def test_finder_accepts_finite_fractional_threshold(tmp_path,capsys):
+    import sqlite3
+    db,store,_=fixture(tmp_path)
+    conn=sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE files(path,name,kind,size,mtime)")
+    conn.executemany("INSERT INTO files VALUES(?,?,?,?,?)",[
+        ("small","small","text",100,1),("large","large","text",1048576,1)
+    ])
+    store.conn=conn
+    try:
+        args=SimpleNamespace(command="big",min_mb=.5,limit=10,json=True)
+        with patch.object(cli,"_open_store",return_value=store):
+            assert cli._cmd_finder(args,IndexConfig(home=tmp_path),db)==0
+        assert [row["name"] for row in json.loads(capsys.readouterr().out)]==["large"]
+    finally:
+        conn.close()
