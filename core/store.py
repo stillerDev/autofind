@@ -183,6 +183,7 @@ def _data_cache_put(key: tuple[object, bytes] | str, blob: bytes) -> None:
 # or block index alone cannot establish that the current bytes are unchanged.
 _BLOCK_CACHE: OrderedDict[bytes, str] = OrderedDict()
 _BLOCK_CACHE_MAX_ENTRIES = 256
+_SCAN_BLOCK_CACHE_ENTRIES = 32
 
 
 def clear_text_caches() -> None:
@@ -651,7 +652,8 @@ def _data_of(row) -> bytes:
     return plain
 
 
-def _row_slice(row: sqlite3.Row, start: int, end: int) -> str:
+def _row_slice(row: sqlite3.Row, start: int, end: int, *, admit_blocks: bool = True,
+               scan_cache: OrderedDict[bytes, str] | None = None) -> str:
     """`text[start:end]` from a `file_texts` row, inflating only its blocks.
 
     Rows written before block compression (`block_size = 0`) fall back to
@@ -684,15 +686,25 @@ def _row_slice(row: sqlite3.Row, start: int, end: int) -> str:
         cache_key = hashlib.sha256(compressed).digest()
         with _DATA_CACHE_LOCK:
             block = _BLOCK_CACHE.get(cache_key)
+        if block is None and scan_cache is not None:
+            block = scan_cache.get(cache_key)
         if block is None:
             try:
                 block = zlib.decompress(compressed).decode("utf-8", "replace")
             except zlib.error:
                 return ""
-            with _DATA_CACHE_LOCK:
-                _BLOCK_CACHE[cache_key] = block
-                while len(_BLOCK_CACHE) > _BLOCK_CACHE_MAX_ENTRIES:
-                    _BLOCK_CACHE.popitem(last=False)
+            if admit_blocks:
+                with _DATA_CACHE_LOCK:
+                    _BLOCK_CACHE[cache_key] = block
+                    while len(_BLOCK_CACHE) > _BLOCK_CACHE_MAX_ENTRIES:
+                        _BLOCK_CACHE.popitem(last=False)
+            elif scan_cache is not None:
+                # A tiny scan-local window still reuses nearby duplicate
+                # documents, but vanishes with the scan and cannot evict
+                # process-wide snippets.
+                scan_cache[cache_key] = block
+                while len(scan_cache) > _SCAN_BLOCK_CACHE_ENTRIES:
+                    scan_cache.popitem(last=False)
         base = index * block_size
         a = max(start - base, 0)
         b = min(end - base, len(block))
@@ -701,7 +713,8 @@ def _row_slice(row: sqlite3.Row, start: int, end: int) -> str:
     return "".join(parts)
 
 
-def _row_text(row: sqlite3.Row) -> str:
+def _row_text(row: sqlite3.Row, *, admit_blocks: bool = True,
+              scan_cache: OrderedDict[bytes, str] | None = None) -> str:
     data = _data_of(row)
     if not data:
         return ""
@@ -713,7 +726,7 @@ def _row_text(row: sqlite3.Row) -> str:
     length = max(0, int(row["raw_len"] or 0))
     if offsets == struct.pack("=ii", 0, len(data)):
         return _unpack_text(data)[:length]
-    return _row_slice(row, 0, length)
+    return _row_slice(row, 0, length, admit_blocks=admit_blocks, scan_cache=scan_cache)
 
 
 def _text_row(conn: sqlite3.Connection, digest: str | None) -> sqlite3.Row | None:
@@ -725,9 +738,10 @@ def _text_row(conn: sqlite3.Connection, digest: str | None) -> sqlite3.Row | Non
     ).fetchone()
 
 
-def _read_text(conn: sqlite3.Connection, digest: str | None) -> str:
+def _read_text(conn: sqlite3.Connection, digest: str | None, *, admit_blocks: bool = True,
+               scan_cache: OrderedDict[bytes, str] | None = None) -> str:
     row = _text_row(conn, digest)
-    return _row_text(row) if row else ""
+    return _row_text(row, admit_blocks=admit_blocks, scan_cache=scan_cache) if row else ""
 
 
 def _iter_chunk_texts(conn: sqlite3.Connection) -> Iterator[tuple[int, str]]:
@@ -743,11 +757,13 @@ def _iter_chunk_texts(conn: sqlite3.Connection) -> Iterator[tuple[int, str]]:
     )
     current: str | None = None
     text = ""
+    admit_blocks = os.environ.get("AUTOFIND_SCAN_LOCAL_BLOCK_CACHE", "0") != "1"
+    scan_cache: OrderedDict[bytes, str] | None = None if admit_blocks else OrderedDict()
     for row in cursor:
         digest = row["text_hash"]
         if digest != current:
             current = digest
-            text = _read_text(conn, digest)
+            text = _read_text(conn, digest, admit_blocks=admit_blocks, scan_cache=scan_cache)
         start = int(row["start"])
         yield int(row["id"]), text[start:start + int(row["len"])]
 
@@ -1752,6 +1768,11 @@ class Store:
         one at a time so broad explicit filters do not inflate the whole index.
         """
         wanted = list(ids)
+        # One-use broad scans should not evict already-hot snippet blocks.
+        # Small targeted predicates keep the established cache admission.
+        admit_blocks = (len(wanted) < 256
+                        or os.environ.get("AUTOFIND_SCAN_LOCAL_BLOCK_CACHE", "0") != "1")
+        scan_cache: OrderedDict[bytes, str] | None = None if admit_blocks else OrderedDict()
         for start in range(0, len(wanted), 200):
             batch = wanted[start:start + 200]
             rows = self.conn.execute(
@@ -1760,7 +1781,10 @@ class Store:
                 f"WHERE f.id IN ({','.join('?' * len(batch))})", batch,
             )
             for row in rows:
-                yield int(row["file_id"]), _row_text(row) if row["hash"] is not None else ""
+                yield int(row["file_id"]), (
+                    _row_text(row, admit_blocks=admit_blocks, scan_cache=scan_cache)
+                    if row["hash"] is not None else ""
+                )
 
     def replace_chunks(
         self,
@@ -3921,8 +3945,10 @@ class Store:
             + lower_bound + " ORDER BY f.id",
             args,
         )
+        admit_blocks = os.environ.get("AUTOFIND_SCAN_LOCAL_BLOCK_CACHE", "0") != "1"
+        scan_cache: OrderedDict[bytes, str] | None = None if admit_blocks else OrderedDict()
         for row in cursor:
-            document = (row["file_id"], _row_text(row))
+            document = (row["file_id"], _row_text(row, admit_blocks=admit_blocks, scan_cache=scan_cache))
             if use_cache:
                 cost = getsizeof(document) + getsizeof(document[0]) + getsizeof(document[1]) + 16
                 if (len(self._regex_texts) < REGEX_TEXT_CACHE_FILES
