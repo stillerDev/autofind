@@ -2247,9 +2247,12 @@ class Handler(BaseHTTPRequestHandler):
         return aliases(self._store)
 
     def _types(self) -> None:
-        self._json(
-            {"types": [item.as_dict() for item in read_types(self.config.home)]}
-        )
+        try:
+            catalog = read_types(self.config.home, strict=True)
+        except (OSError, ValueError) as exc:
+            self._error(f"Could not read custom file types: {exc}", 500)
+            return
+        self._json({"types": [item.as_dict() for item in catalog]})
 
     def _custom_masks(self, kind_key: str) -> list[str]:
         """The filename masks behind a `custom:<id>` tab."""
@@ -2413,7 +2416,11 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._error(str(exc))
             return
-        save_types(self.config.home, catalog)
+        try:
+            save_types(self.config.home, catalog)
+        except OSError as exc:
+            self._error(f"Could not save custom file types: {exc}", 500)
+            return
         self._json({"types": [item.as_dict() for item in catalog]})
 
     def _ocr_boxes(self, query: dict) -> None:

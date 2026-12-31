@@ -11,6 +11,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 TYPES_FILE = "types.json"
 MAX_TYPES = 50
@@ -57,11 +58,13 @@ def normalise_mask(raw: str) -> str | None:
 def _unique(type_id: str, seen: set[str]) -> str:
     if type_id not in seen:
         return type_id
-    base = type_id
     number = 2
-    while f"{base}-{number}" in seen:
+    while True:
+        suffix = f"-{number}"
+        candidate = type_id[:32 - len(suffix)] + suffix
+        if candidate not in seen:
+            return candidate
         number += 1
-    return f"{base}-{number}"
 
 
 def coerce_types(rows) -> list[CustomType]:
@@ -91,28 +94,46 @@ def coerce_types(rows) -> list[CustomType]:
     return out
 
 
-def read_types(home: Path) -> list[CustomType]:
+def read_types(home: Path, *, strict: bool = False) -> list[CustomType]:
+    """The editor must distinguish a new catalog from an unreadable one."""
     try:
         data = json.loads((home / TYPES_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
     except (OSError, ValueError):
+        if strict:
+            raise
         return []
     rows = data.get("types") if isinstance(data, dict) else None
-    return coerce_types(rows or [])
+    if not isinstance(rows, list):
+        if strict:
+            raise ValueError("invalid custom file type catalog")
+        return []
+    return coerce_types(rows)
 
 
 def save_types(home: Path, types: list[CustomType]) -> None:
+    """Replace the complete catalog atomically, or raise without losing it."""
+    home.mkdir(parents=True, exist_ok=True)
+    target = home / TYPES_FILE
+    temporary: Path | None = None
     try:
-        home.mkdir(parents=True, exist_ok=True)
-        (home / TYPES_FILE).write_text(
-            json.dumps(
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=home, prefix=target.name + ".",
+            suffix=".part", delete=False,
+        ) as staged:
+            temporary = Path(staged.name)
+            json.dump(
                 {"version": 1, "types": [item.as_dict() for item in types]},
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-    except OSError:
-        pass
+                staged, ensure_ascii=False, indent=2,
+            )
+        temporary.replace(target)
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def find_type(types: list[CustomType], type_id: str) -> CustomType | None:
