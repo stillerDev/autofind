@@ -13,6 +13,7 @@ simply stops: a truncated document is still searchable.
 
 from __future__ import annotations
 
+import os
 import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -31,6 +32,7 @@ MAX_DOCX_LINES = 100_000
 # line cap applies, so a compressed bomb would spend the process first.
 MAX_DOCX_XML_BYTES = 8 * 1024 * 1024
 MAX_DOCX_ENTRIES = 500
+_STREAM_DOCX_TABLE_MIN_BYTES = 4 * 1024 * 1024
 
 
 def _needs_bounded_path(path: str | Path) -> bool:
@@ -102,18 +104,43 @@ def _extract_via_zip(path: str | Path) -> str:
             # table's ` | `-joined row, not to the body; a nested table is
             # covered when its outer table ends.
             tbl_depth = 0
+            bounded_rows = (
+                os.environ.get("AUTOFIND_STREAM_DOCX_TABLES", "0") == "1"
+                and archive.getinfo("word/document.xml").file_size >= _STREAM_DOCX_TABLE_MIN_BYTES
+            )
+            stack: list[ET.Element] = []
+            pending_table: list[str] = []
             try:
                 for event, node in xml_events(
                     archive, "word/document.xml", budget, events=("start", "end")
                 ):
+                    if bounded_rows and event == "start" and (tbl_depth or node.tag == f"{W}tbl"):
+                        stack.append(node)  # Only track ancestry within tables.
                     if node.tag == f"{W}tbl":
                         if event == "start":
                             tbl_depth += 1
                         else:
                             tbl_depth -= 1
                             if tbl_depth == 0:
-                                _table(node, lines)
+                                if bounded_rows:
+                                    # The old parser publishes a table only
+                                    # once it closes. Keep that transaction
+                                    # boundary if a byte/event budget fires.
+                                    lines.extend(pending_table)
+                                    pending_table.clear()
+                                else:
+                                    _table(node, lines)
                                 node.clear()
+                    elif (bounded_rows and node.tag == f"{W}tr" and event == "end"
+                          and tbl_depth == 1 and len(stack) >= 2
+                          and stack[-2].tag == f"{W}tbl"):
+                        # Only direct rows of the outer table are read by
+                        # _table(). Nested tables/wrappers remain untouched.
+                        line = _row_line(node)
+                        if line is not None:
+                            pending_table.append(line)
+                        node.clear()
+                        stack[-2].remove(node)
                     elif node.tag == f"{W}p" and event == "end" and tbl_depth == 0:
                         text = "".join(
                             node.text or "" for node in node.iter(f"{W}t")
@@ -121,6 +148,8 @@ def _extract_via_zip(path: str | Path) -> str:
                         if text:
                             lines.append(text)
                         node.clear()  # body paragraphs are the bulk: drop as we go
+                    if bounded_rows and event == "end" and stack:
+                        stack.pop()
             except (ET.ParseError, BudgetExhausted, zipfile.BadZipFile, KeyError, OSError):
                 # A truncated stream ends in a ParseError with the read text
                 # already collected; a fired budget raises explicitly.
@@ -130,14 +159,19 @@ def _extract_via_zip(path: str | Path) -> str:
         return ""
 
 
+def _row_line(row: ET.Element) -> str | None:
+    cells = []
+    for cell in row.findall(f"{W}tc"):
+        cell_text = " ".join(
+            "".join(node.text or "" for node in paragraph.iter(f"{W}t"))
+            for paragraph in cell.findall(f"{W}p")
+        ).strip()
+        cells.append(cell_text)
+    return " | ".join(cells) if any(cells) else None
+
+
 def _table(table: ET.Element, lines: list[str]) -> None:
     for row in table.findall(f"{W}tr"):
-        cells = []
-        for cell in row.findall(f"{W}tc"):
-            cell_text = " ".join(
-                "".join(node.text or "" for node in paragraph.iter(f"{W}t"))
-                for paragraph in cell.findall(f"{W}p")
-            ).strip()
-            cells.append(cell_text)
-        if any(cells):
-            lines.append(" | ".join(cells))
+        line = _row_line(row)
+        if line is not None:
+            lines.append(line)
