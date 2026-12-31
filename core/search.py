@@ -253,7 +253,7 @@ def _listing_hits_for_positions(
             values = meta.get(hit.file_id)
             if values is not None:
                 hit.width, hit.height, hit.phash = values
-    pins = store.pinned_ids()
+    pins = store.pinned_ids({hit.file_id for hit in hits}) if len(hits) <= 4096 else store.pinned_ids()
     for hit in hits:
         hit.pinned = hit.file_id in pins
     return _ListingHits(hits, matched_total, skipped)
@@ -1079,7 +1079,7 @@ def _listing(
                 hit.width, hit.height, hit.phash = values
     # A pin has to survive a filter-only listing too, or a starred file would
     # lose its star the moment the user typed `type:pdf`.
-    pins = store.pinned_ids()
+    pins = store.pinned_ids({hit.file_id for hit in hits}) if len(hits) <= 4096 else store.pinned_ids()
     if pins:
         for hit in hits:
             hit.pinned = hit.file_id in pins
@@ -1308,7 +1308,6 @@ def _rank(
         }
         symbol_files.append(file_id)
 
-    pinned = store.pinned_ids()
     use_bm25 = "bm25" in channels
     match = build_match_query(bm25_text) if use_bm25 else None
 
@@ -1599,6 +1598,7 @@ def _rank(
         ranked, allowed_ids, channel_weights, k
     )
 
+    pinned = store.pinned_ids(fused.keys()) if len(fused) <= 4096 else store.pinned_ids()
     now = time.time()
     usage = usage if usage is not None else (store.usage_for(fused) if load_usage else {})
     hits: list[Hit] = []
@@ -1825,7 +1825,7 @@ def _supplement_exact_content(
             # Decode using the existing bounded current-format decoder. If any
             # row is legacy/malformed, discard the entire supplement, not a
             # misleading partial claim of completeness.
-            pins = store.pinned_ids()
+            pins = store.pinned_ids(missing)
             use = usage if usage is not None else store.usage_for(missing)
             terms = _snippet_terms(parsed.content_text)
             ids = list(missing)

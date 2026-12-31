@@ -4084,8 +4084,8 @@ class Store:
 
     # ------------------------------------------------------------- personal
 
-    def pinned_ids(self) -> set[int]:
-        return personal_store.pinned_ids(self.conn)
+    def pinned_ids(self, file_ids: Collection[int] | None = None) -> set[int]:
+        return personal_store.pinned_ids(self.conn, file_ids)
 
     def pinned_rows(self, limit: int = 24) -> list[sqlite3.Row]:
         return personal_store.pinned_rows(self.conn, limit)

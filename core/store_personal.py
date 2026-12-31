@@ -274,9 +274,22 @@ def remove_from_collection(
     return max(0, cursor.rowcount)
 
 
-def pinned_ids(conn: sqlite3.Connection) -> set[int]:
+def pinned_ids(conn: sqlite3.Connection, file_ids: Collection[int] | None = None) -> set[int]:
+    if file_ids is not None and not file_ids:
+        return set()
     try:
-        rows = conn.execute("SELECT file_id FROM pins").fetchall()
+        if file_ids is None or len(file_ids) > 4096:
+            rows = conn.execute("SELECT file_id FROM pins").fetchall()
+            pinned = {int(row["file_id"]) for row in rows}
+            return pinned if file_ids is None else pinned & set(file_ids)
+        # Most profiles pin very few files. A bounded probe avoids preparing a
+        # variable-sized IN clause for this overwhelmingly common small case.
+        rows = conn.execute("SELECT file_id FROM pins LIMIT 257").fetchall()
+        if len(rows) <= 256:
+            return {int(row["file_id"]) for row in rows if int(row["file_id"]) in file_ids}
+        marks = ",".join("?" * len(file_ids))
+        rows = conn.execute(f"SELECT file_id FROM pins WHERE file_id IN ({marks})",
+                            tuple(file_ids)).fetchall()
     except sqlite3.OperationalError as exc:
         reraises_unless_missing(exc)
         return set()
