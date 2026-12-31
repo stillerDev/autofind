@@ -167,6 +167,32 @@ def _ocr_scanned(document, max_bytes: int) -> tuple[str, bool]:
     return "\n\n".join(collected), False
 
 
+
+def _bounded_pdf_text(document, limit: int) -> tuple[str, int]:
+    """Keep the same text prefix while still visiting every page.
+
+    The full character count is needed both for scanned-PDF detection and
+    the truncation marker. Keeping at least that scanned threshold ensures
+    small text layers remain intact when OCR is attempted.
+    """
+    retain = max(limit, SCANNED_TEXT_CHARS)
+    parts: list[str] = []
+    total = 0
+    for page in document:
+        text = page.get_text("text")
+        clean = text.strip() if text else ""
+        if not clean:
+            continue
+        if total:
+            if total < retain:
+                parts.append("\n")
+            total += 1
+        if total < retain:
+            parts.append(clean[:retain - total])
+        total += len(clean)
+    return "".join(parts), total
+
+
 def extract_pdf(path: str | Path, max_bytes: int = MAX_FILE_BYTES, ocr: bool = True) -> str:
     pymupdf: ModuleType | None
     try:
@@ -179,15 +205,20 @@ def extract_pdf(path: str | Path, max_bytes: int = MAX_FILE_BYTES, ocr: bool = T
         try:
             with pymupdf.open(str(path)) as document:
                 page_count = len(document)
-                pages: list[str] = []
-                for page in document:
-                    text = page.get_text("text")
-                    if text and text.strip():
-                        pages.append(text.strip())
-                full_text = "\n".join(pages)
+                bounded = os.environ.get("AUTOFIND_BOUNDED_PDF_TEXT", "0") == "1" and max_bytes >= 0
+                if bounded:
+                    full_text, full_length = _bounded_pdf_text(document, max_bytes)
+                else:
+                    pages: list[str] = []
+                    for page in document:
+                        text = page.get_text("text")
+                        if text and text.strip():
+                            pages.append(text.strip())
+                    full_text = "\n".join(pages)
+                    full_length = len(full_text)
                 partial = full_text
 
-                scanned = page_count > 0 and len(full_text.strip()) < SCANNED_TEXT_CHARS
+                scanned = page_count > 0 and full_length < SCANNED_TEXT_CHARS
                 try:
                     if scanned and ocr:
                         ocr_text, unavailable = _ocr_scanned(document, max_bytes)
@@ -211,7 +242,7 @@ def extract_pdf(path: str | Path, max_bytes: int = MAX_FILE_BYTES, ocr: bool = T
                         "scanned-page OCR failed: %s: %s", type(exc).__name__, exc
                     )
                 partial = full_text
-                if len(full_text) > max_bytes:
+                if len(full_text) > max_bytes or (bounded and not scanned and full_length > max_bytes):
                     full_text = full_text[:max_bytes] + _TRUNCATION_NOTE
                 partial = full_text
                 if full_text.strip():
