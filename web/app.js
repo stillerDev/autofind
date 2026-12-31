@@ -320,8 +320,13 @@ const MONTH_PATTERN = Object.keys(MONTH_NUMBERS).join("|");
    conversion visible in the query, including fixed calendar dates ("after 1 march", "\u043f\u043e\u0441\u043b\u0435 1 \u043c\u0430\u0440\u0442\u0430", "\u0434\u043e 2024-01-01"). */
 function naturalDateCompile(raw) {
   const text = String(raw || "");
-  if (/(?:^|\s)(?:modified|in|path):/.test(text)) return { query: text, changes: [] };
-  const protectedSpans = querySegments(text).filter((part) =>
+  const segments = querySegments(text);
+  // Respect the actual explicit time/location key, not lookalike text inside
+  // a phrase. Like the backend, key spelling is case-insensitive.
+  if (segments.some((part) => /^(?:modified|since|in|path):/i.test(part.raw))) {
+    return { query: text, changes: [] };
+  }
+  const protectedSpans = segments.filter((part) =>
     part.raw.startsWith('"') || part.raw.startsWith("-") || part.raw.includes(":"));
   const changes = [];
   const apply = (start, end, phrase, token) => {

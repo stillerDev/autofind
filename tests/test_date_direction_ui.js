@@ -64,3 +64,15 @@ test("absolute bare date produces a stable calendar-day filter instead of previo
   assert.equal(later("notes 2026-01-10"),compile("notes 2026-01-10"));
   assert.equal(later("notes after 10 january 2026"),compile("notes after 10 january 2026"));
 });
+
+
+test("explicit time and path filters are authoritative regardless of key case or since alias",()=>{
+  const compile=fixture();
+  for(const query of ['Modified:>30d today','SINCE:>30d yesterday','IN:"C:\\Fixture" today','PATH:"C:\\Fixture" yesterday']){
+    assert.equal(compile(query),query);
+  }
+});
+test("filter-looking text inside a literal phrase does not suppress adjacent date intent",()=>{
+  const compile=fixture();
+  assert.equal(compile('"literal modified:old" today'),'"literal modified:old" modified:<1d');
+});
