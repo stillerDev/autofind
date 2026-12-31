@@ -13,6 +13,7 @@ size-budgeted so a tool call can never flood a model's context.
 from __future__ import annotations
 
 import difflib
+import heapq
 import json
 import os
 import re
@@ -1637,26 +1638,32 @@ class McpServer:
         # but did not declare ESCAPE, so a folder with an underscore in its
         # name silently produced an empty map. Backslashes need no escaping
         # when nothing is treated as a wildcard.
-        rows = store.conn.execute(
+        cursor = store.conn.execute(
             "SELECT d.path AS dir, f.kind AS kind, COUNT(*) AS n, SUM(f.size) AS bytes "
             "FROM files f JOIN dirs d ON d.dir_id = f.dir_id "
             "WHERE d.path = ? COLLATE NOCASE "
             "OR substr(d.path, 1, ?) = ? COLLATE NOCASE GROUP BY d.dir_id, f.kind",
             (root, len(prefix), prefix),
-        ).fetchall()
+        )
 
         buckets: dict[str, dict] = {}
-        for row in rows:
-            relative = str(row["dir"])[len(root):].strip("\\/")
-            parts = [part for part in re.split(r"[\\/]", relative) if part]
-            key = "\\".join(parts[:depth]) if parts else "."
-            bucket = buckets.setdefault(key, {"path": key, "files": 0, "bytes": 0, "kinds": {}})
-            bucket["files"] += int(row["n"])
-            bucket["bytes"] += int(row["bytes"] or 0)
-            bucket["kinds"][row["kind"]] = bucket["kinds"].get(row["kind"], 0) + int(row["n"])
+        try:
+            for row in cursor:
+                relative = str(row["dir"])[len(root):].strip("\\/")
+                parts = [part for part in re.split(r"[\\/]", relative) if part]
+                key = "\\".join(parts[:depth]) if parts else "."
+                bucket = buckets.setdefault(key, {"path": key, "files": 0, "bytes": 0, "kinds": {}})
+                bucket["files"] += int(row["n"])
+                bucket["bytes"] += int(row["bytes"] or 0)
+                bucket["kinds"][row["kind"]] = bucket["kinds"].get(row["kind"], 0) + int(row["n"])
+        finally:
+            cursor.close()
 
         dirs = []
-        for bucket in sorted(buckets.values(), key=lambda b: (-b["files"], b["path"])):
+        # Only the returned prefix needs sorting/materializing, while the
+        # complete bucket count preserves the truncation signal.
+        keep = 3 if arguments.get("brief") else limit
+        for bucket in heapq.nsmallest(keep, buckets.values(), key=lambda b: (-b["files"], b["path"])):
             kinds = sorted(bucket["kinds"].items(), key=lambda item: -item[1])[:3]
             dirs.append({
                 "path": bucket["path"],
@@ -1691,23 +1698,27 @@ class McpServer:
                 "root": root,
                 "entities": entities,
                 "dirs": dirs[:3],
-                "truncated": len(dirs) > 3,
+                "truncated": len(buckets) > 3,
             })
 
-        entries = store.conn.execute(
+        entry_cursor = store.conn.execute(
             "SELECT name, kind, size FROM files WHERE dir_id = "
             "(SELECT dir_id FROM dirs WHERE path = ?)",
             (root,),
-        ).fetchall()
-        entry_points = [
-            {"name": row["name"], "kb": int((row["size"] or 0) / 1024)}
-            for row in entries
-            if _looks_like_entry(str(row["name"]))
-        ][:8]
+        )
+        entry_points = []
+        try:
+            for row in entry_cursor:
+                if _looks_like_entry(str(row["name"])):
+                    kb = int((row["size"] or 0) / 1024)
+                    if len(entry_points) < 8:
+                        entry_points.append({"name": row["name"], "kb": kb})
+        finally:
+            entry_cursor.close()
         return _text({
             "root": root,
             "dirs": dirs[:limit],
-            "truncated": len(dirs) > limit,
+            "truncated": len(buckets) > limit,
             "entry_points": entry_points,
         })
 
