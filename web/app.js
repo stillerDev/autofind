@@ -781,7 +781,11 @@ function indexNow() {
 }
 
 async function toggleWatch() {
+  if (state.watchMutationPending) return;
   const on = Boolean(state.watchRunning);
+  state.watchMutationPending = true;
+  state.watchRevision = (state.watchRevision || 0) + 1;
+  $("watch-btn").disabled = true;
   try {
     const watch = await api("/api/watch", {
       method: "POST",
@@ -789,9 +793,16 @@ async function toggleWatch() {
       body: JSON.stringify({ enabled: !on, roots: $("roots").value.split("\n").map((l) => l.trim()).filter(Boolean) }),
     });
     renderWatch(watch);
+    if (Boolean(watch.running) !== on) {
+      state.watchAdded = -1;
+      state.watchSnapshot = null;
+    }
     toast(watch.running ? t("toast.watchOn") : t("toast.watchOff"));
   } catch (error) {
     toast(t("toast.failed", { error: error.message }));
+  } finally {
+    state.watchMutationPending = false;
+    $("watch-btn").disabled = false;
   }
 }
 
@@ -810,9 +821,14 @@ function renderWatch(watch) {
 
 function startWatchPoll() {
   clearInterval(state.watchTimer);
+  state.watchRevision = (state.watchRevision || 0) + 1;
   state.watchTimer = setInterval(async () => {
+    if (state.watchMutationPending || state.watchPollPending) return;
+    state.watchPollPending = true;
+    const revision = state.watchRevision;
     try {
       const watch = await api("/api/watch");
+      if (revision !== state.watchRevision || state.watchMutationPending) return;
       renderWatch(watch);
       if (!watch.running) { state.watchAdded = -1; state.watchSnapshot = null; return; }
       const snapshot = JSON.stringify([watch.added, watch.removed, watch.last_batch]);
@@ -824,6 +840,8 @@ function startWatchPoll() {
       state.watchAdded = watch.added;
     } catch (error) {
       /* a dropped poll is not a notification */
+    } finally {
+      state.watchPollPending = false;
     }
   }, 6000);
 }
