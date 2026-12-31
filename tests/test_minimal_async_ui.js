@@ -1,0 +1,200 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const source = fs.readFileSync(path.join(__dirname, "..", "web", "minimal.js"), "utf8");
+
+function section(start, end) {
+  const a = source.indexOf(start), b = source.indexOf(end, a + start.length);
+  assert.ok(a >= 0 && b > a, start);
+  return source.slice(a, b);
+}
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((ok, fail) => {resolve = ok; reject = fail;});
+  return {promise, resolve, reject};
+}
+
+function detailsEnvironment() {
+  const requests = [];
+  const panel = {hidden: true};
+  const body = {innerHTML: ""};
+  const ctx = vm.createContext({
+    state: {detailsSeq: 0, selected: 0, items: [
+      {file_id: 1, name: "first.txt", path: "first.txt", kind: "text"},
+      {file_id: 2, name: "second.txt", path: "second.txt", kind: "text"},
+    ], query: ""},
+    current() {return ctx.state.items[ctx.state.selected];},
+    $: id => id === "details" ? panel : body,
+    closeHover() {},
+    esc: String, t: key => key, size: String, dateLocale: () => "en-US",
+    PREVIEW_CHARS: 100,
+    api() {const req = deferred(); requests.push(req); return req.promise;},
+    paintOcrBoxes() {},
+  });
+  vm.runInContext(section("function closeDetails()", "function openMenu("), ctx);
+  return {ctx, requests, panel, body};
+}
+
+test("closing the details panel invalidates a late preview response", async () => {
+  const {ctx, requests, panel, body} = detailsEnvironment();
+  const old = vm.runInContext("showDetails()", ctx);
+  vm.runInContext("closeDetails()", ctx);
+  requests[0].resolve({name: "first.txt", path: "first.txt", text: "late body"});
+  await old;
+  assert.equal(panel.hidden, true);
+  assert.equal(body.innerHTML, "");
+});
+
+test("late failed details request cannot overwrite a newer successful preview", async () => {
+  const {ctx, requests, body} = detailsEnvironment();
+  const old = vm.runInContext("showDetails()", ctx);
+  ctx.state.selected = 1;
+  const fresh = vm.runInContext("showDetails()", ctx);
+  requests[1].resolve({name: "second.txt", path: "second.txt", text: "current body"});
+  await fresh;
+  requests[0].reject(new Error("late error"));
+  await old;
+  assert.match(body.innerHTML, /current body/);
+  assert.doesNotMatch(body.innerHTML, /late error/);
+});
+
+test("search response arriving while settings cover the grid is rescheduled", async () => {
+  const result = deferred();
+  let suspended = false, renders = 0;
+  const ctx = vm.createContext({
+    state: {pending: false, seq: 0, query: "new", searchSort: "best", filter: "", order: "desc", timer: 0},
+    searchSuspended: () => suspended,
+    clearTimeout() {}, syncSortChip() {}, closeDetails() {}, MINIMAL_PAGE_SIZE: 48,
+    api: () => result.promise, normalise: data => data.hits, render() {renders++;},
+  });
+  vm.runInContext(section("async function load()", "let lastChange"), ctx);
+  const old = vm.runInContext("load()", ctx);
+  suspended = true;
+  result.resolve({hits: [{file_id: 2}]});
+  await old;
+  assert.equal(renders, 0);
+  assert.equal(ctx.state.pending, true);
+});
+
+test("typing immediately invalidates earlier searches before debounce fires", () => {
+  let callback;
+  const q = {addEventListener(_, cb) {callback = cb;}};
+  const ctx = vm.createContext({
+    state: {seq: 4, query: "old", timer: 0, pending: false},
+    $: id => id === "q" ? q : {},
+    syncSortChip() {}, clearTimeout() {}, closeHover() {}, closeDetails() {},
+    searchSuspended: () => false, SEARCH_DEBOUNCE_MS: 140,
+    setTimeout: () => 1,
+    load() {},
+  });
+  vm.runInContext(section('$(\"q\").addEventListener(\"input\"', '$(\"q\").addEventListener(\"keydown\"'), ctx);
+  callback({target: {value: "new"}});
+  assert.equal(ctx.state.seq, 5);
+  assert.equal(ctx.state.query, "new");
+});
+
+test("Enter and Space on a real control must keep native button activation", () => {
+  let handler, opened = 0, prevented = 0;
+  function Input() {}
+  function Textarea() {}
+  const button = {
+    closest(selector) { return selector.includes("button") ? this : null; },
+  };
+  const ctx = vm.createContext({
+    document: {addEventListener(_, cb) {handler = cb;}},
+    state: {selected: 0, items: [{file_id: 1}]},
+    $: () => ({hidden: true}),
+    HTMLInputElement: Input, HTMLTextAreaElement: Textarea,
+    current: () => ({file_id: 1}), openFile() {opened++;},
+    searchSuspended: () => false,
+  });
+  vm.runInContext(section('document.addEventListener(\"keydown\", (event) => {', "/* The chips"), ctx);
+  for (const key of ["Enter", " "]) {
+    handler({target: button, key, preventDefault() {prevented++;}});
+  }
+  assert.equal(opened, 0);
+  assert.equal(prevented, 0);
+});
+
+test("Tab focus on a file card updates keyboard selection", () => {
+  let focused;
+  const selections = [];
+  const ctx = vm.createContext({
+    $: () => ({addEventListener(_, cb) {focused = cb;}}),
+    state: {selected: 0},
+    select: i => selections.push(i),
+  });
+  vm.runInContext(section('$(\"grid\").addEventListener(\"focusin\"', '$(\"grid\").addEventListener(\"click\"'), ctx);
+  focused({target: {closest: () => ({dataset: {index: "4"}})}});
+  assert.deepEqual(selections, [4]);
+});
+
+test("detailed-to-minimal mode defers image-card rebuild until settings close", () => {
+  const values = new Set(["detailed"]);
+  const classList = {
+    contains(key) {return values.has(key);},
+    toggle(key, on) {on ? values.add(key) : values.delete(key);},
+  };
+  const ctx = vm.createContext({
+    $: () => ({classList: {toggle() {}}}),
+    document: {body: {classList}},
+    custom: {detailed: false, compact: false, showExt: true},
+    state: {items: [{file_id: 1}], pending: false},
+    searchSuspended: () => true,
+    render() {assert.fail("settings still covers the grid");},
+  });
+  vm.runInContext(section("function applyCustom()", "function loadCustom()"), ctx);
+  vm.runInContext("applyCustom()", ctx);
+  assert.equal(values.has("detailed"), false);
+  assert.equal(ctx.state.pending, true);
+});
+
+test("fullscreen settings suspends results and resumes the pending load once closed", () => {
+  let loaded = 0;
+  const panes = {
+    "settings-panel": {hidden: true},
+    "settings-screen": {hidden: false},
+    "launcher-screen": {hidden: true},
+    "setup-screen": {hidden: true},
+  };
+  const ctx = vm.createContext({
+    $: id => panes[id], state: {pending: true, overSettings: false},
+    load() {loaded++; ctx.state.pending = false;},
+  });
+  vm.runInContext(section("function searchSuspended()", "// Per-boot CSRF token"), ctx);
+  assert.equal(vm.runInContext("searchSuspended()", ctx), true);
+  vm.runInContext("resumeSearch()", ctx);
+  assert.equal(loaded, 0);
+  panes["settings-screen"].hidden = true;
+  vm.runInContext("resumeSearch(); resumeSearch()", ctx);
+  assert.equal(loaded, 1);
+});
+
+test("moving into quick settings preserves a pending debounced query", () => {
+  let enter;
+  const ctx = vm.createContext({
+    state: {timer: 42, pending: false, overSettings: false},
+    $: () => ({addEventListener(type, cb) {if (type === "mouseenter") enter = cb;}}),
+    clearTimeout(id) {assert.equal(id, 42);},
+  });
+  vm.runInContext(section('$(\"settings-panel\").addEventListener(\"mouseenter\"', '$(\"settings-panel\").addEventListener(\"mouseleave\"'), ctx);
+  enter();
+  assert.equal(ctx.state.pending, true);
+  assert.equal(ctx.state.timer, 0);
+});
+
+test("Escape on search input yields to the visible details panel", () => {
+  let handler;
+  const ctx = vm.createContext({
+    state: {query: "keep me"},
+    $: id => id === "q" ? {addEventListener(_, cb) {handler = cb;}} : {hidden: id !== "details"},
+    clearTimeout() {assert.fail("query must remain");},
+    load() {assert.fail("query must remain");},
+  });
+  vm.runInContext(section('$(\"q\").addEventListener(\"keydown\"', '$(\"clear\").addEventListener('), ctx);
+  handler({key: "Escape", preventDefault() {assert.fail("must let document close details");}});
+  assert.equal(ctx.state.query, "keep me");
+});

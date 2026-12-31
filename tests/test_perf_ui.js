@@ -29,7 +29,7 @@ test('Enter immediately commits a query and cancels typing debounce, but not IME
 test('minimal query defaults to best match, recent view keeps date sort', async () => {
   const urls = [];
   const chip = {textContent: ''};
-  const env = vm.createContext({state: {query:'invoice', searchSort:'best', order:'desc', filter:'', seq:0}, searchSuspended:()=>false, $:()=>chip, t:k=>k, MINIMAL_PAGE_SIZE:48, api:async u=>{urls.push(u); return {hits:[]}}, normalise:()=>[], render(){}});
+  const env = vm.createContext({state: {query:'invoice', searchSort:'best', order:'desc', filter:'', seq:0}, searchSuspended:()=>false, clearTimeout(){}, $:()=>chip, t:k=>k, MINIMAL_PAGE_SIZE:48, api:async u=>{urls.push(u); return {hits:[]}}, normalise:()=>[], render(){}});
   vm.runInContext(section('function syncSortChip()', '$("grid-filters").addEventListener'), env);
   vm.runInContext(section('async function load()', 'let lastChange'), env);
   await vm.runInContext('load()', env);

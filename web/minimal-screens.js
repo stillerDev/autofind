@@ -16,13 +16,14 @@ function anyScreenOpen() {
     !$("setup-screen").hidden;
 }
 
-function hideScreens() {
+function hideScreens(resume = true) {
   $("settings-screen").hidden = true;
   $("launcher-screen").hidden = true;
   $("setup-screen").hidden = true;
   // Closing a screen is not the same as finishing onboarding. Writing the
   // flag here marked the first-run flow as seen on the way *in*, so any
   // reload or second screen skipped it for good.
+  if (resume) resumeSearch();
 }
 
 function finishOnboarding() {
@@ -50,7 +51,9 @@ function syncMenuStyle() {
 }
 
 function showScreen(name) {
-  hideScreens();
+  hideScreens(false);
+  closeHover();
+  closeDetails();
   $("settings-screen").hidden = name !== "settings";
   $("launcher-screen").hidden = name !== "launcher";
   $("setup-screen").hidden = name !== "setup";

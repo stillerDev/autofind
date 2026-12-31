@@ -65,7 +65,12 @@ $("win-quit")?.addEventListener("click", () => {
 // While the settings pane is open (or under the pointer) the result grid must
 // stay still: no requests, no repaint, no wheel scrolling through it.
 function searchSuspended() {
-  return state.overSettings || !$("settings-panel").hidden;
+  return state.overSettings || !$("settings-panel").hidden ||
+    ["settings-screen", "launcher-screen", "setup-screen"].some(id => $(id)?.hidden === false);
+}
+
+function resumeSearch() {
+  if (state.pending && !searchSuspended()) load();
 }
 
 // Per-boot CSRF token injected into <head> by the server (see app.js).
@@ -194,10 +199,13 @@ function cardMarkup(item, index) {
   </div>`;
 }
 
-function render() {
+function render(preserveSelection = false) {
   const grid = $("grid");
+  const selected = preserveSelection ? state.selected : -1;
   grid.innerHTML = state.items.map(cardMarkup).join("");
   state.selected = -1;
+  if (selected >= 0 && selected < state.items.length) select(selected);
+  if (!preserveSelection) closeDetails();
   $("empty").hidden = state.items.length > 0;
   $("count").textContent = state.items.length ? `· ${state.items.length}` : "";
   $("section-title").textContent = state.query ? t("minimal.results") : t("minimal.recent");
@@ -256,9 +264,9 @@ async function loadComparison(seq, query) {
   const params = new URLSearchParams({ q: query, limit: "12" });
   await Promise.all(["kensaku", "autofind"].map(async (engine) => {
     const result = await timed(() => api(`/api/compare/${engine}/search?${params}`));
-    if (seq === state.seq && state.compareActive) {
-      renderCompareColumn(engine, result.data, result.elapsed, result.error);
-    }
+    if (seq !== state.seq || !state.compareActive) return;
+    if (searchSuspended()) { state.pending = true; return; }
+    renderCompareColumn(engine, result.data, result.elapsed, result.error);
   }));
 }
 
@@ -350,7 +358,7 @@ $("compare-toggle").addEventListener("click", async () => {
   syncCompareMenu();
 });
 
-function select(index) {
+function select(index, focusCard = false) {
   if (!state.items.length) return;
   const next = Math.max(0, Math.min(index, state.items.length - 1));
   const cards = $("grid").querySelectorAll(".card");
@@ -364,6 +372,7 @@ function select(index) {
     card.setAttribute("aria-selected", "true");
     card.classList.add("is-selected");
     card.scrollIntoView({ block: "nearest" });
+    if (focusCard && document.activeElement !== card) card.focus({ preventScroll: true });
   }
 }
 
@@ -386,6 +395,8 @@ function normalise(data) {
 }
 
 async function load() {
+  clearTimeout(state.timer);
+  state.timer = 0;
   if (searchSuspended()) { state.pending = true; return; }
   state.pending = false;
   const seq = ++state.seq;
@@ -400,11 +411,13 @@ async function load() {
     : `/api/recent?limit=${MINIMAL_PAGE_SIZE}${kind}${order}`;
   try {
     const data = await api(path);
-    if (seq !== state.seq || searchSuspended()) return;
+    if (seq !== state.seq) return;
+    if (searchSuspended()) { state.pending = true; return; }
     state.items = normalise(data);
     render();
   } catch (error) {
-    if (seq !== state.seq || searchSuspended()) return;
+    if (seq !== state.seq) return;
+    if (searchSuspended()) { state.pending = true; return; }
     state.items = [];
     render();
     $("status").textContent = t("minimal.status.error", { error: error.message });
@@ -475,6 +488,7 @@ async function openFile(id, reveal) {
 }
 
 function closeDetails() {
+  state.detailsSeq += 1;
   $("details").hidden = true;
   $("details-body").innerHTML = "";
 }
@@ -484,6 +498,7 @@ async function showDetails() {
   if (!item) return;
   closeHover();
   const seq = ++state.detailsSeq;
+  const query = state.query;
   const panel = $("details");
   panel.hidden = false;
   const body = $("details-body");
@@ -491,9 +506,9 @@ async function showDetails() {
     <p>${esc(t("minimal.details.loading"))}</p>`;
   try {
     const data = await api(`/api/preview?id=${item.file_id}&chars=${PREVIEW_CHARS}`);
-    if (seq !== state.detailsSeq) return;
+    if (seq !== state.detailsSeq || panel.hidden) return;
     const shot = (data.image?.thumb || item.kind === "image")
-      ? ocrShotMarkup(item.file_id, state.query,
+      ? ocrShotMarkup(item.file_id, query,
           data.image?.thumb
             || `/api/thumb?id=${item.file_id}&t=${encodeURIComponent(afToken())}`)
       : "";
@@ -507,8 +522,9 @@ async function showDetails() {
         <dt>${esc(t("minimal.details.opens"))}</dt><dd>${esc(data.opens ?? 0)}</dd>
       </dl>
       <pre>${esc(String(data.text || data.image?.ocr || "").slice(0, PREVIEW_CHARS) || t("minimal.details.noText"))}</pre>`;
-    paintOcrBoxes(body, () => seq === state.detailsSeq);
+    paintOcrBoxes(body, () => seq === state.detailsSeq && !panel.hidden);
   } catch (error) {
+    if (seq !== state.detailsSeq || panel.hidden) return;
     body.innerHTML = `<h2>${esc(item.name)}</h2><p class="path">${esc(item.path)}</p>
       <p>${esc(t("minimal.details.unavailable", { error: error.message }))}</p>`;
   }
@@ -563,7 +579,12 @@ function applyCustom() {
   grid.classList.toggle("no-ext", !custom.showExt);
   // Detailed is more than a grid: the body flag brings in the blurred
   // wallpaper and swaps the gear dropdown for the direct icon row.
+  const changedMode = document.body.classList.contains("detailed") !== custom.detailed;
   document.body.classList.toggle("detailed", custom.detailed);
+  if (changedMode && state.items.length) {
+    if (searchSuspended()) state.pending = true;
+    else render(true);
+  }
 }
 
 function loadCustom() {
@@ -628,18 +649,26 @@ async function postJSON(path, payload) {
 
 function openSettings(open) {
   $("settings-panel").hidden = !open;
-  if (open) loadSettings();
-  else if (state.pending) { state.pending = false; load(); }
+  if (open) {
+    closeHover();
+    closeDetails();
+    loadSettings();
+  } else {
+    state.overSettings = false;
+    resumeSearch();
+  }
 }
 
 $("settings-panel").addEventListener("mouseenter", () => {
   state.overSettings = true;
+  if (state.timer) state.pending = true;
   clearTimeout(state.timer);
+  state.timer = 0;
 });
 
 $("settings-panel").addEventListener("mouseleave", () => {
   state.overSettings = false;
-  if (state.pending) { state.pending = false; load(); }
+  resumeSearch();
 });
 
 // Scrolling the settings list must never turn into scrolling the results.
@@ -765,12 +794,16 @@ $("set-purge").addEventListener("click", async (event) => {
 /* ------------------------------------------------------------------ wiring */
 
 $("q").addEventListener("input", (event) => {
+  // The old response is stale as soon as the text changes, not 140 ms later.
+  state.seq += 1;
+  closeHover();
+  closeDetails();
   state.query = event.target.value.trim();
   $("clear").hidden = !state.query;
   syncSortChip();
   clearTimeout(state.timer);
   if (searchSuspended()) { state.pending = true; return; }
-  state.timer = setTimeout(load, SEARCH_DEBOUNCE_MS);
+  state.timer = setTimeout(() => { state.timer = 0; load(); }, SEARCH_DEBOUNCE_MS);
 });
 
 $("q").addEventListener("keydown", (event) => {
@@ -786,6 +819,8 @@ $("q").addEventListener("keydown", (event) => {
     return;
   }
   if (event.key === "Escape") {
+    // Let the document handler dismiss a visible side panel/menu first.
+    if (!$("settings-panel").hidden || !$("details").hidden || !$("menu").hidden) return;
     if (state.query) {
       $("q").value = "";
       state.query = "";
@@ -816,6 +851,10 @@ $("grid").addEventListener("error", (event) => {
   image.closest(".thumb")?.classList.remove("has-image");
   image.remove();
 }, true);
+$("grid").addEventListener("focusin", (event) => {
+  const card = event.target.closest?.(".card");
+  if (card && Number(card.dataset.index) !== state.selected) select(Number(card.dataset.index));
+});
 $("grid").addEventListener("click", (event) => {
   const card = event.target.closest(".card");
   if (!card) return;
@@ -932,7 +971,8 @@ function wireHover() {
 async function showHover(id, cardNode, ticket) {
   const host = $("hover-preview");
   const item = state.items[Number(cardNode.dataset.index)];
-  const currentHover = () => id === state.hoverId && ticket === state.hoverSeq && cardNode.isConnected;
+  const currentHover = () => id === state.hoverId && ticket === state.hoverSeq &&
+    cardNode.isConnected && !searchSuspended();
   if (!host || !item || !currentHover() || searchSuspended()) return;
   state.hoverTimer = 0;
   const controller = new AbortController();
@@ -1039,23 +1079,28 @@ document.addEventListener("click", (event) => {
 });
 
 document.addEventListener("keydown", (event) => {
-  const inField = event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement;
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
   if (event.key === "Escape") {
     if (!$("settings-panel").hidden) { openSettings(false); return; }
     if (!$("details").hidden) { closeDetails(); return; }
     if (!$("menu").hidden) { openMenu(false); return; }
     return;
   }
-  if (inField) return;
+  // Do not steal native activation/typing from settings, menu or toolbar
+  // controls. In particular Enter and Space on a button must click it, not
+  // open the previously selected file behind it.
+  if (searchSuspended() || event.target?.closest?.(
+    "button, input, textarea, select, a[href], [contenteditable]:not([contenteditable=false])"
+  )) return;
   const item = current();
   const id = item ? Number(item.file_id) : 0;
   switch (event.key) {
     case "ArrowRight":
-    case "ArrowDown": select(state.selected + 1); break;
+    case "ArrowDown": select(state.selected + 1, true); break;
     case "ArrowLeft":
-    case "ArrowUp": select(state.selected - 1); break;
-    case "Home": select(0); break;
-    case "End": select(state.items.length - 1); break;
+    case "ArrowUp": select(state.selected - 1, true); break;
+    case "Home": select(0, true); break;
+    case "End": select(state.items.length - 1, true); break;
     case "Enter":
     case " ": openFile(id, false); break;
     case "p": case "P": showDetails(); break;
@@ -1110,7 +1155,7 @@ $("grid-filters").addEventListener("click", (event) => {
 function refreshMinimalText() {
   applyTheme(document.documentElement.dataset.theme === "light");
   if (!$("settings-panel").hidden) loadSettings();
-  render();
+  render(true);
   renderLastUpdate();
   loadStats();
   syncSortChip();
