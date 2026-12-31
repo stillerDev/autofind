@@ -1153,7 +1153,8 @@ def _index_facets(index, positions=None) -> dict[str, int]:
     }
 
 
-def _tag_collection_scope(store: Store, parsed: ParsedQuery) -> set[int] | None:
+def _tag_collection_scope(store: Store, parsed: ParsedQuery,
+                          eligible: set[int] | None = None) -> set[int] | None:
     """The file ids a `tag:` / `collection:` filter admits, or None if unfiltered.
 
     Tags are AND: `tag:invoice tag:2025` means both. Collections are a union:
@@ -1167,13 +1168,19 @@ def _tag_collection_scope(store: Store, parsed: ParsedQuery) -> set[int] | None:
     # union (a file can live in several), repeated tags are an intersection.
     # The families are then intersected with each other.
     groups: list[set[int]] = []
+    # Ranked search already knows the admitted file IDs. For a bounded pool,
+    # use the existing file-ID indexes instead of loading all matching tags
+    # or collections. The full listing path and content scopes stay canonical.
+    bounded = eligible is not None and len(eligible) <= 4096
     if parsed.tags:
         # The helper already applies AND across tags.
-        groups.append(set(store.file_ids_for_tags(parsed.tags)))
+        groups.append(set(store.file_ids_for_tags(parsed.tags, eligible) if bounded
+                          else store.file_ids_for_tags(parsed.tags)))
     if parsed.collections:
         # The helper already applies OR across collections, so one call keeps
         # `collection:Work collection:Home` a union instead of an empty set.
-        groups.append(set(store.collection_ids_for_names(parsed.collections)))
+        groups.append(set(store.collection_ids_for_names(parsed.collections, eligible) if bounded
+                          else store.collection_ids_for_names(parsed.collections)))
     if parsed.ocr_terms:
         groups.append(set(store.ocr_scope(parsed.ocr_terms)))
     if parsed.email_from or parsed.email_subject:
@@ -1550,7 +1557,7 @@ def _rank(
     # Tags and collections are a set of file ids the index already knows. The
     # intersection happens here, before the facets, so the tab counts describe
     # the same set the page will show.
-    scope = _tag_collection_scope(store, parsed)
+    scope = _tag_collection_scope(store, parsed, allowed_ids)
     if scope is not None:
         allowed_ids &= scope
     if text_filter is not None:

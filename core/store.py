@@ -27,7 +27,7 @@ import zlib
 from array import array
 from bisect import bisect_right
 from collections import Counter, OrderedDict
-from collections.abc import Callable, Container, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Container, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import date
 from functools import lru_cache, wraps
@@ -4194,18 +4194,28 @@ class Store:
                 scope.add(int(row[0]))
         return scope
 
-    def file_ids_for_tags(self, tags: Sequence[str]) -> set[int]:
+    def file_ids_for_tags(self, tags: Sequence[str], file_ids: Collection[int] | None = None) -> set[int]:
         """Files carrying every one of these tags (AND, not OR)."""
         clean = [" ".join(str(tag or "").split())[:64] for tag in tags]
         clean = [tag for tag in clean if tag]
         if not clean:
             return set()
         marks = ",".join("?" * len(clean))
+        restriction = ""
+        params: list[str | int] = [tag.lower() for tag in clean]
+        if file_ids is not None:
+            if not file_ids:
+                return set()
+            if len(file_ids) > 4096:
+                return self.file_ids_for_tags(tags) & set(file_ids)
+            restriction = f" AND file_id IN ({','.join('?' * len(file_ids))})"
+            params.extend(file_ids)
+        params.append(len({tag.lower() for tag in clean}))
         try:
             rows = self.conn.execute(
                 "SELECT file_id FROM tags WHERE lower(tag) IN "
-                f"({marks}) GROUP BY file_id HAVING COUNT(DISTINCT lower(tag)) = ?",
-                [*(tag.lower() for tag in clean), len({tag.lower() for tag in clean})],
+                f"({marks}){restriction} GROUP BY file_id HAVING COUNT(DISTINCT lower(tag)) = ?",
+                params,
             ).fetchall()
         except sqlite3.OperationalError as exc:
             _reraises_unless_missing(exc)
@@ -4232,8 +4242,8 @@ class Store:
     def collection_ids(self, collection_id: int) -> set[int]:
         return personal_store.collection_ids(self.conn, collection_id)
 
-    def collection_ids_for_names(self, names: Sequence[str]) -> set[int]:
-        return personal_store.collection_ids_for_names(self.conn, names)
+    def collection_ids_for_names(self, names: Sequence[str], file_ids: Collection[int] | None = None) -> set[int]:
+        return personal_store.collection_ids_for_names(self.conn, names, file_ids)
 
     def add_to_collection(self, collection_id: int, file_ids: Iterable[int]) -> int:
         return personal_store.add_to_collection(self.conn, collection_id, file_ids)

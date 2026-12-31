@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
 
 
 def set_note(conn: sqlite3.Connection, file_id: int, text: str | None) -> bool:
@@ -211,18 +211,28 @@ def collection_ids(conn: sqlite3.Connection, collection_id: int) -> set[int]:
     return {int(row["file_id"]) for row in rows}
 
 
-def collection_ids_for_names(conn: sqlite3.Connection, names: Sequence[str]) -> set[int]:
+def collection_ids_for_names(conn: sqlite3.Connection, names: Sequence[str],
+                             file_ids: Collection[int] | None = None) -> set[int]:
     clean = [" ".join(str(name or "").split())[:96] for name in names]
     clean = [name for name in clean if name]
     if not clean:
         return set()
     marks = ",".join("?" * len(clean))
+    restriction = ""
+    params: list[str | int] = list(clean)
+    if file_ids is not None:
+        if not file_ids:
+            return set()
+        if len(file_ids) > 4096:
+            return collection_ids_for_names(conn, names) & set(file_ids)
+        restriction = f" AND cf.file_id IN ({','.join('?' * len(file_ids))})"
+        params.extend(file_ids)
     try:
         rows = conn.execute(
             "SELECT DISTINCT cf.file_id FROM collection_files cf "
             "JOIN collections c ON c.id = cf.collection_id "
-            f"WHERE c.name COLLATE NOCASE IN ({marks})",
-            clean,
+            f"WHERE c.name COLLATE NOCASE IN ({marks}){restriction}",
+            params,
         ).fetchall()
     except sqlite3.OperationalError as exc:
         reraises_unless_missing(exc)
