@@ -204,8 +204,8 @@ def self_test(db_path, sample: int = 20, model_dir: Path | None = None) -> dict:
             result["problems"].append(f"quick_check: {quick}")
 
         orphan_chunks = conn.execute(
-            "SELECT COUNT(*) FROM chunks c "
-            "LEFT JOIN files f ON f.id = c.file_id WHERE f.id IS NULL"
+            "SELECT COUNT(*) FROM chunks c WHERE NOT EXISTS "
+            "(SELECT 1 FROM files f WHERE f.id = c.file_id)"
         ).fetchone()[0]
         result["checks"]["orphan_chunks"] = orphan_chunks
         if orphan_chunks:

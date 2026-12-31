@@ -1344,14 +1344,14 @@ class Store:
             ):
                 report[name] = int(self.conn.execute(sql).fetchone()[0])
             orphans = self.conn.execute(
-                "SELECT COUNT(*) FROM chunks c LEFT JOIN files f ON f.id = c.file_id "
-                "WHERE f.id IS NULL"
+                "SELECT COUNT(*) FROM chunks c WHERE NOT EXISTS "
+                "(SELECT 1 FROM files f WHERE f.id = c.file_id)"
             ).fetchone()[0]
             if orphans:
                 report["issues"].append(f"{orphans} orphan chunks")
             orphan_imgs = self.conn.execute(
-                "SELECT COUNT(*) FROM images i LEFT JOIN files f ON f.id = i.file_id "
-                "WHERE f.id IS NULL"
+                "SELECT COUNT(*) FROM images i WHERE NOT EXISTS "
+                "(SELECT 1 FROM files f WHERE f.id = i.file_id)"
             ).fetchone()[0]
             if orphan_imgs:
                 report["issues"].append(f"{orphan_imgs} orphan images")

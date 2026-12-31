@@ -45,8 +45,11 @@ def health_report(
     """Report server liveness and index freshness."""
     store = open_store()
     try:
-        files = int(store.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0])
-        newest = store.conn.execute("SELECT MAX(indexed_at) FROM files").fetchone()[0]
+        # Both values describe one canonical index snapshot. SQLite can
+        # compute them in a single scan, rather than revisiting the directory
+        # join once for the count and again for the newest indexed timestamp.
+        files, newest = store.conn.execute("SELECT COUNT(*), MAX(indexed_at) FROM files").fetchone()
+        files = int(files)
     finally:
         store.close()
     return {
