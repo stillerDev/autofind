@@ -66,3 +66,29 @@ def test_streamed_sidecar_cross_compatibility_and_seal(tmp_path, monkeypatch):
             assert not list(tmp_path.glob("*.nameidx*"))
     finally:
         nameindex.NAME_CACHE.clear()
+
+
+def test_default_tiled_alpha_matches_legacy_and_stream_across_boundaries(monkeypatch):
+    rng = random.Random(2027)
+    names = ["".join(rng.choices(" abcDE\u041f\u0440\u0451\u6c49\U0001f600-_123", k=360)) + ".txt"
+             for _ in range(6000)]
+    names += ["", "\ud800.txt", "A\x00b\u0130.txt", "A-1-2.B"]
+    rows = rows_for(names, [i // 3 for i in range(len(names))])
+    with monkeypatch.context() as legacy:
+        legacy.setattr(nameindex, "ALPHA_TILE_MIN_BYTES", 2**40)
+        expected = nameindex.NameIndex.from_rows(rows)
+    assert len(expected.blob_array) >= nameindex.ALPHA_TILE_MIN_BYTES
+    actual = nameindex.NameIndex.from_rows(rows)
+    check_parity(expected, actual)
+    check_parity(expected, nameindex.NameIndex.from_row_iter(iter(rows)))
+
+
+def test_tiled_alpha_all_byte_columns_and_empty(monkeypatch):
+    monkeypatch.setattr(nameindex, "ALPHA_TILE_BYTES", 17)
+    blob = np.tile(np.arange(256, dtype=np.uint8)[::-1], 13)
+    for flat in (blob, blob[::3], blob[:0], blob[0:10]):
+        starts, positions = nameindex._tiled_alpha_table(flat)
+        expected = [np.flatnonzero(flat == b).astype(np.int32) for b in nameindex.ALPHABET_BYTES]
+        offsets = np.concatenate(([0], np.cumsum([len(x) for x in expected])))
+        np.testing.assert_array_equal(starts, offsets)
+        np.testing.assert_array_equal(positions, np.concatenate(expected))

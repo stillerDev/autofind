@@ -61,6 +61,8 @@ BOUNDARY_CHARS = b" ._-("
 # `readme_00001234` take the vectorised path instead of a 20k-row Python loop.
 ALPHABET_BYTES = bytes(range(0x20, 0x7F))
 ALPHABET_FIRST = 0x20
+ALPHA_TILE_MIN_BYTES = 2 * 1024 * 1024
+ALPHA_TILE_BYTES = 512 * 1024
 # Query bytes outside the table (control chars, non-ASCII) take the Python
 # scorer, exactly like before.
 ALPHABET_CHARS = frozenset(chr(code) for code in range(0x20, 0x7F))
@@ -129,6 +131,36 @@ def _score(needle: str, hay: str) -> float | None:
         previous = position
     # Every skipped character is a small penalty, so "app" prefers App.tsx.
     return max(score - 0.4 * (len(hay) - length), 1.0)
+
+
+def _tiled_alpha_table(flat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Stable per-byte positions, using bounded sorting and integer scratch."""
+    # Count every byte in bounded tiles; no int64 conversion of the entire
+    # string buffer. Ignore NUL and non-ASCII bytes exactly as before.
+    chunk_size = ALPHA_TILE_BYTES
+    counts = np.zeros(256, dtype=np.int64)
+    for start in range(0, len(flat), chunk_size):
+        counts += np.bincount(flat[start:start + chunk_size], minlength=256)
+    starts = np.concatenate(([0], np.cumsum(
+        counts[ALPHABET_FIRST:ALPHABET_FIRST + len(ALPHABET_BYTES)]
+    ))).astype(np.int64, copy=False)
+    alpha = np.empty(int(starts[-1]), dtype=np.int32)
+    written = starts[:-1].copy()
+    for start in range(0, len(flat), chunk_size):
+        tile = flat[start:start + chunk_size]
+        known = (tile >= ALPHABET_FIRST) & (tile < ALPHABET_FIRST + len(ALPHABET_BYTES))
+        where = np.flatnonzero(known).astype(np.int32, copy=False)
+        values = tile[where]
+        order = np.argsort(values, kind="stable")
+        positions = where[order] + start
+        counts_tile = np.bincount(values - ALPHABET_FIRST, minlength=len(ALPHABET_BYTES))
+        tile_edges = np.concatenate(([0], np.cumsum(counts_tile)))
+        for column in np.flatnonzero(counts_tile):
+            target = written[column]
+            end = target + counts_tile[column]
+            alpha[target:end] = positions[tile_edges[column]:tile_edges[column + 1]]
+            written[column] = end
+    return starts, alpha
 
 
 class NameIndex:
@@ -242,6 +274,7 @@ class NameIndex:
         # characters, which differs from bytes once Cyrillic shows up.
         self.name_chars = np.array([len(item) for item in lowered], dtype=np.int32)
         self.offsets = joined_offsets([len(item) for item in encoded_lower])
+        del encoded_lower
 
         # Original-case names, own blob (lower() can change byte lengths, so
         # the lowered offsets are not reusable).
@@ -249,6 +282,7 @@ class NameIndex:
         self.name_blob = joined_blob(encoded_names)
         self.name_blob_array = np.frombuffer(self.name_blob, dtype=np.uint8)
         self.name_offsets = joined_offsets([len(item) for item in encoded_names])
+        del encoded_names
 
         # Full paths, same treatment, plus a lowered copy for scope queries
         # (`in:`): the vectorised prefix check must see exactly what the old
@@ -258,6 +292,7 @@ class NameIndex:
         self.path_blob = joined_blob(encoded_paths)
         self.path_blob_array = np.frombuffer(self.path_blob, dtype=np.uint8)
         self.path_offsets = joined_offsets([len(item) for item in encoded_paths])
+        del encoded_paths
 
         encoded_paths_lower = [
             path.lower().encode("utf-8", "surrogatepass") for path in paths
@@ -267,6 +302,7 @@ class NameIndex:
         self.path_lower_offsets = joined_offsets(
             [len(item) for item in encoded_paths_lower]
         )
+        del encoded_paths_lower
 
         # Kinds repeat to a handful of values: a uint8 code over a tiny
         # vocabulary costs 100k bytes where a string list cost pointers.
@@ -286,6 +322,9 @@ class NameIndex:
         # stable argsort over the whole blob instead of one scan per byte
         # value: 95 scans at 100k names measured ~120 ms, the sort ~35 ms.
         flat = np.asarray(self.blob_array, dtype=np.uint8).ravel()
+        if len(flat) >= ALPHA_TILE_MIN_BYTES:
+            self.alpha_starts, self.alpha_positions = _tiled_alpha_table(flat)
+            return
         known = (flat >= ALPHABET_FIRST) & (flat < ALPHABET_FIRST + len(ALPHABET_BYTES))
         where = np.flatnonzero(known).astype(np.int32, copy=False)
         values = flat[where]
@@ -642,31 +681,7 @@ class NameIndex:
             blob_arrays.append(np.frombuffer(bytes(blobs[i]), dtype=np.uint8))
             blobs[i] = bytearray()
         flat = blob_arrays[0]
-        # Count every byte in bounded tiles; no int64 conversion of the entire
-        # string buffer. Ignore NUL and non-ASCII bytes exactly as before.
-        chunk_size = 512 * 1024
-        counts = np.zeros(256, dtype=np.int64)
-        for start in range(0, len(flat), chunk_size):
-            counts += np.bincount(flat[start:start + chunk_size], minlength=256)
-        starts = np.concatenate(([0], np.cumsum(
-            counts[ALPHABET_FIRST:ALPHABET_FIRST + len(ALPHABET_BYTES)]
-        ))).astype(np.int64, copy=False)
-        alpha = np.empty(int(starts[-1]), dtype=np.int32)
-        written = starts[:-1].copy()
-        for start in range(0, len(flat), chunk_size):
-            tile = flat[start:start + chunk_size]
-            known = (tile >= ALPHABET_FIRST) & (tile < ALPHABET_FIRST + len(ALPHABET_BYTES))
-            where = np.flatnonzero(known).astype(np.int32, copy=False)
-            values = tile[where]
-            order = np.argsort(values, kind="stable")
-            positions = where[order] + start
-            counts_tile = np.bincount(values - ALPHABET_FIRST, minlength=len(ALPHABET_BYTES))
-            tile_edges = np.concatenate(([0], np.cumsum(counts_tile)))
-            for column in np.flatnonzero(counts_tile):
-                target = written[column]
-                end = target + counts_tile[column]
-                alpha[target:end] = positions[tile_edges[column]:tile_edges[column + 1]]
-                written[column] = end
+        starts, alpha = _tiled_alpha_table(flat)
         arrays = {
             "ids": np.frombuffer(ids, dtype=np.int64),
             "masks": np.frombuffer(masks, dtype=np.int64),
