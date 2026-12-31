@@ -1335,7 +1335,7 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _dup_prune_stale_locked(key: tuple) -> None:
-        # A DB/WAL write invalidates every older report for this DB.
+        # A changed generation invalidates every older report for this DB.
         # Preserve both report modes for the current generation.
         for old in list(STATE.dup_cache):
             if len(old) == 3 and old[0] == key[0] and old[2] != key[2]:
@@ -1343,6 +1343,8 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _dup_cache_get(store: Store, key: tuple) -> list[dict] | None:
+        if key[2] is None:
+            return None
         with STATE.dup_lock:
             cached = STATE.dup_cache.get(key)
             if cached is not None:
@@ -1354,11 +1356,13 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _dup_cache_put(store: Store, key: tuple, groups: list[dict]) -> None:
+        if key[2] is None:
+            return
         with STATE.dup_lock:
+            # A report that spanned an external commit is not reusable.
+            if store.index_stamp() != key[2]:
+                return
             if os.environ.get("AUTOFIND_CURRENT_DUP_CACHE", "0") == "1":
-                # A slower scan must not evict/publish over a newer report.
-                if store.index_stamp() != key[2]:
-                    return
                 Handler._dup_prune_stale_locked(key)
             if len(STATE.dup_cache) >= DUP_CACHE_SIZE:
                 STATE.dup_cache.clear()
@@ -1387,11 +1391,11 @@ class Handler(BaseHTTPRequestHandler):
         """
         mode = ((query or {}).get("mode") or ["images"])[0]
         mode = "docs" if mode == "docs" else "images"
-        store = self._store()
+        store = STATE.read_stores.acquire(self._store)
         try:
             self._json({"mode": mode, "groups": self._dup_groups(store, mode)})
         finally:
-            store.close()
+            STATE.read_stores.release(store)
 
     def _dup_event(self, payload: dict) -> None:
         line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -1420,7 +1424,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
         try:
-            store = self._store()
+            store = STATE.read_stores.acquire(self._store)
             try:
                 if mode == "docs":
                     key = (str(self.db_path), mode, store.index_stamp())
@@ -1435,7 +1439,7 @@ class Handler(BaseHTTPRequestHandler):
                     groups = self._dup_groups(store, mode)
                 self._dup_event({"type": "done", "mode": mode, "groups": groups})
             finally:
-                store.close()
+                STATE.read_stores.release(store)
         except ConnectionError:  # the client closed the drawer mid-scan
             return
         except Exception as exc:  # headers are gone; report in-band

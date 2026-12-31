@@ -1211,6 +1211,7 @@ class Store:
         self._pending_fts_rows: list[tuple[int, str]] = []
         self._file_key: tuple[int, int] | None = None
         self._response_cache_nonce: str | None = None
+        self._duplicate_stamp_nonce = object()
         self._checkout = None  # the pack this Store currently holds from PACKS
         self.dim = dim
         self._fts_delete = True  # contentless FTS supports DELETE FROM
@@ -4212,9 +4213,30 @@ class Store:
         with self._generation_lock:
             return store_generation.read_token(self.conn, self.path, domain, identity)
 
-    def index_stamp(self) -> tuple[int, int]:
-        """Cheap token that changes whenever the index file is written."""
-        return self._stamps()
+    def index_stamp(self) -> tuple | None:
+        """Verified duplicate-report generation; never just filesystem times.
+
+        SQLite's data_version belongs to an individual connection. A unique
+        per-reader nonce prevents unrelated connections with the same integer
+        from validating each other's old reports. A verified optional clock
+        can safely share a committed generation between pooled readers.
+        """
+        if not self.readonly or self.conn.in_transaction:
+            return None
+        try:
+            file_id = packed_content.identity(self.path)
+            if file_id is None or not file_id[-1] or file_id != self._packed_file_identity:
+                return None
+            before = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            clock = self.generation_token("result")
+            after = self.conn.execute("PRAGMA data_version").fetchone()[0]
+            if before != after or packed_content.identity(self.path) != file_id:
+                return None
+            if clock is not None:
+                return ("clock", clock)
+            return (file_id, self._duplicate_stamp_nonce, after)
+        except (sqlite3.Error, OSError, TypeError, IndexError):
+            return None
 
     def _stamps(self) -> tuple[int, int]:
         """(main file mtime_ns, -wal mtime_ns) — cheap proof nobody wrote."""
