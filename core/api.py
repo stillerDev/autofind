@@ -1333,21 +1333,48 @@ class Handler(BaseHTTPRequestHandler):
     def _portable_get(self) -> None:
         self._json(portable_status(self.config.home))
 
+    @staticmethod
+    def _dup_prune_stale_locked(key: tuple) -> None:
+        # A DB/WAL write invalidates every older report for this DB.
+        # Preserve both report modes for the current generation.
+        for old in list(STATE.dup_cache):
+            if len(old) == 3 and old[0] == key[0] and old[2] != key[2]:
+                del STATE.dup_cache[old]
+
+    @staticmethod
+    def _dup_cache_get(store: Store, key: tuple) -> list[dict] | None:
+        with STATE.dup_lock:
+            cached = STATE.dup_cache.get(key)
+            if cached is not None:
+                return cached  # Existing fast path, no extra filesystem stats.
+            if (os.environ.get("AUTOFIND_CURRENT_DUP_CACHE", "0") == "1"
+                    and store.index_stamp() == key[2]):
+                Handler._dup_prune_stale_locked(key)
+            return None
+
+    @staticmethod
+    def _dup_cache_put(store: Store, key: tuple, groups: list[dict]) -> None:
+        with STATE.dup_lock:
+            if os.environ.get("AUTOFIND_CURRENT_DUP_CACHE", "0") == "1":
+                # A slower scan must not evict/publish over a newer report.
+                if store.index_stamp() != key[2]:
+                    return
+                Handler._dup_prune_stale_locked(key)
+            if len(STATE.dup_cache) >= DUP_CACHE_SIZE:
+                STATE.dup_cache.clear()
+            STATE.dup_cache[key] = groups
+
     def _dup_groups(self, store: Store, mode: str) -> list[dict]:
         """Groups for one mode, memoised until the index file changes."""
         key = (str(self.db_path), mode, store.index_stamp())
-        with STATE.dup_lock:
-            cached = STATE.dup_cache.get(key)
+        cached = Handler._dup_cache_get(store, key)
         if cached is not None:
             return cached
         if mode == "docs":
             groups = store.duplicate_documents()
         else:
             groups = store.duplicate_images()
-        with STATE.dup_lock:
-            if len(STATE.dup_cache) >= DUP_CACHE_SIZE:
-                STATE.dup_cache.clear()
-            STATE.dup_cache[key] = groups
+        Handler._dup_cache_put(store, key, groups)
         return groups
 
     def _duplicates(self, query: dict | None = None) -> None:
@@ -1397,17 +1424,13 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if mode == "docs":
                     key = (str(self.db_path), mode, store.index_stamp())
-                    with STATE.dup_lock:
-                        cached = STATE.dup_cache.get(key)
+                    cached = Handler._dup_cache_get(store, key)
                     if cached is not None:
                         self._dup_event({"type": "progress", "done": 1, "total": 1})
                         groups = cached
                     else:
                         groups = store.duplicate_documents(progress=self._dup_progress)
-                        with STATE.dup_lock:
-                            if len(STATE.dup_cache) >= DUP_CACHE_SIZE:
-                                STATE.dup_cache.clear()
-                            STATE.dup_cache[key] = groups
+                        Handler._dup_cache_put(store, key, groups)
                 else:
                     groups = self._dup_groups(store, mode)
                 self._dup_event({"type": "done", "mode": mode, "groups": groups})
