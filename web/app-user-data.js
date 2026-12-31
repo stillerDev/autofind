@@ -143,11 +143,12 @@ function renderAliases() {
     : `<p class="settings-note" id="alias-empty">${esc(t("alias.empty"))}</p>`;
 }
 
-function renderTypes() {
-  const host = $("types-list");
-  if (!host) return;
-  host.innerHTML = state.types.length
-    ? state.types.map((type) => `
+let typesReady = false;
+let typesLoading = false;
+let typeSaveChain = Promise.resolve();
+
+function typeCardMarkup(type) {
+  return `
       <div class="type-card" data-type="${esc(type.id || "")}">
         <input class="type-name" data-type-name value="${esc(type.name || "")}"
                placeholder="${esc(t("types.name"))}" spellcheck="false">
@@ -156,41 +157,110 @@ function renderTypes() {
         <div style="display:flex;justify-content:flex-end">
           <button class="row-x" data-type-remove aria-label="${esc(t("types.remove"))}">×</button>
         </div>
-      </div>`).join("")
+      </div>`;
+}
+
+function renderTypes(drafts = state.types) {
+  const host = $("types-list");
+  if (!host) return;
+  host.innerHTML = drafts.length
+    ? drafts.map(typeCardMarkup).join("")
     : `<p class="settings-note" id="types-empty">${esc(t("types.empty"))}</p>`;
 }
 
 async function loadTypes() {
+  if (typesLoading) return false;
+  typesLoading = true;
+  const button = $("types-add");
+  if (button) button.disabled = true;
   try {
     const data = await api("/api/types");
     state.types = data.types || [];
-  } catch (error) {
-    state.types = [];
-  }
-  renderTypes();
-}
-
-async function saveTypes() {
-  const rows = [];
-  for (const cardNode of document.querySelectorAll("#types-list .type-card")) {
-    const name = cardNode.querySelector("[data-type-name]")?.value.trim();
-    const masks = (cardNode.querySelector("[data-type-masks]")?.value || "")
-      .split("\n").map((line) => line.trim()).filter(Boolean);
-    const id = cardNode.dataset.type;
-    if (name && masks.length) rows.push({ id: id || undefined, name, masks });
-  }
-  try {
-    const data = await api("/api/types", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ types: rows }),
-    });
-    state.types = data.types || rows;
+    typesReady = true;
     renderTypes();
     paintCustomChips();
+    return true;
   } catch (error) {
     toast(t("toast.failed", { error: error.message }));
+    return false;
+  } finally {
+    typesLoading = false;
+    if (button) button.disabled = false;
   }
+}
+
+async function addTypeDraft() {
+  // A failed initial load must not turn a partial draft into the entire
+  // persisted catalog. Retry the load before accepting the first edit.
+  if (!typesReady && !(await loadTypes())) return;
+  const host = $("types-list");
+  host.querySelector("#types-empty")?.remove();
+  host.insertAdjacentHTML("beforeend", typeCardMarkup({ name: "", masks: [] }));
+}
+
+function typeDrafts() {
+  return [...document.querySelectorAll("#types-list .type-card")].map((cardNode) => {
+    const nameInput = cardNode.querySelector("[data-type-name]");
+    const maskInput = cardNode.querySelector("[data-type-masks]");
+    return {
+      cardNode, id: cardNode.dataset.type || "",
+      name: nameInput?.value.trim() || "",
+      masks: (maskInput?.value || "").split("\n").map((line) => line.trim()).filter(Boolean),
+      nameValue: nameInput?.value, maskValue: maskInput?.value,
+    };
+  });
+}
+
+function saveTypes() {
+  if (!typesReady) return Promise.resolve();
+  const drafts = typeDrafts();
+  // The endpoint replaces the full catalog. Serial writes keep removals and
+  // later edits in order, and canonical responses must not replace the DOM.
+  const operation = typeSaveChain.then(async () => {
+    const existing = new Map(state.types.map((type) => [type.id, type]));
+    const pairs = [];
+    for (const draft of drafts) {
+      // A prior queued save may have assigned the id of this new draft.
+      const id = draft.cardNode.dataset.type || draft.id;
+      const complete = draft.name && draft.masks.length;
+      const row = complete ? { id: id || undefined, name: draft.name, masks: draft.masks } : existing.get(id);
+      // A half-filled new draft stays in the editor. An existing row that
+      // is temporarily incomplete remains saved until the user removes it.
+      if (row) pairs.push({ draft, row, complete });
+    }
+    const rows = pairs.map(({ row }) => row);
+    if (JSON.stringify(rows) === JSON.stringify(state.types)) return;
+    try {
+      const data = await api("/api/types", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ types: rows }),
+      });
+      state.types = data.types || rows;
+      state.types.forEach((type, i) => {
+        const pair = pairs[i];
+        if (!pair?.complete || !pair.draft.cardNode.isConnected) return;
+        const { cardNode, nameValue, maskValue } = pair.draft;
+        cardNode.dataset.type = type.id || "";
+        const name = cardNode.querySelector("[data-type-name]");
+        const masks = cardNode.querySelector("[data-type-masks]");
+        if (name && name !== document.activeElement && name.value === nameValue) name.value = type.name;
+        if (masks && masks !== document.activeElement && masks.value === maskValue) masks.value = type.masks.join("\n");
+      });
+      paintCustomChips();
+    } catch (error) {
+      toast(t("toast.failed", { error: error.message }));
+    }
+  });
+  typeSaveChain = operation;
+  return operation;
+}
+
+function removeTypeDraft(cardNode) {
+  if (!typesReady || !cardNode) return;
+  cardNode.remove();
+  if (!document.querySelectorAll("#types-list .type-card").length) renderTypes([]);
+  saveTypes();
 }
 
 function paintCustomChips() {
@@ -210,6 +280,13 @@ function paintCustomChips() {
       runSearch();
     });
     menu.appendChild(chip);
+  }
+  if (state.kind.startsWith("custom:") && !state.types.some((type) => state.kind === "custom:" + type.id)) {
+    state.kind = "";
+    paintKindChips();
+    runSearch();
+  } else {
+    paintKindChips();
   }
 }
 

@@ -1778,19 +1778,10 @@ function wire() {
     const drop = event.target.closest("[data-alias-drop]");
     if (drop) dropAlias(drop.dataset.aliasDrop);
   });
-  $("types-add").addEventListener("click", () => {
-    state.types.push({ name: "", masks: [""] });
-    renderTypes();
-  });
+  $("types-add").addEventListener("click", addTypeDraft);
   $("types-list").addEventListener("click", (event) => {
     const remove = event.target.closest("[data-type-remove]");
-    if (!remove) return;
-    const cardNode = remove.closest(".type-card");
-    const index = [...document.querySelectorAll("#types-list .type-card")].indexOf(cardNode);
-    if (index >= 0) {
-      state.types.splice(index, 1);
-      renderTypes();
-    }
+    if (remove) removeTypeDraft(remove.closest(".type-card"));
   });
   $("types-list").addEventListener("change", () => {/* edits commit on blur */});
   $("types-list").addEventListener("focusout", saveTypes);
@@ -2786,7 +2777,7 @@ paintSince();
 renderIdle();
 wireWindowControls();
 loadStats();
-loadTypes().then(() => { renderTypes(); paintCustomChips(); });
+loadTypes();
 loadHotkeys();
 startWatchPoll();
 loadExclusions();
