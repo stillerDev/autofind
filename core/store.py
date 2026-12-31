@@ -1294,7 +1294,12 @@ class Store:
         self._requested_backend = vector_backend
         if readonly:
             uri = f"file:{quote(self.path.as_posix(), safe='/')}?mode=ro"
-            self.conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+            # Read Stores are shared by concurrent search channels. CPython's
+            # prepared-statement cache can mix bound parameters/rows or raise
+            # InterfaceError when two threads execute the same cached statement.
+            # SQLite itself serializes the uncached statements safely. Keep the
+            # separate writer's statement cache for indexing throughput.
+            self.conn = sqlite3.connect(uri, uri=True, check_same_thread=False, cached_statements=0)
         else:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.conn = sqlite3.connect(str(self.path), check_same_thread=False)
