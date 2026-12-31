@@ -11,8 +11,10 @@ import logging
 import os
 import re
 import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from .privacy import DEFAULT_CATEGORIES
 
@@ -302,7 +304,7 @@ def empty_rules() -> dict:
     return {"roots": {}, "exclusions": []}
 
 
-def read_index_rules(home: Path) -> dict:
+def read_index_rules(home: Path, *, strict: bool = False) -> dict:
     """Read index-rules.json, tolerating a missing or damaged file.
 
     Reads are defensive: a half-written file must never take the search UI
@@ -310,8 +312,14 @@ def read_index_rules(home: Path) -> dict:
     """
     try:
         data = json.loads((Path(home) / RULES_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return empty_rules()
+    except (OSError, ValueError):
+        if strict:
+            raise
+        return empty_rules()
+    if strict:
+        return _validate_index_rules(data)
     if not isinstance(data, dict):
         return empty_rules()
     roots: dict[str, dict] = {}
@@ -382,8 +390,8 @@ def _safe_int(value, default: int, lo: int, hi: int) -> int:
         return default
 
 
-def save_index_rules(home: Path, payload) -> dict:
-    """Validate and persist per-root rules plus global exclusion patterns."""
+def _validate_index_rules(payload) -> dict:
+    """Validate the complete per-root and global rule catalog."""
     if not isinstance(payload, dict):
         raise ValueError("rules must be an object")
     raw_roots = payload.get("roots", {})
@@ -413,17 +421,48 @@ def save_index_rules(home: Path, payload) -> dict:
             "excluded_dirs": normalise_dir_names(rule.get("excluded_dirs") or []),
             "max_file_mb": max_mb,
         }
-    data = {
+    return {
         "roots": roots,
         "exclusions": normalise_patterns(payload.get("exclusions") or []),
     }
+
+
+_RULES_WRITE_LOCK = threading.Lock()
+
+
+def save_index_rules(home: Path, payload) -> dict:
+    """Update named rule sections; omitted fields retain their saved values.
+
+    A root-only save from either editor must not erase the global exclusions.
+    Serialize read/merge/write within the process and publish one complete JSON
+    file atomically, never a partial file from an interrupted write.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("rules must be an object")
     home = Path(home)
-    home.mkdir(parents=True, exist_ok=True)
-    target = home / RULES_FILE
-    temporary = target.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(target)
-    return data
+    with _RULES_WRITE_LOCK:
+        if "roots" not in payload or "exclusions" not in payload:
+            data = _validate_index_rules({**read_index_rules(home, strict=True), **payload})
+        else:
+            data = _validate_index_rules(payload)
+        home.mkdir(parents=True, exist_ok=True)
+        target = home / RULES_FILE
+        temporary: Path | None = None
+        try:
+            with NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=home, prefix=target.name + ".",
+                suffix=".part", delete=False,
+            ) as staged:
+                temporary = Path(staged.name)
+                json.dump(data, staged, ensure_ascii=False, indent=2)
+            temporary.replace(target)
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return data
 
 
 def portable_status(home: Path | None = None, executable: Path | None = None) -> dict:

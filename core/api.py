@@ -1337,7 +1337,12 @@ class Handler(BaseHTTPRequestHandler):
         self._json(autostart.status())
 
     def _rules_get(self) -> None:
-        self._json(read_index_rules(self.config.home))
+        try:
+            rules = read_index_rules(self.config.home, strict=True)
+        except (OSError, ValueError) as exc:
+            self._error(f"Could not read index rules: {exc}", 500)
+            return
+        self._json(rules)
 
     def _portable_get(self) -> None:
         self._json(portable_status(self.config.home))
@@ -2643,7 +2648,7 @@ class Handler(BaseHTTPRequestHandler):
         ))
 
     def _rules(self) -> None:
-        self._json(read_index_rules(self.config.home))
+        Handler._rules_get(self)
 
     def _set_rules(self, payload: dict) -> None:
         try:
@@ -2654,7 +2659,12 @@ class Handler(BaseHTTPRequestHandler):
         self._json(data)
 
     def _exclusions(self) -> None:
-        self._json({"exclusions": read_index_rules(self.config.home)["exclusions"]})
+        try:
+            rules = read_index_rules(self.config.home, strict=True)
+        except (OSError, ValueError) as exc:
+            self._error(f"Could not read index rules: {exc}", 500)
+            return
+        self._json({"exclusions": rules["exclusions"]})
 
     def _set_exclusions(self, payload: dict) -> None:
         raw = payload.get("exclusions")
@@ -2665,10 +2675,8 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._error(str(exc))
             return
-        rules = read_index_rules(self.config.home)
-        rules["exclusions"] = patterns
         try:
-            saved = save_index_rules(self.config.home, rules)
+            saved = save_index_rules(self.config.home, {"exclusions": patterns})
         except (OSError, ValueError) as exc:
             self._error(f"{type(exc).__name__}: {exc}")
             return
