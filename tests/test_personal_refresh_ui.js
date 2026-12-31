@@ -111,3 +111,58 @@ test("failed pin request does not block the next queued operation",async()=>{
   assert.equal(n,2);
   assert.equal(ctx.state.hits[0].pinned,true);
 });
+
+
+function smartCollectionFixture(){
+  const nodes={"smart-list":{innerHTML:""},"save-btn":{classList:{add(){},remove(){}},offsetWidth:0}};
+  const server={saved:[]},requests=[];
+  const ctx=vm.createContext({
+    $:id=>nodes[id],state:{personal:{saved:[]}},esc:s=>String(s),t:key=>key,ui:key=>key,
+    toast(){},setTimeout(){},
+    async api(url,opts){
+      requests.push(url);
+      if(url==="/api/saved"){
+        server.saved=[{id:1,label:"Invoice",query:JSON.parse(opts.body).query}];
+      }else if(url==="/api/saved/drop"){
+        server.saved=[];
+      }
+      return {saved:server.saved.slice()};
+    }
+  });
+  const a=source.indexOf("let personalRevision");
+  vm.runInContext(source.slice(a,source.indexOf("let metaRevisions",a)),ctx);
+  const b=source.indexOf("function paintPersonal(");
+  vm.runInContext(source.slice(b,source.indexOf("function renderAliases(",b)),ctx);
+  const c=source.indexOf("async function saveSearch(");
+  vm.runInContext(source.slice(c,source.indexOf("async function addAlias(",c)),ctx);
+  const app=fs.readFileSync(path.join(__dirname,"..","web","app.js"),"utf8");
+  const d=app.indexOf("function renderSmartCollections(");
+  vm.runInContext(app.slice(d,app.indexOf("function renderCollectionTargets(",d)),ctx);
+  return {ctx,nodes,server,requests};
+}
+test("bookmark saved during active search immediately updates smart collections without idle host",async()=>{
+  const f=smartCollectionFixture();
+  await vm.runInContext('saveSearch("invoice")',f.ctx);
+  assert.deepEqual(f.requests,["/api/saved","/api/personal"]);
+  assert.match(f.nodes["smart-list"].innerHTML,/data-saved-run="invoice"/);
+  assert.match(f.nodes["smart-list"].innerHTML,/>Invoice</);
+});
+test("dropping a saved search after leaving idle clears smart collection sidebar",async()=>{
+  const f=smartCollectionFixture();
+  f.server.saved=[{id:1,label:"Invoice",query:"invoice"}];
+  await vm.runInContext("loadPersonal(true)",f.ctx);
+  vm.runInContext("renderSmartCollections()",f.ctx);
+  assert.match(f.nodes["smart-list"].innerHTML,/Invoice/);
+  await vm.runInContext("dropSaved(1)",f.ctx);
+  assert.match(f.nodes["smart-list"].innerHTML,/history.empty/);
+  assert.doesNotMatch(f.nodes["smart-list"].innerHTML,/Invoice/);
+});
+test("idle personal section and smart collection sidebar still render together when available",()=>{
+  const f=smartCollectionFixture();
+  f.nodes.personal={hidden:true,innerHTML:""};
+  f.ctx.state.personal={saved:[{id:1,label:"Invoice",query:"invoice"}]};
+  vm.runInContext("paintPersonal()",f.ctx);
+  assert.equal(f.nodes.personal.hidden,false);
+  assert.match(f.nodes.personal.innerHTML,/data-saved-run="invoice"/);
+  assert.match(f.nodes["smart-list"].innerHTML,/data-saved-run="invoice"/);
+});

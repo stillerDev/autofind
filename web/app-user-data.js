@@ -93,8 +93,11 @@ async function loadMeta(force) {
 }
 
 function paintPersonal() {
+  if (!state.personal) return;
+  // Smart collections live in settings, outside the replaceable search content.
+  renderSmartCollections();
   const host = $("personal");
-  if (!host || !state.personal) return;
+  if (!host) return;
   const pins = state.personal.pins || [];
   const saved = state.personal.saved || [];
   const aliases = state.personal.aliases || [];
@@ -119,10 +122,9 @@ function paintPersonal() {
     sections.push(`<section><h3>${esc(t("alias.title"))}</h3>${aliases.map((item) => `
       <div class="alias-row"><span>${esc(item.alias)}</span><span>→ ${esc(item.expand)}</span></div>`).join("")}</section>`);
   }
-  if (!sections.length) { host.hidden = true; renderSmartCollections(); return; }
+  if (!sections.length) { host.hidden = true; return; }
   host.innerHTML = sections.join("");
   host.hidden = false;
-  renderSmartCollections();
 }
 
 
