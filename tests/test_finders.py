@@ -7,6 +7,7 @@ one SQL statement plus a guard — the tests pin the guards, not the SQL.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import tempfile
 import time
@@ -89,6 +90,33 @@ class FinderTests(unittest.TestCase):
         names = {r.name for r in rows}
         self.assertEqual(names, {"huge.bin", "copy.bin"})
         self.assertEqual(rows[0].score, 2)  # two copies of the same bytes
+
+    def test_dupes_never_treats_unhashed_name_only_files_as_identical(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with Store(root / "fixture.db") as store:
+                for name, content, digest in (
+                    ("first.bin", b"first", ""),
+                    ("second.mp4", b"second", ""),
+                    ("legacy-empty.bin", b"third", b""),
+                    ("copy-a.txt", b"same", hashlib.sha256(b"same").digest()),
+                    ("copy-b.txt", b"same", hashlib.sha256(b"same").digest()),
+                ):
+                    path = root / name
+                    path.write_bytes(content)
+                    store.record_name_only(str(path), len(content), 1.0, digest, "other")
+                store.commit()
+                rows = finders.duplicates(store.conn)
+                self.assertEqual({row.name for row in rows}, {"copy-a.txt", "copy-b.txt"})
+                self.assertTrue(all(row.score == 2 for row in rows))
+
+    def test_dead_zero_limit_has_no_prune_candidates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with Store(root / "fixture.db") as store:
+                store.record_name_only(str(root / "missing.txt"), 12, 1.0, "", "other")
+                store.commit()
+                self.assertEqual(finders.dead_paths(store.conn, limit=0), [])
 
     def test_dead_lists_missing_paths_and_prunes_them(self):
         # a file indexed but then deleted from disk

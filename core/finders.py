@@ -60,7 +60,8 @@ def duplicates(conn: sqlite3.Connection, limit: int = 50) -> list[Found]:
         conn,
         "SELECT f.path, f.name, f.kind, f.size, f.mtime, d.copies AS score "
         "FROM files f JOIN ("
-        "  SELECT sha256, COUNT(*) AS copies FROM files WHERE sha256 IS NOT NULL"
+        # Empty TEXT/BLOB is the name-only sentinel, not a content hash.
+        "  SELECT sha256, COUNT(*) AS copies FROM files WHERE length(sha256) > 0"
         "  GROUP BY sha256 HAVING COUNT(*) > 1"
         ") d ON d.sha256 = f.sha256 ORDER BY d.copies DESC, f.size DESC",
         (), limit,
@@ -70,6 +71,8 @@ def duplicates(conn: sqlite3.Connection, limit: int = 50) -> list[Found]:
 def dead_paths(conn: sqlite3.Connection, limit: int = 100000) -> list[Found]:
     """Indexed paths that vanished from disk. Score is meaningless here; the
     caller decides whether to just list them or prune."""
+    if limit == 0:
+        return []
     rows = conn.execute(
         "SELECT path, name, kind, size, mtime, 0 FROM files"
     ).fetchall()
