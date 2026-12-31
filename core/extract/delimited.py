@@ -177,11 +177,9 @@ def extract_delimited_with_digest(
             remainder = handle.read(max_bytes - len(data))
             data += remainder
             digest.update(remainder)
-        while True:
-            block = handle.read(1 << 20)
-            if not block:
-                break
-            digest.update(block)
+        # Continue from the already hashed prefix using a reusable readinto
+        # buffer, including the final EOF probe for tiny CSV files.
+        hashlib.file_digest(handle, lambda: digest)
         truncated = os.fstat(handle.fileno()).st_size > len(data)
     actual_digest = digest.digest()
     if expected_digest is not None and actual_digest == expected_digest:

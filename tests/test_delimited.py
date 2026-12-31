@@ -50,6 +50,25 @@ class RowShapeTests(unittest.TestCase):
         self.assertEqual(digest, hashlib.sha256(content).digest())
         self.assertEqual(combined, expected)
 
+    def test_buffered_prefix_and_multi_buffer_tail_are_hashed_exactly_once(self):
+        content = b"n,value\n" + b"1,alpha\n" * 180_000
+        expected_digest = hashlib.sha256(content).digest()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "large.csv"
+            path.write_bytes(content)
+            # Include a partial BufferedReader buffer and multiple readinto
+            # buffers. The digest must cover all bytes, not just the prefix.
+            for cap in (0, 1, 8193, 256 * 1024 + 1, len(content), len(content) + 1):
+                with self.subTest(cap=cap):
+                    digest, text = extract_delimited_with_digest(path, max_bytes=cap)
+                    self.assertEqual(digest, expected_digest)
+                    self.assertEqual(text, extract_delimited(path, max_bytes=cap))
+                    self.assertEqual(
+                        extract_delimited_with_digest(path, max_bytes=cap,
+                                                      expected_digest=expected_digest),
+                        (expected_digest, ""),
+                    )
+
     def test_digest_hint_skips_parse_only_after_full_file_hash(self):
         from core.extract import delimited
 
