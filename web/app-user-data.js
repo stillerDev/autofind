@@ -194,7 +194,7 @@ async function saveTypes() {
 }
 
 function paintCustomChips() {
-  const menu = $(".menu");
+  const menu = document.querySelector(".menu");
   if (!menu) return;
   menu.querySelectorAll("[data-kind^='custom:']").forEach((node) => node.remove());
   for (const type of state.types) {
