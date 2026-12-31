@@ -213,7 +213,7 @@ python -m core.cli stats
 | `import [ИСТОЧНИК] [ПУТЬ]` | импорт из других программ: `kensaku`, `list`, `everything`, `recoll`, `anytxt`, `listary`, `copernic`, `docfetcher`, `agentransack`, `auto` (`--write`, `--json`) |
 | `export ЗАПРОС`, `share ЗАПРОС` | результаты в CSV/JSON/Markdown; Markdown в буфер обмена |
 | `big`, `stale`, `dupes`, `dead`, `top` | вопросы к индексу (`--limit`, `--json`) |
-| `verify`, `compact` | индекс против диска (`--prune`); контрольная точка и `VACUUM` |
+| `verify`, `compact` | индекс против диска (`--prune`); контрольная точка и `VACUUM`; `compact --deep` также объединяет сегменты FTS и удалённые записи (дополнительные записи на диск, запуск при закрытом AutoFind) |
 | `backup`, `restore` | ZIP-архив индекса (`--to DIR`, `--from ZIP`) |
 | `seal [on\|off\|status]`, `vault {status\|passphrase}` | шифрование при хранении; его ключ и пароль |
 | `screen [status\|now\|search\|erase]` | память экрана: захват, поиск, стирание |

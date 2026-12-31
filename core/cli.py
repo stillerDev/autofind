@@ -281,7 +281,8 @@ def _build_cli_parser(*, search_only: bool = False) -> argparse.ArgumentParser:
     verify_cmd = sub.add_parser("verify", help="compare the index against disk: missing, changed, extra")
     verify_cmd.add_argument("--prune", action="store_true", help="drop missing paths from the index")
 
-    sub.add_parser("compact", help="checkpoint the WAL and VACUUM the index file")
+    compact_cmd = sub.add_parser("compact", help="checkpoint the WAL and VACUUM the index file")
+    compact_cmd.add_argument("--deep", action="store_true", help="also merge FTS postings (more disk writes)")
 
     update_cmd = sub.add_parser("update", help="check GitHub for a newer release and install it")
     update_cmd.add_argument("--check", action="store_true",
@@ -496,19 +497,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "config":
         return _cmd_config(args, config)
     if args.command == "compact":
-        if not db_path.exists():
-            print(f"no index at {db_path}", file=sys.stderr)
-            return 2
-        store = _open_store(config, db_path, readonly=False)
-        try:
-            t0 = time.perf_counter()
-            store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            store.conn.execute("VACUUM")
-            store.conn.commit()
-            print(f"compacted in {time.perf_counter() - t0:.1f}s")
-        finally:
-            store.close()
-        return 0
+        return _cmd_compact(args, config, db_path)
     if args.command == "verify":
         return _cmd_verify(args, config, db_path)
     if args.command == "clip":
@@ -1873,6 +1862,55 @@ def _cmd_finder(args, config: IndexConfig, db_path: Path) -> int:
         print(f"  {size_mb:9.1f} MB  {r.path}" if args.command == "big"
               else f"  {r.score:>6}  {r.path}")
     return 0
+
+
+def _cmd_compact(args, config: IndexConfig, db_path: Path) -> int:
+    """Explicit maintenance only: optional FTS merge, then physical compaction."""
+    if not db_path.exists():
+        print(f"no index at {db_path}", file=sys.stderr)
+        return 2
+    from .applock import release, try_acquire
+
+    lock = try_acquire(config.home)
+    if lock is None:
+        print("compact failed: close AutoFind before compacting the index", file=sys.stderr)
+        return 1
+    store = None
+    try:
+        store = _open_store(config, db_path, readonly=False)
+        t0 = time.perf_counter()
+        store.commit()
+        if store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+            print("compact failed: index WAL is in use; close other readers", file=sys.stderr)
+            return 1
+        before = db_path.stat().st_size
+        if args.deep and not store.sealed:
+            # Merge FTS segments (including deleted postings) before VACUUM
+            # releases the freed pages. Sealed indexes have no plaintext FTS.
+            store.conn.execute("INSERT INTO chunks_fts(chunks_fts) VALUES('optimize')")
+            store.commit()
+        store.conn.execute("VACUUM")
+        store.commit()
+        if store.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+            print("compact completed, but WAL is still in use; retry with readers closed", file=sys.stderr)
+            return 1
+        after = db_path.stat().st_size
+        print(f"compacted in {time.perf_counter() - t0:.1f}s ({before:,} -> {after:,} bytes)")
+        return 0
+    except (OSError, sqlite3.Error, RuntimeError) as exc:
+        if store is not None:
+            try:
+                store.rollback()
+            except sqlite3.Error:
+                pass  # preserve the primary failure if SQLite already aborted
+        print(f"compact failed: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        try:
+            if store is not None:
+                store.close()
+        finally:
+            release(lock)
 
 
 def _cmd_verify(args, config: IndexConfig, db_path: Path) -> int:

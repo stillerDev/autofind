@@ -215,7 +215,7 @@ Main command families (run `autofind --help` for the current full list). Global 
 | `import [SOURCE] [PATH]` | import from other tools: `kensaku`, `list`, `everything`, `recoll`, `anytxt`, `listary`, `copernic`, `docfetcher`, `agentransack`, `auto` (`--write`, `--json`) |
 | `export QUERY`, `share QUERY` | results as CSV/JSON/Markdown; Markdown to the clipboard |
 | `big`, `stale`, `dupes`, `dead`, `top` | questions to the index (`--limit`, `--json`) |
-| `verify`, `compact` | index against the disk (`--prune`); checkpoint and `VACUUM` |
+| `verify`, `compact` | index against the disk (`--prune`); checkpoint and `VACUUM`; `compact --deep` also merges FTS segments/tombstones (extra writes, run with AutoFind closed) |
 | `backup`, `restore` | a ZIP archive of the index (`--to DIR`, `--from ZIP`) |
 | `seal [on\|off\|status]`, `vault {status\|passphrase}` | encryption at rest; its key and passphrase |
 | `screen [status\|now\|search\|erase]` | screen memory: capture, search, erase |
