@@ -6,6 +6,7 @@ const path = require("path");
 const root = path.resolve(__dirname, "..");
 const html = fs.readFileSync(path.join(root, "web/minimal.html"), "utf8");
 const js = fs.readFileSync(path.join(root, "web/minimal-screens.js"), "utf8");
+const mjs = fs.readFileSync(path.join(root, "web/minimal.js"), "utf8");
 const css = fs.readFileSync(path.join(root, "web/minimal-screens.css"), "utf8");
 const i18n = fs.readFileSync(path.join(root, "web/i18n.js"), "utf8");
 
@@ -66,12 +67,13 @@ check("setup autostart uses the settings wording",
   /data-i18n="minimal\.autostart"[\s\S]{0,300}setup-autostart/.test(html) &&
   /data-i18n="minimal\.autostart\.note"[\s\S]{0,300}setup-autostart/.test(html));
 check("setup autostart syncs with the real state",
-  js.includes('const setupStart = $("setup-autostart");') &&
-  /setupStart\.checked[\s\S]{0,300}autostart\.supported/.test(js) &&
-  js.includes("setupStart.disabled"));
+  js.includes('if (name === "setup") { refreshAutostart(); syncSetup(); }') &&
+  mjs.includes('["set-autostart", "scr-autostart", "setup-autostart"]') &&
+  mjs.includes('api("/api/autostart")'));
 check("setup autostart writes the choice",
   js.includes('$("setup-autostart").addEventListener("change"') &&
-  /\$\("setup-autostart"\)[\s\S]{0,600}postJSON\("\/api\/autostart"/.test(js));
+  js.includes('changeAutostart(event.target.checked') &&
+  mjs.includes('postJSON("/api/autostart"'));
 
 check("setup uses the shared tokens", css.includes("#setup-screen") &&
   css.includes("var(--surface)") && css.includes("var(--muted)"));

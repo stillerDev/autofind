@@ -671,21 +671,75 @@ $("settings-panel").addEventListener("mouseleave", () => {
 // Scrolling the settings list must never turn into scrolling the results.
 $("settings-panel").addEventListener("wheel", (event) => event.stopPropagation());
 
+let autostartRevision = 0;
+let autostartBusy = false;
+let autostartKnown = false;
+let autostartSupported = false;
+let autostartEnabled = false;
+
+function syncAutostartControls() {
+  for (const id of ["set-autostart", "scr-autostart", "setup-autostart"]) {
+    const box = $(id);
+    if (!box) continue;
+    box.checked = autostartEnabled;
+    box.disabled = autostartBusy || !autostartKnown || !autostartSupported;
+    box.title = autostartKnown && !autostartSupported ? t("minimal.note.autostartUnsupported") : "";
+  }
+}
+
+async function refreshAutostart() {
+  if (autostartBusy) return;
+  const revision = ++autostartRevision;
+  try {
+    const data = await api("/api/autostart");
+    if (revision !== autostartRevision || autostartBusy) return;
+    autostartKnown = true;
+    autostartSupported = Boolean(data.supported);
+    autostartEnabled = Boolean(data.enabled);
+  } catch (error) {
+    // A failed refresh must not replace the last confirmed state.
+    if (revision !== autostartRevision) return;
+  }
+  syncAutostartControls();
+}
+
+async function changeAutostart(wanted, onError) {
+  if (autostartBusy || !autostartKnown || !autostartSupported) {
+    syncAutostartControls();
+    return;
+  }
+  const previous = autostartEnabled;
+  autostartBusy = true;
+  autostartRevision++;
+  autostartEnabled = wanted;
+  syncAutostartControls();
+  try {
+    const data = await postJSON("/api/autostart", { enabled: wanted });
+    // The OS may return a different actual state than the requested one.
+    autostartSupported = Boolean(data.supported);
+    autostartEnabled = Boolean(data.enabled);
+  } catch (error) {
+    autostartEnabled = previous;
+    onError(error);
+  } finally {
+    autostartBusy = false;
+    syncAutostartControls();
+  }
+}
+
+syncAutostartControls();
+
 async function loadSettings() {
   const revision = watchRevision;
-  const [watch, autostart, privacy] = await Promise.all([
+  const [watch, , privacy] = await Promise.all([
     api("/api/watch").catch(() => null),
-    api("/api/autostart").catch(() => null),
+    refreshAutostart(),
     api("/api/privacy").catch(() => null),
   ]);
   acceptWatchState(watch, revision);
   prefs.privacy = Boolean(privacy && privacy.enabled);
   prefs.categories = (privacy && privacy.categories) || [];
 
-  $("set-autostart").checked = Boolean(autostart && autostart.enabled);
-  $("set-autostart").disabled = !autostart || !autostart.supported;
-  $("set-autostart").title = !autostart || !autostart.supported
-    ? t("minimal.note.autostartUnsupported") : "";
   $("set-privacy").checked = prefs.privacy;
   $("set-theme").checked = document.documentElement.dataset.theme === "light";
   $("set-minimal-menu").checked = true;
@@ -784,15 +838,10 @@ $("set-idle").addEventListener("change", (event) => {
   changeWatchSetting("idle", event.target.checked);
 });
 
-$("set-autostart").addEventListener("change", async (event) => {
-  const wanted = event.target.checked;
-  try {
-    await postJSON("/api/autostart", { enabled: wanted });
-  } catch (error) {
-    event.target.checked = !wanted;
+$("set-autostart").addEventListener("change", (event) =>
+  changeAutostart(event.target.checked, (error) => {
     $("status").textContent = t("minimal.status.error", { error: error.message });
-  }
-});
+  }));
 
 $("set-privacy").addEventListener("change", (event) => {
   prefs.privacy = event.target.checked;

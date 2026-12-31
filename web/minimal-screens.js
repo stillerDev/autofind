@@ -65,7 +65,7 @@ function showScreen(name) {
   syncMenuStyle();
   if (name === "settings") { syncScreenSettings(); loadCompareAvailability(); }
   if (name === "settings" || name === "launcher") refreshToggleHotkey();
-  if (name === "setup") syncSetup();
+  if (name === "setup") { refreshAutostart(); syncSetup(); }
 }
 
 document.querySelectorAll("[data-menu-style]").forEach((node) => {
@@ -427,9 +427,9 @@ async function syncScreenSettings() {
   $("scr-roots").querySelectorAll("input[data-root]").forEach((box) => { box.disabled = true; });
   $("scr-exclusions").disabled = true;
   const revision = watchRevision;
-  const [watch, autostart, privacy] = await Promise.all([
+  const [watch, , privacy] = await Promise.all([
     api("/api/watch").catch(() => null),
-    api("/api/autostart").catch(() => null),
+    refreshAutostart(),
     api("/api/privacy").catch(() => null),
   ]);
   if (screenRevision !== screenState.revision) return;
@@ -437,18 +437,6 @@ async function syncScreenSettings() {
   // applyPrivacy post what this screen actually shows.
   acceptWatchState(watch, revision);
   prefs.privacy = Boolean(privacy && privacy.enabled);
-  const startBox = $("scr-autostart");
-  startBox.checked = Boolean(autostart && autostart.enabled);
-  startBox.disabled = !autostart || !autostart.supported;
-  startBox.title = !autostart || !autostart.supported
-    ? t("minimal.note.autostartUnsupported") : "";
-  // The setup screen asks the same question on first run.
-  const setupStart = $("setup-autostart");
-  if (setupStart) {
-    setupStart.checked = Boolean(autostart && autostart.enabled);
-    setupStart.disabled = !autostart || !autostart.supported;
-    setupStart.title = startBox.title;
-  }
   syncToggle("scr-privacy", prefs.privacy);
   syncToggle("set-privacy", prefs.privacy);
   $("scr-cats").innerHTML = ((privacy && privacy.categories) || []).map((item) =>
@@ -565,28 +553,15 @@ $("scr-idle").addEventListener("change", (event) => {
   changeWatchSetting("idle", event.target.checked);
 });
 
-$("scr-autostart").addEventListener("change", async (event) => {
-  const wanted = event.target.checked;
-  try {
-    await postJSON("/api/autostart", { enabled: wanted });
-    syncToggle("set-autostart", wanted);
-  } catch (error) {
-    event.target.checked = !wanted;
+$("scr-autostart").addEventListener("change", (event) =>
+  changeAutostart(event.target.checked, (error) => {
     screenNote(t("minimal.note.error", { error: error.message }));
-  }
-});
+  }));
 
-$("setup-autostart").addEventListener("change", async (event) => {
-  const wanted = event.target.checked;
-  try {
-    await postJSON("/api/autostart", { enabled: wanted });
-    syncToggle("scr-autostart", wanted);
-    syncToggle("set-autostart", wanted);
-  } catch (error) {
-    event.target.checked = !wanted;
+$("setup-autostart").addEventListener("change", (event) =>
+  changeAutostart(event.target.checked, (error) => {
     setupNote(t("minimal.note.error", { error: error.message }));
-  }
-});
+  }));
 
 $("scr-privacy").addEventListener("change", (event) => {
   prefs.privacy = event.target.checked;

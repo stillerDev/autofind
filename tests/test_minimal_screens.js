@@ -64,7 +64,7 @@ check("roots toggles are wired to rules",
 check("exclusions editor is wired",
   js.includes("/api/exclusions") && js.includes("scr-exclusions"));
 check("service toggles reuse the quick-panel logic",
-  js.includes("applyWatch") && js.includes("applyPrivacy") && js.includes("/api/autostart"));
+  js.includes("applyWatch") && js.includes("applyPrivacy") && js.includes("changeAutostart") && mjs.includes("/api/autostart"));
 check("customization toggles save", js.includes("saveCustom") && js.includes("applyCustom"));
 check("privacy purge is wired", js.includes("/api/privacy/purge"));
 check("state shows real stats", js.includes("/api/stats") && js.includes("scr-stats"));
