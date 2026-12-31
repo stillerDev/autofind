@@ -368,10 +368,12 @@ class InRamBM25:
                 if not term.startswith(token):
                     break
                 matched += 1
-                if matched <= MAX_PREFIX_TERMS:
-                    self._score_index(index, token_best)
-                    matched_any = True
                 index += 1
+            if matched:
+                if not self._score_prefix_batch(lo, index, token_best):
+                    for term_index in range(lo, index):
+                        self._score_index(term_index, token_best)
+                matched_any = True
             if matched == 0 and lo > 0 and self._term(lo - 1) == token:
                 # an exact term can sit just before the insertion point when
                 # the prefix scan started past it
@@ -417,6 +419,47 @@ class InRamBM25:
         top = hits[np.argpartition(-scores[hits], take - 1)[:take]]
         top = top[np.argsort(-scores[top])]
         return [(int(self.ids[i]), float(scores[i])) for i in top]
+
+    def _score_prefix_batch(self, lo: int, hi: int, scores: np.ndarray) -> bool:
+        """Merge many small contiguous postings in one exact bounded NumPy pass."""
+        if (type(self) is not InRamBM25 or hi - lo < 8
+                or os.environ.get("AUTOFIND_BOUNDED_BM25_SCORE", "0") == "1"):
+            return False
+        start, stop = int(self.indptr[lo]), int(self.indptr[hi])
+        if start < 0 or stop > len(self.flat_pos) or stop - start > 32768 or stop <= start:
+            return False
+        dfs = np.diff(self.indptr[lo:hi + 1])
+        count = len(self.ids)
+        if np.any(dfs < 0) or np.any(dfs > count):
+            return False
+        positions = self.flat_pos[start:stop]
+        tfs = self.flat_tfs[start:stop]
+        if len(positions) != stop - start or len(tfs) != len(positions):
+            return False
+        if np.any(positions < 0) or np.any(positions >= count):
+            return False
+        # The scalar scorer relies on unique positions within each term.
+        # Across terms, repeated positions intentionally take the maximum.
+        disorder = positions[1:] <= positions[:-1]
+        if disorder.any():
+            boundaries = self.indptr[lo + 1:hi] - start - 1
+            boundaries = boundaries[(boundaries >= 0) & (boundaries < len(disorder))]
+            disorder[boundaries] = False
+            if disorder.any():
+                return False
+        idfs = np.asarray([
+            math.log((count - int(df) + 0.5) / (int(df) + 0.5) + 1.0) for df in dfs
+        ], dtype=np.float64)
+        idf = np.repeat(idfs, dfs)
+        dl = self.doc_len[positions]
+        contribution = idf * (tfs * (K1 + 1.0)) / (
+            tfs + K1 * (1.0 - B + B * dl / self.avgdl)
+        )
+        contribution = contribution.astype(np.float32)
+        if not np.isfinite(contribution).all():
+            return False
+        np.maximum.at(scores, positions, contribution)
+        return True
 
     def _single_sparse_term(self, token: str, limit: int,
                             allowed_chunks: list[int] | None) -> list[tuple[int, float]] | None:
