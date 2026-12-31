@@ -11,7 +11,7 @@ from .group import dhash
 from .images import load_image
 from .index_stats import IndexStats
 from .store import Store
-from .symbols import extract_for
+from .symbols import extract_for, language_for
 
 Progress = Callable[[int, int, str, str], None]
 
@@ -128,6 +128,11 @@ def backfill_symbols(store: Store, limit: int = 100_000) -> int:
     done = 0
     for row in store.files_without_symbols(limit):
         path = str(row["path"])
+        # The symbol parser deliberately has no rules for many code extensions.
+        # An unsupported file cannot contribute a symbol, so do not open it
+        # during this legacy one-time backfill (limit/order stay unchanged).
+        if language_for(path) is None:
+            continue
         try:
             text = Path(path).read_text(encoding="utf-8", errors="ignore")
         except OSError:

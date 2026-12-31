@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
-from core.index_finalize import finalize_index
+from core.index_finalize import backfill_symbols, finalize_index
 from core.index_stats import IndexStats
 
 
@@ -40,6 +40,45 @@ class IndexFinalizeTests(unittest.TestCase):
         store.prune.assert_called_once_with(seen, roots)
         self.assertEqual((stats.pruned, stats.rehashed, stats.symbols, stats.doc_dates), (2, 3, 4, 5))
         self.assertIn("finalize", stats.timings)
+
+    def test_symbol_backfill_only_opens_languages_with_definition_rules(self):
+        from pathlib import Path
+
+        store = mock.Mock()
+        store.get_meta.return_value = None
+        store.files_without_symbols.return_value = [
+            {"id": 1, "path": "unused.CPP", "kind": "code"},
+            {"id": 2, "path": "unused.html", "kind": "code"},
+            {"id": 3, "path": "supported.PY", "kind": "code"},
+            {"id": 4, "path": "missing.rs", "kind": "code"},
+        ]
+        store.replace_symbols.return_value = 1
+        opened = []
+
+        def read(path, **kwargs):
+            opened.append(path.name)
+            if path.name == "missing.rs":
+                raise OSError("missing")
+            self.assertEqual(kwargs, {"encoding": "utf-8", "errors": "ignore"})
+            return "def example():\n    pass"
+
+        with mock.patch.object(Path, "read_text", read):
+            self.assertEqual(backfill_symbols(store, limit=17), 1)
+        self.assertEqual(opened, ["supported.PY", "missing.rs"])
+        store.files_without_symbols.assert_called_once_with(17)
+        store.replace_symbols.assert_called_once_with(3, [("example", "function", 1, "def example():")])
+        store.set_meta.assert_called_once_with("symbols_backfilled", "1")
+
+    def test_symbol_backfill_all_unsupported_still_stamps_completion(self):
+        from pathlib import Path
+
+        store = mock.Mock()
+        store.get_meta.return_value = None
+        store.files_without_symbols.return_value = [{"id": 1, "path": "module.css", "kind": "code"}]
+        with mock.patch.object(Path, "read_text", side_effect=AssertionError("unnecessary read")):
+            self.assertEqual(backfill_symbols(store), 0)
+        store.replace_symbols.assert_not_called()
+        store.set_meta.assert_called_once_with("symbols_backfilled", "1")
 
     def test_sealed_sidecar_failure_is_recorded_and_does_not_abort_finalize(self):
         store = mock.Mock()
