@@ -64,6 +64,7 @@ from .search_ranking import (
     RECENCY_TAU_DAYS,  # noqa: F401 - compatibility re-export
     RECENCY_WEIGHT,  # noqa: F401 - compatibility re-export
     finalize_score,
+    prepare_name_bonus,
 )
 from .search_ranking import (
     order_key as _order_key,
@@ -1623,42 +1624,44 @@ def _rank(
     usage = usage if usage is not None else (store.usage_for(fused) if load_usage else {})
     hits: list[Hit] = []
     snippet_terms = _snippet_terms(bm25_text or parsed.text)
+    prepared_name = prepare_name_bonus(fuzzy_text)
     for file_id, score in fused.items():
         row = file_rows[file_id]
         chunk = chunk_rows.get(file_id)
+        symbol = symbol_best.get(file_id)
         snippet = ""
-        if file_id in symbol_best:
-            snippet = symbol_snippet(symbol_best[file_id])
+        if symbol is not None:
+            snippet = symbol_snippet(symbol)
         elif chunk is not None:
             if "text" in chunk:
                 snippet = _snippet_from_terms(chunk["text"], snippet_terms)
             elif deferred_snippets is not None:
                 deferred_snippets[file_id] = chunk["id"]
-        name = basename(row["path"])
+        path = row["path"]
+        name = basename(path)
+        mtime = float(row["mtime"])
+        used = usage.get(file_id, (0, 0.0))
+        is_pinned = file_id in pinned
         base = score / max_rrf
         hits.append(
             Hit(
                 file_id=file_id,
-                path=row["path"],
+                path=path,
                 kind=row["kind"],
                 score=round(finalize_score(
-                    base, name, row["path"], float(row["mtime"]), now,
-                    usage.get(file_id, (0, 0.0)), parsed.text or parsed.name_text,
-                    pinned=file_id in pinned,
+                    base, name, path, mtime, now, used, fuzzy_text,
+                    pinned=is_pinned, prepared_name=prepared_name,
                 ), 6),
                 snippet=snippet,
                 name=name,
-                ord=int(chunk_rows[file_id]["ord"]) if file_id in chunk_rows else 0,
-                mtime=float(row["mtime"]),
+                ord=int(chunk["ord"]) if chunk is not None else 0,
+                mtime=mtime,
                 size=int(row["size"]),
                 channels=tuple(matched_channels.get(file_id, [])),
-                pinned=file_id in pinned,
-                opens=int(usage.get(file_id, (0, 0.0))[0]),
-                last_open=float(usage.get(file_id, (0, 0.0))[1]),
-                symbol=(
-                    f"{symbol_best[file_id]['kind']} {symbol_best[file_id]['name']}"
-                    if file_id in symbol_best else ""
-                ),
+                pinned=is_pinned,
+                opens=int(used[0]),
+                last_open=float(used[1]),
+                symbol=f"{symbol['kind']} {symbol['name']}" if symbol is not None else "",
             )
         )
 

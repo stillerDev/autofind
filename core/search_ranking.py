@@ -18,6 +18,15 @@ DEPTH_PENALTY = 0.10
 DEPTH_SATURATION = 20
 
 
+def prepare_name_bonus(text: str) -> tuple[str, tuple[str, ...]]:
+    """Compile query-only name bonuses once for a ranked candidate pool."""
+    needle = text.strip().lower()
+    tokens = tuple(needle.split())
+    if not (2 <= len(tokens) <= 6 and all(len(token) >= 2 for token in tokens)):
+        tokens = ()
+    return needle, tokens
+
+
 def finalize_score(
     base: float,
     name: str,
@@ -27,22 +36,33 @@ def finalize_score(
     usage: tuple[int, float] = (0, 0.0),
     text: str = "",
     pinned: bool = False,
+    *,
+    prepared_name: tuple[str, tuple[str, ...]] | None = None,
 ) -> float:
     """Apply name, recency, pin, frecency and path-depth adjustments to RRF."""
     score = base
     lowered = name.lower()
-    needle = text.strip().lower()
+    needle, tokens = prepare_name_bonus(text) if prepared_name is None else prepared_name
     if needle:
         if needle in lowered:
             score += NAME_SUBSTRING_BONUS
         if lowered.startswith(needle):
             score += NAME_PREFIX_BONUS
-        tokens = needle.split()
-        if 2 <= len(tokens) <= 6 and all(len(token) >= 2 for token in tokens):
-            if all(token in lowered for token in tokens):
+        if tokens:
+            all_in_name = True
+            for token in tokens:
+                if token not in lowered:
+                    all_in_name = False
+                    break
+            if all_in_name:
                 score += NAME_TOKENS_BONUS
-            elif all(token in lowered or token in path.lower() for token in tokens):
-                score += NAME_TOKENS_PATH_BONUS
+            else:
+                lowered_path = path.lower()
+                for word in tokens:
+                    if word not in lowered and word not in lowered_path:
+                        break
+                else:
+                    score += NAME_TOKENS_PATH_BONUS
 
     age_days = max(now - mtime, 0.0) / 86400.0
     score += RECENCY_WEIGHT * math.exp(-age_days / RECENCY_TAU_DAYS)
