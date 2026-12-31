@@ -4232,19 +4232,38 @@ class Store:
         if not needle:
             return []
         like = f"%{needle}%"
+        offset = max(0, int(offset))
         try:
-            rows = self.conn.execute(
-                "SELECT s.id, s.name, s.kind, s.line, s.text, "
-                "       f.id AS file_id, f.path, f.name AS file_name, f.kind AS file_kind "
-                "FROM symbols s JOIN files f ON f.id = s.file_id "
-                "WHERE s.lowered LIKE ? "
-                "ORDER BY CASE "
-                "  WHEN s.lowered = ? THEN 0 "
-                "  WHEN s.lowered LIKE ? THEN 1 "
-                "  ELSE 2 END, length(s.name), f.path, s.line "
-                "LIMIT ? OFFSET ?",
-                (like, needle, f"{needle}%", limit, max(0, int(offset))),
-            ).fetchall()
+            rows = []
+            if limit > 0:
+                # The exact tier is first in the public order and has an
+                # existing lowered-name index. A complete page made only
+                # of exact matches proves that no prefix/substring row can
+                # enter it, including at a nonzero offset.
+                rows = self.conn.execute(
+                    "SELECT s.id, s.name, s.kind, s.line, s.text, "
+                    "       f.id AS file_id, f.path, f.name AS file_name, f.kind AS file_kind "
+                    "FROM symbols s JOIN files f ON f.id = s.file_id "
+                    "WHERE s.lowered = ? AND s.lowered LIKE ? "
+                    "ORDER BY length(s.name), f.path, s.line, s.id LIMIT ? OFFSET ?",
+                    (needle, like, limit, offset),
+                ).fetchall()
+            if len(rows) != limit or limit <= 0:
+                # A partially filled exact tier is not enough evidence:
+                # keep the original global ranking, wildcard semantics and
+                # pagination rather than silently dropping prefix matches.
+                rows = self.conn.execute(
+                    "SELECT s.id, s.name, s.kind, s.line, s.text, "
+                    "       f.id AS file_id, f.path, f.name AS file_name, f.kind AS file_kind "
+                    "FROM symbols s JOIN files f ON f.id = s.file_id "
+                    "WHERE s.lowered LIKE ? "
+                    "ORDER BY CASE "
+                    "  WHEN s.lowered = ? THEN 0 "
+                    "  WHEN s.lowered LIKE ? THEN 1 "
+                    "  ELSE 2 END, length(s.name), f.path, s.line "
+                    "LIMIT ? OFFSET ?",
+                    (like, needle, f"{needle}%", limit, offset),
+                ).fetchall()
         except sqlite3.OperationalError as exc:
             _reraises_unless_missing(exc)
             return []
