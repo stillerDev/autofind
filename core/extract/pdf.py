@@ -103,7 +103,8 @@ def _render_page(page, zoom: float):
         try:
             samples = pixmap.samples_mv
             if isinstance(samples, memoryview):
-                return Image.frombytes("RGB", size, samples)
+                # Pillow's bytes-only type hint lags its raw buffer decoder.
+                return Image.frombytes("RGB", size, samples)  # type: ignore[arg-type]
         except (AttributeError, TypeError, BufferError, ValueError):
             pass  # Older PyMuPDF/Pillow combinations retain the bytes path.
         # Do not release samples_mv explicitly: PyMuPDF owns and releases
