@@ -108,6 +108,18 @@ def lut_scores(bits: np.ndarray, query: np.ndarray) -> np.ndarray:
     # A byte whose eight query dimensions are zero adds exactly zero.
     # Skip its gather; ascending active-byte order preserves accumulation.
     active = np.flatnonzero(np.any(padded.reshape(cols, 8) != 0, axis=1))
-    for b in (range(cols) if len(active) == cols else active):
-        scores += tables[b][bits[:, b]]
+    columns = range(cols) if len(active) == cols else active
+    if rows >= 131_072 and len(active) >= 4 and bits.dtype == np.uint8:
+        # Work on cache-sized bands of packed rows. Every row still encounters
+        # exactly the same active byte columns in exactly the same order, but
+        # gather/index conversion temporaries no longer scale with corpus size.
+        for start in range(0, rows, 16_384):
+            end = min(start + 16_384, rows)
+            band = bits[start:end]
+            out = scores[start:end]
+            for b in columns:
+                out += tables[b][band[:, b]]
+    else:
+        for b in columns:
+            scores += tables[b][bits[:, b]]
     return scores

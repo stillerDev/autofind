@@ -3877,9 +3877,12 @@ class Store:
             return []
         scores = filevec.lut_scores(bits, query_vector)
         take = min(limit, len(ids))
-        top = np.argpartition(-scores, take - 1)[:take]
-        top = top[np.argsort(-scores[top])]
-        return [(int(ids[i]), float(scores[i])) for i in top]
+        # These scores belong only to this request. Negate them in place so
+        # argpartition receives the exact same keys without a second full array.
+        np.negative(scores, out=scores)
+        top = np.argpartition(scores, take - 1)[:take]
+        top = top[np.argsort(scores[top])]
+        return [(int(ids[i]), float(-scores[i])) for i in top]
 
     def pack(self):
         """The memory-mapped matrix, shared process-wide and kept open.
