@@ -191,6 +191,7 @@ enum UserEvent {
     Hide,
     Show,
     Quit,
+    CloseMode(bool),
     BackendUp,
     Ready,
     Drag,
@@ -252,6 +253,10 @@ fn plan_show(current: Option<WindowAnimation>, visible: bool, palette: bool, sav
     } else {
         ShowAction::AnimateRestore
     }
+}
+
+fn should_hide_on_close(quit_on_close: bool, no_tray: bool) -> bool {
+    !quit_on_close && !no_tray
 }
 
 // Both curves come from the animation craft rules: OutCubic for an exit,
@@ -885,6 +890,7 @@ const INIT: &str = r#"
     api: {
       hide: function () { send('hide'); },
       quit: function () { send('quit'); },
+      set_close_mode: function (mode) { send(mode === 'window' ? 'window-mode' : 'launcher-mode'); },
       always_on_top: function () { send('always-on-top'); },
       onboarding_finish: function () {},
       onboarding_reopen: function () {}
@@ -1629,6 +1635,7 @@ fn main() -> wry::Result<()> {
     let mut _webview: Option<wry::WebView> = None;
     let _hotkeys_manager = hotkeys_manager; // registered hotkeys live for the process
     let mut palette_mode = false;
+    let mut quit_on_close = false;
     let mut always_on_top = state.always_on_top;
     let quiet = state.quiet;
     #[cfg(target_os = "windows")]
@@ -1664,6 +1671,8 @@ fn main() -> wry::Result<()> {
                             match request.body().as_str() {
                                 "hide" => { let _ = splash_proxy.send_event(UserEvent::Hide); }
                                 "quit" => { let _ = splash_proxy.send_event(UserEvent::Quit); }
+                                "window-mode" => { let _ = splash_proxy.send_event(UserEvent::CloseMode(true)); }
+                                "launcher-mode" => { let _ = splash_proxy.send_event(UserEvent::CloseMode(false)); }
                                 "drag" => { let _ = splash_proxy.send_event(UserEvent::Drag); }
                                 "page-ready" => { let _ = splash_proxy.send_event(UserEvent::Ready); }
                                 _ => {}
@@ -1718,6 +1727,8 @@ fn main() -> wry::Result<()> {
                             "quit" => {
                                 let _ = ipc_proxy.send_event(UserEvent::Quit);
                             }
+                            "window-mode" => { let _ = ipc_proxy.send_event(UserEvent::CloseMode(true)); }
+                            "launcher-mode" => { let _ = ipc_proxy.send_event(UserEvent::CloseMode(false)); }
                             "drag" => {
                                 let _ = ipc_proxy.send_event(UserEvent::Drag);
                             }
@@ -2002,15 +2013,16 @@ fn main() -> wry::Result<()> {
                 _ => {}
             },
             Event::UserEvent(UserEvent::Quit) => *control_flow = ControlFlow::Exit,
+            Event::UserEvent(UserEvent::CloseMode(quit)) => quit_on_close = quit,
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                // X means "to the tray", never "kill the process". An explicit
-                // AUTOFIND_NO_TRAY still exits, but a failed icon lookup must
-                // not strand the window: the hotkey can bring it back.
+                // System close (Alt+F4 or native X) follows the same selected
+                // mode as the web window chrome. Launcher mode remains resident;
+                // explicit Window mode and AUTOFIND_NO_TRAY exit.
                 #[cfg(target_os = "windows")]
-                if !env_flag("AUTOFIND_NO_TRAY") {
+                if should_hide_on_close(quit_on_close, env_flag("AUTOFIND_NO_TRAY")) {
                     let rect = tray.as_ref().and_then(|t| t.rect());
                     animation = hide_animation(
                         hwnd, rect, &mut saved_rect, palette_mode, animation, &proxy,
@@ -2043,6 +2055,13 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn native_close_respects_configured_mode() {
+        assert!(should_hide_on_close(false, false));
+        assert!(!should_hide_on_close(true, false));
+        assert!(!should_hide_on_close(false, true));
+    }
 
     #[test]
     fn second_launch_during_collapse_restores_full_window() {

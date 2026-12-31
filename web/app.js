@@ -798,7 +798,16 @@ function exportSelectionCsv() {
 /* ----------------------------------------------------------- window chrome */
 
 function wireWindowControls() {
-  const markApp = () => document.body.classList.add("in-app");
+  const closeMode = () => {
+    try { return localStorage.getItem("autofind.minimal.openMode") === "window" ? "window" : "launcher"; }
+    catch (error) { return "launcher"; }
+  };
+  const markApp = () => {
+    document.body.classList.add("in-app");
+    try {
+      Promise.resolve(window.pywebview?.api?.set_close_mode?.(closeMode())).catch(() => {});
+    } catch (error) { /* older shell */ }
+  };
   window.addEventListener("pywebviewready", markApp);
   document.addEventListener("pywebviewready", markApp);
   if (window.pywebview && window.pywebview.api) markApp();
@@ -807,8 +816,7 @@ function wireWindowControls() {
     if (!box) return;
     if (box.id === "win-controls") {
       const close = box.querySelector('[data-win="hide"]');
-      let mode = "launcher";
-      try { mode = localStorage.getItem("autofind.minimal.openMode") || "launcher"; } catch (error) { /* default */ }
+      const mode = closeMode();
       if (close) {
         const key = mode === "window" ? "win.quit" : "win.hide";
         close.dataset.win = mode === "window" ? "quit" : "hide";

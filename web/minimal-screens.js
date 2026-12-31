@@ -153,7 +153,14 @@ function remember(key, value) {
   try { localStorage.setItem(key, value); } catch (error) { /* session only */ }
 }
 
+function syncNativeCloseMode(mode) {
+  try {
+    Promise.resolve(window.pywebview?.api?.set_close_mode?.(mode)).catch(() => {});
+  } catch (error) { /* plain browser or older shell */ }
+}
+
 function syncCloseControl(mode) {
+  syncNativeCloseMode(mode);
   const button = document.getElementById("win-quit");
   if (!button) return;
   const key = mode === "launcher" ? "win.hide" : "win.quit";
@@ -185,6 +192,7 @@ document.querySelectorAll("[data-mode], [data-open-mode]").forEach((node) => {
 let openMode = "launcher";
 try { openMode = localStorage.getItem("autofind.minimal.openMode") || "launcher"; } catch (error) { /* default */ }
 selectOpenMode(openMode);
+window.addEventListener("pywebviewready", () => syncNativeCloseMode(openMode));
 
 /* The selector writes both keys: the minimal choice keeps "auto" so the
    launcher can follow the system again, while setLang drives the shared table

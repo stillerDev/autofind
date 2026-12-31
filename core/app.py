@@ -429,6 +429,12 @@ class _WindowApi:
         self._app.quit()
         return True
 
+    def set_close_mode(self, mode: str) -> bool:
+        if mode not in ("window", "launcher"):
+            return False
+        self._app.quit_on_close = mode == "window"
+        return True
+
     def toggle(self) -> bool:
         self._app.toggle()
         return True
@@ -466,6 +472,7 @@ class _App:
         self.tray: Any = None
         self.listener: Any = None
         self.quitting = False
+        self.quit_on_close = False
         self.hidden = start_hidden
         # A hidden first launch (login entry) is not a welcome screen: nobody is
         # looking at it. The welcome is shown the first time a window is seen.
@@ -552,7 +559,7 @@ class _App:
     def _on_closing(self) -> bool:
         # Launcher mode keeps search available from the tray. Quitting is an
         # explicit tray action; Window mode sends a separate quit request.
-        if self.quitting:
+        if self.quitting or self.quit_on_close:
             return True
         # A requested tray is part of the user's close behavior. Retry its
         # startup once; if the shell still cannot create it, keep the window

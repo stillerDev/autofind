@@ -23,3 +23,9 @@ test("invalid saved mode falls back to safe launcher mode",()=>{
   const f=fixture({getItem:()=>"broken",setItem(){}});
   assert.equal(f.close.dataset.closeAction,"hide");
 });
+
+test("window mode is synchronized to native close handling",()=>{
+  const f=fixture({getItem:()=>"launcher",setItem(){}});
+  vm.runInContext('selectOpenMode("window");',f.ctx);
+  assert.deepEqual(f.native,["launcher","window"]);
+});
