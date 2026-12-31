@@ -449,6 +449,9 @@ function renderStats(stats) {
 }
 
 async function syncScreenSettings() {
+  // Reopening during a save must not reload the old server values or
+  // discard a draft whose write has not yet been confirmed.
+  if (screenState.saving) return;
   const screenRevision = ++screenState.revision;
   screenState.rootsReady = screenState.exclusionsReady = false;
   screenState.rootsDirty = screenState.exclusionsDirty = false;
