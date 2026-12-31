@@ -11,9 +11,12 @@ from __future__ import annotations
 import bz2
 import gzip
 import lzma
+import os
+import sys
 import tarfile
 import zipfile
 from collections.abc import Callable
+from itertools import islice
 from pathlib import Path
 from typing import BinaryIO, cast
 
@@ -77,12 +80,32 @@ def extract_zip(path: str | Path, max_bytes: int = MAX_TOTAL_BYTES) -> str:
 def extract_tar(path: str | Path, max_bytes: int = MAX_TOTAL_BYTES) -> str:
     parts: list[str] = []
     budget = [int(max_bytes)]
+    bounded = os.environ.get("AUTOFIND_BOUNDED_TAR_MEMBERS", "0") == "1" and MAX_ENTRIES >= 0
     try:
-        archive = tarfile.open(path, "r:*")
+        if bounded and sys.version_info >= (3, 13):
+            try:
+                # Python 3.13's public stream option retains no member cache.
+                archive = tarfile.open(path, "r:*", stream=True)
+            except TypeError:
+                archive = tarfile.open(path, "r:*")
+                bounded = False  # Older runtimes use the established path.
+        else:
+            archive = tarfile.open(path, "r:*")
+            bounded = False
     except (OSError, tarfile.TarError):
         return ""
     with archive:
-        for info in archive.getmembers()[:MAX_ENTRIES]:
+        if bounded and getattr(archive, "stream", False):
+            iterator = iter(archive)
+            members = list(islice(iterator, MAX_ENTRIES))
+            # Validate the remaining headers as getmembers() used to. Keep
+            # only the prefix, so corruption handling and member order stay
+            # unchanged while metadata stops growing with archive size.
+            for _ in iterator:
+                pass
+        else:
+            members = archive.getmembers()[:MAX_ENTRIES]
+        for info in members:
             if budget[0] <= 0:
                 break
             if not info.isreg() or info.size > MAX_ENTRY_BYTES:
