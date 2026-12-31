@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from core.extract.plain import extract_plain_bytes
 
@@ -81,6 +83,41 @@ class NativeTextTests(unittest.TestCase):
 
     def test_small_document_is_not_truncated_with_large_configured_cap(self):
         self._check(b"x" * (4096 + 17), cap=1024 * 1024 * 1024)
+
+    def test_fast_sha_boundaries_and_prefix_cap(self):
+        for size in (65535, 65536, 65537, 131073):
+            data = (b"sample data\n" * ((size // 12) + 1))[:size]
+            for cap in (size - 1, size, size + 1):
+                self._check(data, cap=cap)
+
+    def test_large_digest_falls_back_without_openssl_module(self):
+        data = b"fallback digest sample\n" * 6000
+        with patch.dict(sys.modules, {"_hashlib": None}):
+            self._check(data)
+            self._check(data, cap=65537)
+
+    def test_large_digest_falls_back_on_backend_error(self):
+        try:
+            import _hashlib
+        except ImportError:
+            self.skipTest("optional OpenSSL backend is not available")
+
+        with patch.object(_hashlib, "openssl_sha256", side_effect=RuntimeError("synthetic SHA provider failure")):
+            self._check(b"fallback backend error\n" * 6000)
+
+    def test_large_digest_does_not_swallow_interrupt(self):
+        try:
+            import _hashlib
+        except ImportError:
+            self.skipTest("optional OpenSSL backend is not available")
+        import afnative
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "large.txt"
+            path.write_bytes(b"interrupt sample\n" * 6000)
+            with patch.object(_hashlib, "openssl_sha256", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    afnative.read_text_digest(str(path), 20 * 1024 * 1024)
 
     def test_large_multibyte_document_crosses_read_chunk_boundary(self):
         data = ("Привет 日本語 invoice\n" * 100_000).encode("utf-8")

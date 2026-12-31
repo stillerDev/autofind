@@ -25,6 +25,7 @@
 #define AF_DEFAULT_CAP (20 * 1024 * 1024)
 #define AF_INITIAL_READ (4 * 1024)
 #define AF_READ_CHUNK (1024 * 1024)
+#define AF_FAST_SHA_MIN (64 * 1024)
 
 #ifdef _WIN32
 /* Opt into extended-length paths: without \\?\ Windows caps paths at 260
@@ -141,12 +142,43 @@ static PyObject *decode_with(PyObject *bytes, const char *enc, int *ok) {
     return text;
 }
 
+/* Large documents benefit from OpenSSL's hardware-accelerated SHA-256.
+   Reuse the immutable Python bytes already needed by the decoder; keep the
+   bundled SHA implementation for tiny inputs or an unavailable backend. No
+   persistent module/object references are retained across interpreters. */
+static PyObject *af_digest(PyObject *bytes) {
+    Py_ssize_t n = PyBytes_GET_SIZE(bytes);
+    PyObject *module = PyImport_ImportModule("_hashlib");
+    if (module) {
+        PyObject *hash = PyObject_CallMethod(module, "openssl_sha256", "O", bytes);
+        Py_DECREF(module);
+        if (hash) {
+            PyObject *digest = PyObject_CallMethod(hash, "digest", NULL);
+            Py_DECREF(hash);
+            if (digest && PyBytes_Check(digest) && PyBytes_GET_SIZE(digest) == 32)
+                return digest;
+            Py_XDECREF(digest);
+        }
+    }
+    /* Provider absence/errors can fall back; never swallow cancellation. */
+    if (PyErr_Occurred() && !PyErr_ExceptionMatches(PyExc_Exception)) return NULL;
+    PyErr_Clear();
+    SHA sha; sha_init(&sha);
+    sha_update(&sha, (const unsigned char*)PyBytes_AS_STRING(bytes), (size_t)n);
+    return sha_digest(&sha);
+}
+
 /* Takes ownership of buf; both readers below hand their buffer here. */
 static PyObject *af_finish(unsigned char *buf, size_t n) {
-    SHA sha; sha_init(&sha); sha_update(&sha, buf, n);
-    PyObject *digest = sha_digest(&sha);
+    PyObject *digest = NULL;
+    if (n < AF_FAST_SHA_MIN) {
+        /* Preserve the original small-file hot path. */
+        SHA sha; sha_init(&sha); sha_update(&sha, buf, n);
+        digest = sha_digest(&sha);
+    }
     PyObject *bytes = PyBytes_FromStringAndSize((char*)buf, (Py_ssize_t)n);
     free(buf);
+    if (bytes && n >= AF_FAST_SHA_MIN) digest = af_digest(bytes);
     if (!digest || !bytes) { Py_XDECREF(digest); Py_XDECREF(bytes); return NULL; }
 
     /* Same binary gate as extract_plain_bytes(): NUL in the first 4096 bytes. */
