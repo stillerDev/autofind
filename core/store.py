@@ -530,9 +530,9 @@ def _mirror_image_dimension(conn: sqlite3.Connection, dim: int, table: str) -> N
         )
         try:
             while rows := cursor.fetchmany(1024):
-                conn.executemany(
-                    f"INSERT OR REPLACE INTO {table}(image_id, embedding) VALUES (?, ?)",
-                    [(int(row[0]), vecstore.dequantize_vector(row[1], dim).tobytes()) for row in rows],
+                vecstore.upsert_vec_rows(
+                    conn, table, "image_id",
+                    ((int(row[0]), vecstore.dequantize_vector(row[1], dim).tobytes()) for row in rows),
                 )
         finally:
             cursor.close()
