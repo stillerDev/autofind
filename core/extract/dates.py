@@ -27,6 +27,39 @@ MONTHS: tuple[tuple[str, int], ...] = (
     ("november", 11), ("december", 12),
 )
 
+# Month names are matched as prefixes, not whole words. Keep the same table
+# order and expand the one built-in alternative (May). If the table ever
+# gains another regex or is replaced by a caller, keep the general regex path.
+_ORIGINAL_MONTHS = MONTHS
+
+
+def _build_month_prefixes() -> dict[str, tuple[tuple[str, int], ...]] | None:
+    by_first: dict[str, list[tuple[str, int]]] = {}
+    for key, value in MONTHS:
+        prefixes: tuple[str, ...]
+        if key == "\u043c\u0430[\u0439\u044f]":
+            prefixes = ("\u043c\u0430\u0439", "\u043c\u0430\u044f")
+        elif key and re.escape(key) == key:
+            prefixes = (key,)
+        else:
+            return None
+        for prefix in prefixes:
+            by_first.setdefault(prefix[0], []).append((prefix, value))
+    return {first: tuple(items) for first, items in by_first.items()}
+
+
+_MONTH_PREFIXES = _build_month_prefixes()
+
+
+def _word_month(name: str) -> int | None:
+    if MONTHS is _ORIGINAL_MONTHS and _MONTH_PREFIXES is not None and name:
+        for prefix, value in _MONTH_PREFIXES.get(name[0], ()):
+            if name.startswith(prefix):
+                return value
+        return None
+    return next((value for key, value in MONTHS if re.match(key, name)), None)
+
+
 _DIGIT_RE = re.compile(r"\d")
 
 WINDOW = 4000  # characters: the date lives in the header, not on page 40
@@ -81,7 +114,7 @@ def find_doc_date(text: str) -> str | None:
     lowered = head.lower()
     for match in WORD_RE.finditer(lowered):
         day, name, year = int(match.group(1)), match.group(2), int(match.group(3))
-        word_month = next((value for key, value in MONTHS if re.match(key, name)), None)
+        word_month = _word_month(name)
         if word_month is not None and _valid(year, word_month, day):
             return f"{year:04d}-{word_month:02d}-{day:02d}"
     return None
