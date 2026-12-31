@@ -44,6 +44,62 @@ class WorkerTextExtractionTests(unittest.TestCase):
         self.assertIsInstance(result["vector"], bytes)
         self.assertTrue(result["packed"])
 
+    def test_python_fallback_omits_decode_only_for_same_digest_or_size_policy(self):
+        from core.extract.plain import extract_plain_bytes
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "notes.txt"
+            data = b"sample document content " * 8
+            path.write_bytes(data)
+            digest = hashlib.sha256(data).digest()
+            entry = SimpleNamespace(path=str(path), size=len(data), kind="text", indexed_digest=digest)
+            config = IndexConfig(home=Path(tmp) / "home")
+            embedder = HashingEmbedder()
+            with (
+                mock.patch("core.index_extract._native_reader", return_value=None),
+                mock.patch("core.index_extract.extract_plain_bytes", wraps=extract_plain_bytes) as decode,
+            ):
+                result = _extract_text_job(entry, config, embedder=embedder)
+                self.assertEqual(result["status"], "same-content")
+                decode.assert_not_called()
+                forced = _extract_text_job(entry, config, embedder=embedder, allow_reuse=False)
+                self.assertEqual(forced["text"], normalize(data.decode()))
+                self.assertEqual(decode.call_count, 1)
+                entry.indexed_digest = bytes(32)
+                changed = _extract_text_job(entry, config, embedder=embedder)
+                self.assertEqual(changed["digest"], digest)
+                self.assertEqual(decode.call_count, 2)
+                config.content_skip_over_mb = 1
+                entry.size = 2 * 1024**2
+                result = _extract_text_job(entry, config, embedder=embedder)
+                self.assertEqual(result["status"], "no-text")
+                self.assertEqual(result["digest"], digest)
+                self.assertEqual(decode.call_count, 2)
+
+    def test_old_native_binary_receives_only_original_arguments(self):
+        text = "sample document " * 8
+        digest = hashlib.sha256(text.encode()).digest()
+        entry = SimpleNamespace(path="notes.txt", size=len(text), kind="text", indexed_digest=digest)
+        legacy = mock.Mock(return_value=(text, digest))
+        with (
+            mock.patch("core.index_extract._native_reader", return_value=legacy),
+            mock.patch("core.index_extract._native_read_hints", return_value=False),
+        ):
+            result = _extract_text_job(entry, IndexConfig())
+        self.assertEqual(result["status"], "same-content")
+        legacy.assert_called_once_with(entry.path, IndexConfig().max_file_bytes)
+
+    def test_new_native_binary_receives_digest_hint(self):
+        digest = hashlib.sha256(b"sample document").digest()
+        entry = SimpleNamespace(path="notes.txt", size=32, kind="text", indexed_digest=digest)
+        reader = mock.Mock(return_value=(None, digest))
+        with (
+            mock.patch("core.index_extract._native_reader", return_value=reader),
+            mock.patch("core.index_extract._native_read_hints", return_value=True),
+        ):
+            result = _extract_text_job(entry, IndexConfig())
+        self.assertEqual(result["status"], "same-content")
+        reader.assert_called_once_with(entry.path, IndexConfig().max_file_bytes, digest, False)
+
     def test_image_ocr_result_keeps_text_engine_boxes_and_embedding_payload(self):
         from PIL import Image
 

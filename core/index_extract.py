@@ -20,6 +20,7 @@ from .images import load_image, thumbnail_bytes, visual_features
 from .index_content import chunk_text
 from .index_image_dedupe import find_twin_image as _worker_twin_image
 from .index_image_dedupe import same_pixels as _same_pixels
+from .index_native import native_read_hints as _native_read_hints
 from .index_native import native_reader as _native_reader
 from .index_results import FileResult
 from .index_workers import worker_embedder as _worker_embedder
@@ -86,6 +87,7 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
         # Name-only entry: no read, no hash, no chunks. The filename is the
         # searchable surface, which is all a binary or unknown format offers.
         return {"status": "name-only", "digest": "", "timing": timing}
+    skip_content = bool(config.content_skip_over_mb and entry.size > config.content_skip_over_mb * 1024 * 1024)
     plain = entry.kind in PLAIN_KINDS and not str(entry.path).lower().endswith((".csv", ".tsv"))
     if plain:
         # csv/tsv are "text" to the store, but they read better row-shaped,
@@ -99,7 +101,11 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
             # One C call: wide-path CRT read, SHA-256 and the same encoding
             # ladder as extract_plain_bytes, without Python reader/encoder
             # object churn.
-            text, digest = native_read(entry.path, cap)
+            expected = known_digest if isinstance(known_digest, bytes) and len(known_digest) == 32 else None
+            if (expected is not None or skip_content) and _native_read_hints():
+                text, digest = native_read(entry.path, cap, expected, skip_content)
+            else:
+                text, digest = native_read(entry.path, cap)
             text = text or ""
         else:
             with open(entry.path, "rb") as handle:
@@ -107,7 +113,7 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
                 if len(data) == min(cap, 1 << 20) and cap > (1 << 20):
                     data += handle.read(cap - len(data))
             digest = hashlib.sha256(data).digest()  # covers the indexed prefix
-            text = extract_plain_bytes(data)
+            text = "" if skip_content or (known_digest and digest == known_digest) else extract_plain_bytes(data)
         timing["read"] = time.perf_counter() - mark
         mark = time.perf_counter()
     else:
@@ -128,7 +134,7 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
         return {"digest": digest, "status": "same-content", "timing": timing}
     # content_skip_over_mb keeps the file's name and digest searchable but
     # omits its full text — the whole point of the `autofind config` setting.
-    if config.content_skip_over_mb and entry.size > config.content_skip_over_mb * 1024 * 1024:
+    if skip_content:
         text = ""
     if not text.strip():
         return {"digest": digest, "status": "no-text", "timing": timing}

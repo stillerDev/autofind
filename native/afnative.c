@@ -169,7 +169,7 @@ static PyObject *af_digest(PyObject *bytes) {
 }
 
 /* Takes ownership of buf; both readers below hand their buffer here. */
-static PyObject *af_finish(unsigned char *buf, size_t n) {
+static PyObject *af_finish(unsigned char *buf, size_t n, PyObject *expected, int omit_text) {
     PyObject *digest = NULL;
     if (n < AF_FAST_SHA_MIN) {
         /* Preserve the original small-file hot path. */
@@ -180,6 +180,16 @@ static PyObject *af_finish(unsigned char *buf, size_t n) {
     free(buf);
     if (bytes && n >= AF_FAST_SHA_MIN) digest = af_digest(bytes);
     if (!digest || !bytes) { Py_XDECREF(digest); Py_XDECREF(bytes); return NULL; }
+
+    /* The caller can omit text only after we independently hash the bytes.
+       A digest mismatch must still decode, unless content was explicitly
+       omitted by the existing size policy. */
+    if (omit_text || (expected != Py_None &&
+            memcmp(PyBytes_AS_STRING(expected), PyBytes_AS_STRING(digest), 32) == 0)) {
+        PyObject *result = Py_BuildValue("(OO)", Py_None, digest);
+        Py_DECREF(digest); Py_DECREF(bytes);
+        return result;
+    }
 
     /* Same binary gate as extract_plain_bytes(): NUL in the first 4096 bytes. */
     size_t probe = n < 4096 ? n : 4096;
@@ -215,8 +225,12 @@ static PyObject *af_finish(unsigned char *buf, size_t n) {
     return result;
 }
 
-static int af_bad_cap(Py_ssize_t cap) {
+static int af_bad_args(Py_ssize_t cap, PyObject *expected) {
     if (cap < 0) { PyErr_SetString(PyExc_ValueError, "negative max_bytes"); return 1; }
+    if (expected != Py_None && (!PyBytes_Check(expected) || PyBytes_GET_SIZE(expected) != 32)) {
+        PyErr_SetString(PyExc_ValueError, "expected_digest must be a 32-byte SHA-256 or None");
+        return 1;
+    }
     return 0;
 }
 
@@ -238,8 +252,10 @@ static size_t af_read_size(size_t remaining) {
 static PyObject *af_read_text_digest(PyObject *self, PyObject *args) {
     PyObject *path_obj = NULL;
     Py_ssize_t cap = AF_DEFAULT_CAP;
-    if (!PyArg_ParseTuple(args, "U|n", &path_obj, &cap)) return NULL;
-    if (af_bad_cap(cap)) return NULL;
+    PyObject *expected = Py_None;
+    int omit_text = 0;
+    if (!PyArg_ParseTuple(args, "U|nOp", &path_obj, &cap, &expected, &omit_text)) return NULL;
+    if (af_bad_args(cap, expected)) return NULL;
     Py_ssize_t path_len = 0;
     wchar_t *path = af_wide_path(path_obj, &path_len);
     if (!path) return NULL;
@@ -275,7 +291,7 @@ static PyObject *af_read_text_digest(PyObject *self, PyObject *args) {
     Py_END_ALLOW_THREADS
     if (oom == 2) { free(buf); return PyErr_SetFromErrno(PyExc_OSError); }
     if (oom) { free(buf); return PyErr_NoMemory(); }
-    return af_finish(buf, n);
+    return af_finish(buf, n, expected, omit_text);
 }
 
 /* Win32 reader: CreateFileW + ReadFile with FILE_FLAG_SEQUENTIAL_SCAN. On a
@@ -283,8 +299,10 @@ static PyObject *af_read_text_digest(PyObject *self, PyObject *args) {
 static PyObject *af_read_text_digest_win32(PyObject *self, PyObject *args) {
     PyObject *path_obj = NULL;
     Py_ssize_t cap = AF_DEFAULT_CAP;
-    if (!PyArg_ParseTuple(args, "U|n", &path_obj, &cap)) return NULL;
-    if (af_bad_cap(cap)) return NULL;
+    PyObject *expected = Py_None;
+    int omit_text = 0;
+    if (!PyArg_ParseTuple(args, "U|nOp", &path_obj, &cap, &expected, &omit_text)) return NULL;
+    if (af_bad_args(cap, expected)) return NULL;
     Py_ssize_t path_len = 0;
     wchar_t *path = af_wide_path(path_obj, &path_len);
     if (!path) return NULL;
@@ -323,13 +341,13 @@ static PyObject *af_read_text_digest_win32(PyObject *self, PyObject *args) {
     Py_END_ALLOW_THREADS
     if (oom) { free(buf); return PyErr_NoMemory(); }
     if (failed) { free(buf); return PyErr_SetFromWindowsErr(0); }
-    return af_finish(buf, n);
+    return af_finish(buf, n, expected, omit_text);
 }
 
 static PyMethodDef methods[] = {
     {"read_text_digest", (PyCFunction)af_read_text_digest, METH_VARARGS,
-     "read_text_digest(path: str, max_bytes: int) -> (str | None, bytes)\n"
-     "Read a plain-text file once, return decoded text (or None for binary) and its SHA-256."},
+     "read_text_digest(path, max_bytes, expected_digest=None, omit_text=False) -> (str | None, bytes)\n"
+     "Read and hash once; omit decoding on a matching digest or explicit omit request."},
 #ifdef _WIN32
     {"read_text_digest_win32", (PyCFunction)af_read_text_digest_win32, METH_VARARGS,
      "Same result as read_text_digest, using CreateFileW + ReadFile instead of CRT stdio."},
@@ -340,4 +358,11 @@ static struct PyModuleDef module = {
     PyModuleDef_HEAD_INIT, "afnative", "AutoFind native hot path", -1, methods,
     NULL, NULL, NULL, NULL
 };
-PyMODINIT_FUNC PyInit_afnative(void) { return PyModule_Create(&module); }
+PyMODINIT_FUNC PyInit_afnative(void) {
+    PyObject *result = PyModule_Create(&module);
+    if (result && PyModule_AddIntConstant(result, "READ_HINTS", 1) < 0) {
+        Py_DECREF(result);
+        return NULL;
+    }
+    return result;
+}

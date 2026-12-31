@@ -42,6 +42,17 @@ class NativeReaderSelectionTests(unittest.TestCase):
             self.assertIs(index_native.native_text(), fake)
             self.assertEqual(index_native.native_reader()("a", 1), ("win32", b"digest"))
 
+    def test_optional_reader_capability_is_explicit(self):
+        fake = self._fake_native()
+        with (
+            mock.patch.dict(sys.modules, {"afnative": fake}),
+            mock.patch.dict(os.environ, {"AUTOFIND_NO_NATIVE": "", "AUTOFIND_NATIVE_CRT": ""}),
+        ):
+            self.assertIsNotNone(index_native.native_reader())
+            self.assertFalse(index_native.native_read_hints())
+            fake.READ_HINTS = 1
+            self.assertTrue(index_native.native_read_hints())
+
     def test_crt_switch_selects_legacy_reader(self):
         fake = self._fake_native()
         with (

@@ -7,7 +7,7 @@ from collections.abc import Callable
 from typing import Any
 
 _NATIVE: Any = None
-_NATIVE_READ: Callable[[str, int], tuple[str | None, bytes]] | None = None
+_NATIVE_READ: Callable[..., tuple[str | None, bytes]] | None = None
 
 
 def native_text() -> Any | None:
@@ -38,8 +38,13 @@ def native_text() -> Any | None:
     return _NATIVE
 
 
-def native_reader() -> Callable[[str, int], tuple[str | None, bytes]] | None:
+def native_reader() -> Callable[..., tuple[str | None, bytes]] | None:
     """Return the selected native reader, initializing selection if needed."""
     if native_text() is None:
         return None
     return _NATIVE_READ
+
+
+def native_read_hints() -> bool:
+    """The selected extension supports optional digest/omit-decode arguments."""
+    return getattr(_NATIVE, "READ_HINTS", 0) == 1

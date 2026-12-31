@@ -119,6 +119,31 @@ class NativeTextTests(unittest.TestCase):
                 with self.assertRaises(KeyboardInterrupt):
                     afnative.read_text_digest(str(path), 20 * 1024 * 1024)
 
+    def test_optional_decode_hints_match_or_omit_without_changing_digest(self):
+        import afnative
+
+        if not getattr(afnative, "READ_HINTS", 0):
+            self.skipTest("older optional extension lacks decode hints")
+        data = ("invoice sample " * 10000 + chr(0x1f642)).encode("utf-8")
+        readers = [afnative.read_text_digest]
+        if hasattr(afnative, "read_text_digest_win32"):
+            readers.append(afnative.read_text_digest_win32)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sample.txt"
+            path.write_bytes(data)
+            for read in readers:
+                for cap in (0, 37, 65537, len(data)):
+                    prefix = data[:cap]
+                    digest = hashlib.sha256(prefix).digest()
+                    with self.subTest(reader=read.__name__, cap=cap):
+                        self.assertEqual(read(str(path), cap, digest), (None, digest))
+                        self.assertEqual(read(str(path), cap, None, True), (None, digest))
+                        text, actual = read(str(path), cap, bytes(32))
+                        self.assertEqual(text or "", extract_plain_bytes(prefix))
+                        self.assertEqual(actual, digest)
+                with self.assertRaises(ValueError):
+                    read(str(path), len(data), b"wrong length")
+
     def test_large_multibyte_document_crosses_read_chunk_boundary(self):
         data = ("Привет 日本語 invoice\n" * 100_000).encode("utf-8")
         self._check(data)
