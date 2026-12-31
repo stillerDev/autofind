@@ -2959,12 +2959,73 @@ class Store:
         self._remember_sealed_fp(fp)
         return True
 
+    def _vault_maintenance_rows(self, table: str, columns: str) -> Iterable[sqlite3.Row]:
+        """Fetch one payload at a time under the maintenance writer snapshot."""
+        if os.environ.get("AUTOFIND_BOUNDED_VAULT_MAINTENANCE", "0") != "1":
+            return self.conn.execute(f"SELECT {columns} FROM {table}").fetchall()
+
+        def stream() -> Iterator[sqlite3.Row]:
+            # Callers use fixed internal table/column names. Fetch only rowid
+            # pages before processing: updating with a live scan cursor has
+            # undefined visibility, and large BLOBs must not fill a whole page.
+            last_id: int | None = None
+            while True:
+                if last_id is None:
+                    rows = self.conn.execute(f"SELECT rowid FROM {table} ORDER BY rowid LIMIT 256").fetchall()
+                else:
+                    rows = self.conn.execute(f"SELECT rowid FROM {table} WHERE rowid>? ORDER BY rowid LIMIT 256",
+                                             (last_id,)).fetchall()
+                if not rows:
+                    break
+                last_id = int(rows[-1][0])
+                for key in rows:
+                    row = self.conn.execute(f"SELECT {columns} FROM {table} WHERE rowid=?", (key[0],)).fetchone()
+                    if row is None:
+                        raise RuntimeError("vault maintenance row vanished inside writer snapshot")
+                    yield row
+
+        return stream()
+
+    @contextmanager
+    def _vault_maintenance_resources(self) -> Iterator[None]:
+        # Maintenance rewrites the whole database and then VACUUMs it. The
+        # normal writer mmap and pager cache can retain both old and new pages.
+        # Bound only this mode; random-access queries keep ordinary settings.
+        if (os.environ.get("AUTOFIND_BOUNDED_VAULT_MAINTENANCE", "0") != "1"
+                or self.conn.in_transaction):
+            yield
+            return
+        row = self.conn.execute("PRAGMA mmap_size").fetchone()
+        original = int(row[0]) if row is not None else 0
+        cache = int(self.conn.execute("PRAGMA cache_size").fetchone()[0])
+        page_size = int(self.conn.execute("PRAGMA page_size").fetchone()[0])
+        cache_bytes = -cache * 1024 if cache < 0 else cache * page_size
+        shrink_cache = cache_bytes > 4 * 1024 * 1024
+        try:
+            if original:
+                self.conn.execute("PRAGMA mmap_size=0")
+            if shrink_cache:
+                self.conn.execute("PRAGMA cache_size=-4096")
+            yield
+        except BaseException:
+            # No transaction was active on entry, so release any unfinished
+            # maintenance write before restoring resources or returning error.
+            if self.conn.in_transaction:
+                self.rollback()
+            raise
+        finally:
+            if shrink_cache:
+                self.conn.execute(f"PRAGMA cache_size={cache}")
+            if original:
+                self.conn.execute(f"PRAGMA mmap_size={original}")
+
     def seal_index(self, progress=None) -> None:
         """Encrypt content and prevent detached BM25 builders publishing plaintext."""
         with _BM25_LOCK, packed_content.LOCK:
             clear_bm25_cache()
             packed_content.clear()
-            self._seal_index_locked(progress)
+            with self._vault_maintenance_resources():
+                self._seal_index_locked(progress)
 
     def _seal_index_locked(self, progress=None) -> None:
         """Encrypt every content blob at rest and drop FTS from disk."""
@@ -2988,6 +3049,10 @@ class Store:
         # 100% while the search index (BM25) is still being re-encrypted -
         # that rebuild is part of the job, not an afterthought.
         reseal_weight = 1
+        if (os.environ.get("AUTOFIND_BOUNDED_VAULT_MAINTENANCE", "0") == "1"
+                and not self.conn.in_transaction):
+            # Keep the maintenance row set stable across bounded payload reads.
+            self.conn.execute("BEGIN IMMEDIATE")
         rows_total = (
             self.conn.execute("SELECT COUNT(*) FROM file_texts").fetchone()[0]
             + self.conn.execute("SELECT COUNT(*) FROM images").fetchone()[0]
@@ -2995,7 +3060,7 @@ class Store:
         )
         total = rows_total + reseal_weight
         done = 0
-        rows = self.conn.execute("SELECT hash, data FROM file_texts").fetchall()
+        rows = self._vault_maintenance_rows("file_texts", "hash, data")
         for row in rows:
             done += 1
             _tick(done, total, "seal")
@@ -3009,9 +3074,7 @@ class Store:
             column["name"] == "ocr_boxes"
             for column in self.conn.execute("PRAGMA table_info(images)").fetchall()
         )
-        rows = self.conn.execute(
-            "SELECT id, ocr_text, thumb" + (", ocr_boxes" if has_boxes else "") + " FROM images"
-        ).fetchall()
+        rows = self._vault_maintenance_rows("images", "id, ocr_text, thumb" + (", ocr_boxes" if has_boxes else ""))
         for row in rows:
             done += 1
             _tick(done, total, "seal")
@@ -3036,7 +3099,7 @@ class Store:
                 self.conn.execute(
                     "UPDATE images SET " + ", ".join(sets) + " WHERE id = ?", vals
                 )
-        rows = self.conn.execute("SELECT rowid AS _rid, text FROM symbols").fetchall()
+        rows = self._vault_maintenance_rows("symbols", "rowid AS _rid, text")
         for row in rows:
             done += 1
             _tick(done, total, "seal")
@@ -3086,7 +3149,8 @@ class Store:
         with _BM25_LOCK, packed_content.LOCK:
             clear_bm25_cache()
             packed_content.clear()
-            self._unseal_index_locked(progress)
+            with self._vault_maintenance_resources():
+                self._unseal_index_locked(progress)
 
     def _unseal_index_locked(self, progress=None) -> None:
         vault = vault_mod.current()
@@ -3098,6 +3162,10 @@ class Store:
                 progress(done, total, stage)
 
         fts_weight = 1
+        if (os.environ.get("AUTOFIND_BOUNDED_VAULT_MAINTENANCE", "0") == "1"
+                and not self.conn.in_transaction):
+            # Keep the maintenance row set stable across bounded payload reads.
+            self.conn.execute("BEGIN IMMEDIATE")
         rows_total = (
             self.conn.execute("SELECT COUNT(*) FROM file_texts").fetchone()[0]
             + self.conn.execute("SELECT COUNT(*) FROM images").fetchone()[0]
@@ -3105,7 +3173,7 @@ class Store:
         )
         total = rows_total + fts_weight
         done = 0
-        rows = self.conn.execute("SELECT hash, data FROM file_texts").fetchall()
+        rows = self._vault_maintenance_rows("file_texts", "hash, data")
         for row in rows:
             done += 1
             _tick(done, total, "unseal")
@@ -3119,9 +3187,7 @@ class Store:
             column["name"] == "ocr_boxes"
             for column in self.conn.execute("PRAGMA table_info(images)").fetchall()
         )
-        rows = self.conn.execute(
-            "SELECT id, ocr_text, thumb" + (", ocr_boxes" if has_boxes else "") + " FROM images"
-        ).fetchall()
+        rows = self._vault_maintenance_rows("images", "id, ocr_text, thumb" + (", ocr_boxes" if has_boxes else ""))
         for row in rows:
             done += 1
             _tick(done, total, "unseal")
@@ -3143,7 +3209,7 @@ class Store:
                 self.conn.execute(
                     "UPDATE images SET " + ", ".join(sets) + " WHERE id = ?", vals
                 )
-        rows = self.conn.execute("SELECT rowid AS _rid, text FROM symbols").fetchall()
+        rows = self._vault_maintenance_rows("symbols", "rowid AS _rid, text")
         for row in rows:
             done += 1
             _tick(done, total, "unseal")
