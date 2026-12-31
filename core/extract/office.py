@@ -349,14 +349,18 @@ def extract_epub(path: str | Path) -> str:
             try:
                 # The window caps one chapter; a bomb chapter becomes a
                 # truncated one instead of a decompression stall.
-                parts.append(_strip_markup(bounded_read(archive, name, budget)))
+                # Trim each chapter before retaining it. Otherwise final
+                # joining keeps the untrimmed and stripped book in memory.
+                part = _strip_markup(bounded_read(archive, name, budget)).strip()
+                if part:
+                    parts.append(part)
             except BudgetExhausted:
                 break  # the archive budget is spent: no further chapter fits
             except _DEATHS:
                 # One broken chapter is not the end of the book: the comment
                 # above promises to keep reading the ones after it.
                 continue
-    return "\n".join(part.strip() for part in parts if part.strip())
+    return "\n".join(parts)
 
 
 def extract_opendocument(path: str | Path) -> str:
