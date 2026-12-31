@@ -27,6 +27,8 @@ MONTHS: tuple[tuple[str, int], ...] = (
     ("november", 11), ("december", 12),
 )
 
+_DIGIT_RE = re.compile(r"\d")
+
 WINDOW = 4000  # characters: the date lives in the header, not on page 40
 
 
@@ -52,13 +54,21 @@ def find_doc_date(text: str) -> str | None:
         return None
     head = text[:WINDOW]
 
-    match = ISO_RE.search(head)
+    # Every supported format needs a Unicode decimal digit.  Avoid the
+    # three full header scans when there cannot possibly be a date.
+    if not _DIGIT_RE.search(head):
+        return None
+    has_dash = "-" in head
+    match = ISO_RE.search(head) if has_dash else None
     if match:
         year, month, day = (int(part) for part in match.groups())
         if _valid(year, month, day):
             return f"{year:04d}-{month:02d}-{day:02d}"
 
-    for match in NUMERIC_RE.finditer(head):
+    # ISO and numeric formats require their literal separators.  Word dates
+    # remain eligible regardless of punctuation, including Unicode digits.
+    numeric_matches = NUMERIC_RE.finditer(head) if has_dash or "." in head or "/" in head else ()
+    for match in numeric_matches:
         day, month, year = int(match.group(1)), int(match.group(2)), int(match.group(3))
         if year < 100:
             # Pivot on the current century: "95" is 1995, "05" is 2005. Always
