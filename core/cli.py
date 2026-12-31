@@ -1671,17 +1671,18 @@ def _cmd_watch_status(args, config: IndexConfig, db_path: Path) -> int:
             })
     finally:
         store.close()
-    # The watcher keeps a lock file with its pid while it runs.
-    alive = False
+    # The marker is evidence only when its PID can actually be checked.
+    alive = "no"
     lock = Path(str(db_path) + ".watch")
-    if lock.exists():
-        try:
-            import psutil
-            pid = int(lock.read_text(encoding="utf-8").strip() or 0)
-            alive = bool(pid) and psutil.pid_exists(pid)
-        except (ValueError, OSError, ImportError):
-            alive = lock.exists()
-    print(f"watcher alive: {'yes' if alive else 'no'}")
+    try:
+        pid = int(lock.read_text(encoding="utf-8").strip())
+        import psutil
+        alive = "yes" if pid > 0 and psutil.pid_exists(pid) else "no"
+    except FileNotFoundError:
+        pass  # the watcher may have stopped since the roots were loaded
+    except (ValueError, OSError, ImportError):
+        alive = "unknown"
+    print(f"watcher alive: {alive}")
     for root in roots:
         print(f"  root: {root}")
     return 0

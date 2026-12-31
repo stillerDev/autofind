@@ -48,3 +48,37 @@ def test_negative_dead_limit_is_rejected_without_opening_store(tmp_path,capsys):
         assert cli._cmd_finder(args,IndexConfig(home=tmp_path),db)==2
     open_store.assert_not_called()
     assert "limit" in capsys.readouterr().err
+
+
+def test_watch_status_does_not_report_invalid_pid_marker_as_running(tmp_path,capsys):
+    db,store,_=fixture(tmp_path)
+    store.get_meta.return_value='["fixture"]'
+    marker=db.with_name(db.name+".watch")
+    marker.write_text("invalid pid",encoding="utf-8")
+    with patch.object(cli,"_open_store",return_value=store):
+        assert cli._cmd_watch_status(SimpleNamespace(),IndexConfig(home=tmp_path),db)==0
+    assert "watcher alive: unknown" in capsys.readouterr().out
+
+
+def test_watch_status_distinguishes_confirmed_running_and_stale_pid(tmp_path,capsys):
+    db,store,_=fixture(tmp_path)
+    store.get_meta.return_value='["fixture"]'
+    marker=db.with_name(db.name+".watch")
+    marker.write_text("1234",encoding="utf-8")
+    with patch.object(cli,"_open_store",return_value=store), \
+            patch("psutil.pid_exists",side_effect=[True,False]) as exists:
+        for expected in ("yes","no"):
+            assert cli._cmd_watch_status(SimpleNamespace(),IndexConfig(home=tmp_path),db)==0
+            assert f"watcher alive: {expected}" in capsys.readouterr().out
+    assert exists.call_count==2
+
+
+def test_watch_status_does_not_report_watcher_confirmed_when_probe_unavailable(tmp_path,capsys):
+    db,store,_=fixture(tmp_path)
+    store.get_meta.return_value='["fixture"]'
+    marker=db.with_name(db.name+".watch")
+    marker.write_text("1234",encoding="utf-8")
+    with patch.object(cli,"_open_store",return_value=store), \
+            patch("psutil.pid_exists",side_effect=OSError("probe unavailable")):
+        assert cli._cmd_watch_status(SimpleNamespace(),IndexConfig(home=tmp_path),db)==0
+    assert "watcher alive: unknown" in capsys.readouterr().out
