@@ -213,9 +213,13 @@ function renderWalls() {
   renderWallEdit();
 }
 
+let wallRevision = 0;
+let wallWrites = Promise.resolve();
+
 function chooseWall(id) {
   const preset = WALLS.find((item) => item.id === id);
   if (!preset) return;
+  wallRevision += 1;
   applyTheme(preset);
   saveTheme(preset);
   renderWalls();
@@ -294,26 +298,37 @@ async function useWallFile(file) {
     toast(t("settings.wallTooBig", { mb: WALL_MAX_MB }));
     return;
   }
+  const revision = ++wallRevision;
   try {
     const data = await readAsDataUrl(file);
-    const saved = await api("/api/background", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ data }),
+    if (revision !== wallRevision) return;
+    // The backend stores one custom image. Serialize writes so that a slower
+    // earlier POST cannot overwrite a newer selection on disk.
+    const queued = wallWrites.catch(() => {}).then(() => {
+      if (revision !== wallRevision) return null;
+      return api("/api/background", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ data }),
+      });
     });
+    wallWrites = queued;
+    const saved = await queued;
+    if (!saved || revision !== wallRevision) return;
     let hue = DEFAULT_HUE;
     try {
       hue = hueOfImage(await loadImage(tokenUrl(saved.url))) ?? DEFAULT_HUE;
     } catch (error) {
       hue = DEFAULT_HUE; // the picture is fine, only the measuring failed
     }
+    if (revision !== wallRevision) return;
     const next = { id: "custom", wall: `url("${saved.url}")`, hue, sat: 9, fx: 0.5, fy: 0.5, scale: 1 };
     applyTheme(next);
     saveTheme(next);
     renderWalls();
     toast(t("settings.wallSaved"));
   } catch (error) {
-    toast(t("settings.wallFailed", { error: error.message }));
+    if (revision === wallRevision) toast(t("settings.wallFailed", { error: error.message }));
   }
 }
 
@@ -323,6 +338,7 @@ const editor = {
   open: false,
   image: null,
   url: null,
+  revision: 0,
 };
 
 function wallImageUrl() {
@@ -334,6 +350,7 @@ async function openWallEditor() {
   if (theme.id !== "custom") return;
   const url = wallImageUrl();
   if (!url) return;
+  const revision = ++editor.revision;
   editor.open = true;
   $("wall-editor").classList.add("open");
   syncWallZoom();
@@ -341,13 +358,15 @@ async function openWallEditor() {
   editor.url = url;
   editor.image = null;
   try {
-    editor.image = await loadImage(url);
+    const image = await loadImage(url);
+    if (editor.open && revision === editor.revision && editor.url === url) editor.image = image;
   } catch (error) {
-    editor.image = null;
+    if (revision === editor.revision) editor.image = null;
   }
 }
 
 function closeWallEditor() {
+  editor.revision += 1;
   editor.open = false;
   $("wall-editor").classList.remove("open");
 }
