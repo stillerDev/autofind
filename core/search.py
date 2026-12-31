@@ -431,6 +431,7 @@ def _suggest_term(query_text: str, best_chunk_by_file: dict) -> str | None:
     if cached and terms[0] in _SUGGEST_CACHE:
         return _SUGGEST_CACHE[terms[0]]
     best: tuple[float, str] | None = None
+    term_counts = [(term, Counter(term)) for term in terms]
     examined = 0
     # One difflib per distinct word, in rank order so ties break the way the
     # comment below promises: the reached chunks repeat the same vocabulary
@@ -444,8 +445,18 @@ def _suggest_term(query_text: str, best_chunk_by_file: dict) -> str | None:
             seen.add(word)
             if len(word) < 4 or CJK_RE.search(word):
                 continue
-            for term in terms:
+            for term, counts in term_counts:
                 if word == term:
+                    continue
+                total = len(term) + len(word)
+                # SequenceMatcher cannot exceed length or multiset overlap.
+                # Strictly improving the incumbent preserves first-word ties.
+                upper = 2.0 * min(len(term), len(word)) / total
+                if upper < 0.78 or (best is not None and upper <= best[0]):
+                    continue
+                shared = sum(min(count, word.count(char)) for char, count in counts.items())
+                upper = 2.0 * shared / total
+                if upper < 0.78 or (best is not None and upper <= best[0]):
                     continue
                 ratio = difflib.SequenceMatcher(None, term, word).ratio()
                 if ratio >= 0.78 and (best is None or ratio > best[0]):
