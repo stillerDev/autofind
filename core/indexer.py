@@ -72,7 +72,7 @@ from .index_workers import (
 from .index_workers import worker_init as _worker_init  # noqa: F401
 from .index_workers import worker_visual as _worker_visual  # noqa: F401
 from .ocr import OcrUnavailable, ocr_image, reset_fallbacks
-from .scanner import dedupe_roots, sha256_file
+from .scanner import DEFERRED_TEXT_OR_OTHER, dedupe_roots, kind_for, sha256_file
 from .store import FileWriteTransactionLost, Store
 
 Progress = Callable[[int, int, str, str], None]
@@ -153,6 +153,7 @@ def run_index(
     )
     roots, scanned_entries = scan_entries(
         roots, config, blocked, scan_errors,
+        defer_unknown=True,
         shared_seen=seen if isinstance(seen, CompactPathSet) else None,
     )
     scan_owns_seen = isinstance(seen, CompactPathSet) and len(roots) == 1
@@ -216,6 +217,11 @@ def run_index(
                         if entry.kind != "image" or store.image_payload_available(entry.path):
                             stats.skipped += 1
                             continue
+                    # Unknown in-bounds files can only be text or other. If
+                    # metadata already said unchanged, neither classification
+                    # would trigger work; avoid opening that file at all.
+                    if entry.kind == DEFERRED_TEXT_OR_OTHER:
+                        entry.kind = kind_for(entry.path)
                     if not was_new and entry.kind != "image":
                         entry.indexed_digest = existing["sha256"]
                 except Exception as exc:

@@ -18,6 +18,7 @@ def scan_entries(
     blocked: list[tuple[str, str]],
     scan_errors: list[tuple[str, str]] | None = None,
     *, shared_seen: CompactPathSet | None = None,
+    defer_unknown: bool = False,
 ) -> tuple[list[str | Path], Iterator[FileEntry]]:
     """Apply root rules and return the filtered roots plus a lazy scan iterator."""
     rules = rules_for_roots(config.home, roots)
@@ -55,6 +56,7 @@ def scan_entries(
                 # Multiple roots may overlap and apply different policies, so
                 # retain their original per-root dedup sets independently.
                 seen_paths=shared_seen if len(valid_roots) == 1 else None,
+                defer_unknown=defer_unknown,
             )
 
     return valid_roots, entries()

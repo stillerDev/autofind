@@ -173,7 +173,12 @@ def _is_probably_text(path: str | Path) -> bool:
     return _sniff_head(head)
 
 
-def kind_for(path: str | Path) -> str:
+# Only the indexing coordinator requests this advisory kind. It must resolve
+# the actual text/other classification before submitting any extraction job.
+DEFERRED_TEXT_OR_OTHER = "_deferred_text_or_other"
+
+
+def _known_kind(path: str | Path) -> str | None:
     ext = os.path.splitext(os.fspath(path))[1].lower()
     # Known kinds come first: `.ts` is both TypeScript and an MPEG transport
     # stream, and the source-code meaning is the one the index has always used.
@@ -182,6 +187,13 @@ def kind_for(path: str | Path) -> str:
         return known
     if ext in MEDIA_EXT:
         return "other"  # audio/video: the one family we never text-sniff
+    return None
+
+
+def kind_for(path: str | Path) -> str:
+    known = _known_kind(path)
+    if known is not None:
+        return known
     return "text" if _is_probably_text(path) else "other"
 
 
@@ -241,6 +253,7 @@ def iter_entries(
     extra_ignore: IgnoreSet | None = None,
     scan_errors: list[tuple[str, str]] | None = None,
     seen_paths: set[str] | CompactPathSet | None = None,
+    *, defer_unknown: bool = False,
 ) -> Iterator[FileEntry]:
     """Yield supported files under every root, skipping noise directories.
 
@@ -250,6 +263,11 @@ def iter_entries(
     With `respect_ignore` on, `.gitignore` / `.cursorignore` / `.autofindignore`
     are honoured: an ignored directory is pruned from the walk (git semantics —
     nothing inside can be re-included) and ignored files never reach the index.
+
+    The index coordinator may defer unknown extensions only inside size
+    bounds: either possible result (text or other) is admitted. No standalone
+    scanner/watcher caller opts in; changed files must be classified before
+    extraction and out-of-bounds unknowns still need immediate sniffing.
 
     The walk uses `os.scandir` directly: on Windows the directory listing
     already carries size, mtime and file/dir type, so per-file `stat()`,
@@ -354,7 +372,10 @@ def iter_entries(
                     continue
                 if entry.is_symlink() and not _passes_privacy(str(Path(full).resolve()), privacy, skipped, categories):
                     continue
-                kind = kind_for(path)
+                if defer_unknown and min_bytes <= stat.st_size <= max_bytes:
+                    kind = _known_kind(path) or DEFERRED_TEXT_OR_OTHER
+                else:
+                    kind = kind_for(path)
                 if kind != "other" and (stat.st_size < min_bytes or stat.st_size > max_bytes):
                     continue
                 if compact_prefix is not None and isinstance(seen, CompactPathSet):
