@@ -1621,6 +1621,10 @@ def _cmd_pin_top(args, config: IndexConfig, db_path: Path) -> int:
 
 
 def _cmd_tag(args, config: IndexConfig, db_path: Path) -> int:
+    tag = " ".join(str(args.tag or "").split())[:64]
+    if not tag:
+        print("tag required", file=sys.stderr)
+        return 2
     if not db_path.exists():
         print(f"no index at {db_path}", file=sys.stderr)
         return 2
@@ -1637,9 +1641,9 @@ def _cmd_tag(args, config: IndexConfig, db_path: Path) -> int:
         if not file_id:
             print(f"not in the index: {target}", file=sys.stderr)
             return 1
-        store.set_tag(file_id, args.tag, on=not args.off)
+        store.set_tag(file_id, tag, on=not args.off)
         store.commit()
-        print(("tag removed" if args.off else "tagged") + f": {args.tag}")
+        print(("tag removed" if args.off else "tagged") + f": {tag}")
     finally:
         store.close()
     return 0
@@ -2077,8 +2081,8 @@ def _cmd_alias(args, config: IndexConfig, db_path: Path) -> int:
             else:
                 print(f"forgot {args.drop}" if gone else "no such alias")
             return 0 if gone else 1
-        if args.alias and args.expand:
-            item = teach(store, args.alias, args.expand)
+        if args.alias is not None or args.expand is not None:
+            item = teach(store, args.alias or "", args.expand or "")
             if args.json:
                 print(json.dumps(item, ensure_ascii=False))
             else:

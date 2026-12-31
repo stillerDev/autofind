@@ -3,7 +3,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from core.cli import _cmd_export, _cmd_open_top, _results_markdown, _top_hit
+from core.cli import _cmd_alias, _cmd_export, _cmd_open_top, _cmd_tag, _results_markdown, _top_hit
 from core.config import IndexConfig
 from core.embed import HashingEmbedder
 from core.indexer import run_index
@@ -63,3 +63,37 @@ def test_open_top_reports_os_failure_without_false_success(tmp_path, capsys):
     with patch("core.cli.os.startfile", side_effect=OSError("file unavailable"), create=True):
         assert _cmd_open_top(SimpleNamespace(query="budget"), config, db) != 0
     assert "cannot open" in capsys.readouterr().err
+
+
+def test_empty_cli_tag_is_not_reported_as_success(tmp_path, capsys):
+    config, db, _, path = _fixture(tmp_path)
+    assert _cmd_tag(SimpleNamespace(target=str(path), tag="  \t ", off=False), config, db) != 0
+    output = capsys.readouterr()
+    assert "tag required" in output.err
+    assert "tagged" not in output.out
+
+
+def test_cli_tag_reports_the_normalized_saved_value(tmp_path, capsys):
+    config, db, embedder, path = _fixture(tmp_path)
+    assert _cmd_tag(SimpleNamespace(target=str(path), tag="  Quarterly   review  ", off=False),
+                    config, db) == 0
+    assert capsys.readouterr().out.strip() == "tagged: Quarterly review"
+    store = Store(db, embedder.name, embedder.dim, readonly=True)
+    try:
+        assert store.all_tags() == [{"tag": "Quarterly review", "count": 1}]
+    finally:
+        store.close()
+
+
+def test_explicit_alias_with_empty_expansion_is_an_error_not_listing(tmp_path, capsys):
+    config, db, _, _ = _fixture(tmp_path)
+    for expand in (None, ""):
+        assert _cmd_alias(SimpleNamespace(alias="budget", expand=expand, drop=None, json=True),
+                          config, db) != 0
+        output = capsys.readouterr()
+        assert "alias and expansion are both required" in output.err
+        assert not output.out
+    # Omitting both remains the list command.
+    assert _cmd_alias(SimpleNamespace(alias=None, expand=None, drop=None, json=True),
+                      config, db) == 0
+    assert json.loads(capsys.readouterr().out) == {"xyzalias": "budget"}
