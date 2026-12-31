@@ -230,6 +230,7 @@ langSelect.addEventListener("change", () => {
   const code = langSelect.value === "auto" ? currentLang() : langSelect.value;
   if (I18N[code] && code !== currentLang()) setLang(code);
   applyMinimalLanguage();
+  syncSetupLang();
 });
 
 /* Capture a global chord either sequentially (Alt, then Space) or held
@@ -1043,7 +1044,12 @@ function syncSetupLang() {
 }
 document.querySelectorAll("#setup-lang [data-lang]").forEach((chip) => {
   chip.addEventListener("click", () => {
-    if (setLang(chip.dataset.lang)) syncSetupLang();
+    setLang(chip.dataset.lang);
+    // Setup and full settings share the same explicit preference.
+    remember("autofind.minimal.lang", chip.dataset.lang);
+    langSelect.value = chip.dataset.lang;
+    applyMinimalLanguage();
+    syncSetupLang();
   });
 });
 syncSetupLang();
