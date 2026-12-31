@@ -820,6 +820,24 @@ def _listing_path_prefix(index, positions: np.ndarray, keep: int) -> list[int]:
     return nsmallest(keep, map(int, positions), key=key)
 
 
+def _cold_scoped_order(index, positions: np.ndarray, sort: str, keep: int) -> list[int] | None:
+    """A narrow first listing need not construct a global sorted name/time view."""
+    if len(index) < 8192 or len(positions) > min(2048, len(index) // 32):
+        return None
+    if sort == "name" and index._name_order is None:
+        # Match the comparator used by the selected NameIndex order mode.
+        name_key = index.lower if nameindex.bounded_name_memory_enabled() else lambda i: index.name(i).lower()
+        return sorted(positions.tolist(), key=lambda i: (name_key(i), index.path(i)))[:max(0, keep)]
+    if sort == "newest" and index._newest_order is None:
+        # NaN's non-transitive comparison may affect even valid rows in a
+        # whole-index sort. Keep the canonical fallback for malformed times.
+        if np.isnan(index.mtimes).any():
+            return None
+        return sorted(positions.tolist(),
+                      key=lambda i: (-index.mtimes[i], index.path(i)))[:max(0, keep)]
+    return None
+
+
 def _listing(
     store: Store,
     parsed: ParsedQuery,
@@ -980,9 +998,11 @@ def _listing(
         elif sort == "best":
             selected = _listing_path_prefix(index, matched_positions, keep)
         else:
-            order = index.name_order if sort == "name" else index.newest_order
-            ordered = np.frombuffer(order, dtype=np.uint32)
-            selected = ordered[matched[ordered]][:max(0, keep)].tolist()
+            selected = _cold_scoped_order(index, matched_positions, sort, keep)
+            if selected is None:
+                order = index.name_order if sort == "name" else index.newest_order
+                ordered = np.frombuffer(order, dtype=np.uint32)
+                selected = ordered[matched[ordered]][:max(0, keep)].tolist()
         if selected is not None:
             return _listing_hits_for_positions(
                 store, index, selected, len(matched_positions), skip
