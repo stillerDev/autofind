@@ -233,13 +233,25 @@ async function runSearch(options = {}) {
   }
 }
 
-function clearChip(source) {
+function clearChip(source, kind) {
   const input = $("q");
   if (!source) return;
-  const token = filterTokens(input.value).find((item) => item.raw === source);
-  input.value = (token
-    ? input.value.slice(0, token.start) + " " + input.value.slice(token.end)
-    : input.value.replace(source, " ")).trim();
+  if (kind === "alias") {
+    // Match the dictionary's whole-word behavior, including case, and leave
+    // explicit key:value tokens intact even if their values contain the alias.
+    const escaped = source.replace(/[.*+?^$()|[\]\\{}]/g, "\\$&");
+    const pattern = new RegExp("(?<![\\p{L}\\p{N}_:-])" + escaped + "(?![\\p{L}\\p{N}_-])", "giu");
+    const protectedSpans = querySegments(input.value)
+      .filter((segment) => !/^-?"/.test(segment.raw) && segment.raw.includes(":"));
+    input.value = input.value.replace(pattern, (match, offset) =>
+      protectedSpans.some((segment) => segment.start < offset + match.length && offset < segment.end)
+        ? match : "").trim();
+  } else {
+    const token = filterTokens(input.value).find((item) => item.raw === source);
+    input.value = (token
+      ? input.value.slice(0, token.start) + " " + input.value.slice(token.end)
+      : input.value.replace(source, " ")).trim();
+  }
   clearTimeout(state.timer);
   runSearch();
   input.focus();

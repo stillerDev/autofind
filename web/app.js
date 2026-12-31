@@ -2751,7 +2751,7 @@ function wireFeatures() {
     const remove = event.target.closest("[data-chip-remove]");
     if (remove) {
       const chip = chips[Number(remove.dataset.chipRemove)];
-      if (chip) clearChip(chip.source || chip.raw);
+      if (chip) clearChip(chip.source || chip.raw, chip.kind);
       return;
     }
     const edit = event.target.closest("[data-chip-edit]");

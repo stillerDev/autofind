@@ -61,3 +61,14 @@ test("removing a real chip leaves its same text inside a quoted phrase intact",(
   vm.runInContext('clearChip("type:pdf")',f.ctx);
   assert.equal(f.q.value,'"literal type:pdf text"');
 });
+
+test("removing an alias chip removes its real case-insensitive words, not substrings or filter values",()=>{
+  const f=tokenFixture('cvs CV in:"C:\\cv files" cv-notes cv');
+  vm.runInContext('clearChip("cv","alias")',f.ctx);
+  assert.equal(f.q.value.replace(/\s+/g," "), 'cvs in:"C:\\cv files" cv-notes');
+});
+test("removing a stale alias chip cannot alter a similar longer word or protected path",()=>{
+  const f=tokenFixture('cvs in:"C:\\cv files"');
+  vm.runInContext('clearChip("cv","alias")',f.ctx);
+  assert.equal(f.q.value,'cvs in:"C:\\cv files"');
+});
