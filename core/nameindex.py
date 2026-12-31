@@ -111,21 +111,22 @@ def _score(needle: str, hay: str) -> float | None:
         score += 30.0 * (len(needle) / max(len(hay), 1))
         return score
 
+    # str.find advances directly to the next matched character in C.
+    # Preserve the greedy subsequence and the addition order, but do not
+    # walk every skipped codepoint in Python (especially long Unicode names).
     score = 0.0
-    index = 0
     run = 0
+    previous = -1
     length = len(needle)
-    for offset, ch in enumerate(hay):
-        if index < length and ch == needle[index]:
-            index += 1
-            run += 1
-            score += 6.0 + 2.0 * run
-            if offset == 0 or hay[offset - 1] in " ._-(":
-                score += 8.0
-        else:
-            run = 0
-    if index < length:
-        return None
+    for ch in needle:
+        position = hay.find(ch, previous + 1)
+        if position < 0:
+            return None
+        run = run + 1 if position == previous + 1 else 1
+        score += 6.0 + 2.0 * run
+        if position == 0 or hay[position - 1] in " ._-(":
+            score += 8.0
+        previous = position
     # Every skipped character is a small penalty, so "app" prefers App.tsx.
     return max(score - 0.4 * (len(hay) - length), 1.0)
 
