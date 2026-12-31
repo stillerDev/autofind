@@ -2857,9 +2857,9 @@ class Store:
                 return None
         try:
             # The stamps move on any commit — this process's or the indexer's —
-            # and cost two stat() calls. `SELECT COUNT(*), MAX(id) FROM chunks`
-            # answered the same question for 3.7 ms on a 100k-chunk index,
-            # which was 13% of a warm query.
+            # and cost two stat() calls. Identical keys can bypass the
+            # structural fingerprint query entirely; when it does run,
+            # count and maximum still identify the same chunk snapshot.
             key = cache_key
         except sqlite3.Error:
             return None
@@ -3107,7 +3107,13 @@ class Store:
         tokenizer has no postings for the terms the current one emits, and
         serving it would look like a ranking bug rather than a stale cache.
         """
-        row = self.conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM chunks").fetchone()
+        # Keep a single statement/read snapshot, while letting SQLite use
+        # its fast B-tree count and primary-key MAX separately. Combining
+        # these aggregates in one scan disables both optimizations.
+        row = self.conn.execute(
+            "SELECT (SELECT COUNT(*) FROM chunks), "
+            "COALESCE((SELECT MAX(id) FROM chunks), 0)"
+        ).fetchone()
         revision = _meta(self.conn, "bm25_content_revision")
         legacy = (int(bm25mod.BM25_LAYOUT), int(row[0]), int(row[1]), int(revision or 0))
         if clock is not None:
