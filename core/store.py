@@ -4095,33 +4095,43 @@ def reclassify_kinds(db_path: Path) -> int:
         # concurrent delete/insert can reuse an id after the SELECT; updating
         # that id from an obsolete pathname would misclassify another file.
         conn.execute("BEGIN IMMEDIATE")
-        rows = conn.execute(
-            "SELECT r.id, d.path || ? || r.name, r.kind FROM file_rows r "
-            "JOIN dirs d ON d.dir_id = r.dir_id",
-            ("\\",),
-        ).fetchall()
-        updates = []
-        for file_id, path, kind in rows:
-            # Only extension rules are deterministic from the stored row. The
-            # old code called kind_for(), which content-sniffs unknown suffixes
-            # by opening the file: 20,901 open() calls measured 11.5 s of the
-            # 15.1 s this pass took on a 52k-file index. That sniff already ran
-            # at index time, and re-running it cannot pick up a new *text
-            # extension* - those live in the tables below.
-            ext = Path(path).suffix.lower()
-            fresh = KIND_BY_EXT.get(ext)
-            if fresh is None and ext in MEDIA_EXT:
-                fresh = "other"
-            if fresh is None or fresh == kind:
-                continue
-            updates.append((fresh, file_id))
-        if updates:
-            conn.executemany("UPDATE file_rows SET kind = ? WHERE id = ?", updates)
+        changed = 0
+        last_id: int | None = None
+        # A page is fully consumed before writing to its rows. The enclosing
+        # writer reservation keeps the set of IDs stable across every page;
+        # only kind changes, so keyset order cannot skip or duplicate rows.
+        prefix = ("SELECT r.id,d.path || ? || r.name,r.kind FROM file_rows r "
+                  "JOIN dirs d ON d.dir_id=r.dir_id ")
+        while True:
+            if last_id is None:
+                rows = conn.execute(prefix + "ORDER BY r.id LIMIT ?", ("\\", 1024)).fetchall()
+            else:
+                rows = conn.execute(prefix + "WHERE r.id>? ORDER BY r.id LIMIT ?",
+                                    ("\\", last_id, 1024)).fetchall()
+            if not rows:
+                break
+            last_id = int(rows[-1][0])
+            updates = []
+            for file_id, path, kind in rows:
+                # Only extension rules are deterministic from the stored row.
+                # Indexing already sniffed unknown suffixes; do not reopen user
+                # files during startup merely to reapply extension mappings.
+                ext = Path(path).suffix.lower()
+                fresh = KIND_BY_EXT.get(ext)
+                if fresh is None and ext in MEDIA_EXT:
+                    fresh = "other"
+                if fresh is None or fresh == kind:
+                    continue
+                updates.append((fresh, file_id))
+            if updates:
+                conn.executemany("UPDATE file_rows SET kind = ? WHERE id = ?", updates)
+                changed += len(updates)
+        if changed:
             # Kind is part of the persisted name index and facets, even when
             # row counts, ids and file timestamps are unchanged.
             _set_meta(conn, "name_path_revision", str(int(_meta(conn, "name_path_revision") or 0) + 1))
         conn.commit()
-        return len(updates)
+        return changed
     except BaseException:
         conn.rollback()
         raise

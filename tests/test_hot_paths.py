@@ -224,10 +224,10 @@ class ReclassifyTests(unittest.TestCase):
         # indexed; only deterministic extension rules can change here.
         conn = Mock()
         conn.execute.return_value.fetchone.return_value = None  # missing name revision
-        conn.execute.return_value.fetchall.return_value = [
+        conn.execute.return_value.fetchall.side_effect = [[
             (1, "C:\\docs\\notes.zzunknown", "other"),
             (2, "C:\\src\\main.rs", "other"),
-        ]
+        ], []]
         with patch.object(store_mod.sqlite3, "connect", return_value=conn), \
                 patch.object(scanner_mod, "_is_probably_text",
                              side_effect=AssertionError("opened a file")):
@@ -240,10 +240,10 @@ class ReclassifyTests(unittest.TestCase):
     def test_current_extension_rules_are_applied(self):
         conn = Mock()
         conn.execute.return_value.fetchone.return_value = None  # missing name revision
-        conn.execute.return_value.fetchall.return_value = [
+        conn.execute.return_value.fetchall.side_effect = [[
             (1, "C:\\docs\\notes.md", "other"),
             (2, "C:\\docs\\main.py", "code"),
-        ]
+        ], []]
         with patch.object(store_mod.sqlite3, "connect", return_value=conn):
             changed = store_mod.reclassify_kinds(Path("C:\\tmp\\index.db"))
         self.assertEqual(changed, 1)
