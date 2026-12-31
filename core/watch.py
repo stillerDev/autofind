@@ -18,12 +18,14 @@ watcher skips the cycle rather than fighting for the SQLite write lock.
 
 from __future__ import annotations
 
+import math
 import os
 import struct
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from array import array
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -36,7 +38,60 @@ from .indexer import run_index
 from .store import Store
 from .store_metadata import iter_file_path_rows
 
-Snapshot = dict[str, tuple[int, float]]
+Stamp = tuple[int, float]
+
+
+class _CompactSnapshot(Mapping[str, Stamp]):
+    """Ordered path map with fixed-width stat values instead of per-file tuples."""
+
+    __slots__ = ("_exceptional", "_mtimes", "_paths", "_positions", "_sizes")
+
+    def __init__(self) -> None:
+        self._positions: dict[str, int] = {}
+        self._paths: list[str] = []
+        self._sizes = array("q")
+        self._mtimes = array("d")
+        self._exceptional: dict[int, Stamp] = {}
+
+    def __len__(self) -> int:
+        return len(self._paths)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._paths)
+
+    def __contains__(self, path: object) -> bool:
+        return path in self._positions
+
+    def __getitem__(self, path: str) -> Stamp:
+        index = self._positions[path]
+        if index in self._exceptional:
+            return self._exceptional[index]
+        return self._sizes[index], self._mtimes[index]
+
+    def __setitem__(self, path: str, stamp: Stamp) -> None:
+        index = self._positions.get(path)
+        if index is None:
+            index = len(self._paths)
+            self._positions[path] = index
+            self._paths.append(path)
+            self._sizes.append(0)
+            self._mtimes.append(0.0)
+        size, mtime = stamp
+        if (type(size) is int and -(1 << 63) <= size < (1 << 63)
+                and type(mtime) is float and not math.isnan(mtime)):
+            self._sizes[index] = size
+            self._mtimes[index] = mtime
+            self._exceptional.pop(index, None)
+        else:
+            # Unusual/mock stamps retain exact Python equality/identity.
+            self._exceptional[index] = stamp
+
+    def canonical_path(self, path: str) -> str:
+        index = self._positions.get(path)
+        return self._paths[index] if index is not None else path
+
+
+Snapshot = dict[str, Stamp] | _CompactSnapshot
 MAX_PENDING_EVENTS = 16_384
 
 
@@ -289,19 +344,22 @@ class Watcher:
 
     def _snapshot(self, previous: Snapshot | None = None) -> Snapshot:
         now = time.time()
-        state: Snapshot = {}
+        compact = os.environ.get("AUTOFIND_COMPACT_WATCH_SNAPSHOT", "0") == "1"
+        state: Snapshot = _CompactSnapshot() if compact else {}
         errors: list[tuple[str, str]] = []
         _roots, entries = scan_entries(self.roots, self.config, [], errors)
         for entry in entries:
             if not self._owns(entry.path):
                 continue
+            path = (previous.canonical_path(entry.path)
+                    if compact and isinstance(previous, _CompactSnapshot) else entry.path)
             if now - entry.mtime < self.settle:
                 # A file still being written is not a deletion. Keep its old
                 # stamp until settled, so the next stable snapshot detects it.
-                if previous is not None and entry.path in previous:
-                    state[entry.path] = previous[entry.path]
+                if previous is not None and path in previous:
+                    state[path] = previous[path]
                 continue
-            state[entry.path] = (entry.size, entry.mtime)
+            state[path] = (entry.size, entry.mtime)
         self._scan_errors = errors
         if previous is not None:
             failed_roots = [root for root, _ in errors]
