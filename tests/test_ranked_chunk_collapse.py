@@ -1,0 +1,83 @@
+"""Broad chunk ranking can collapse SQL metadata without losing evidence."""
+import random
+import sqlite3
+from unittest.mock import patch
+
+import pytest
+
+from core import search
+from core.embed import HashingEmbedder
+from core.store import Store
+
+
+@pytest.fixture
+def store_and_ids(tmp_path):
+    e = HashingEmbedder()
+    with Store(tmp_path / "index.db", e.name, e.dim, ram_bm25=False) as store:
+        for i in range(50):
+            chunks = [f"invoice project doc{i} section{j} " + ("report " * (1 + j % 4))
+                      for j in range(50)]
+            store.replace_chunks(
+                store.upsert_file(str(tmp_path / f"file{i}.txt"), 100+i, i, f"hash{i}", "text"),
+                chunks,
+            )
+        store.commit()
+        ids = [row[0] for row in store.conn.execute("SELECT id FROM chunks")]
+        random.Random(23).shuffle(ids)
+        ids = [ids[19], 999999, *ids, ids[19], ids[4]]
+        yield store, e, ids
+
+
+def expected_rows(store, ids, include_text):
+    all_rows = store.chunk_rows(ids, include_text=include_text)
+    seen = set()
+    expected = {}
+    for chunk_id in ids:
+        row = all_rows.get(chunk_id)
+        if row is not None and row["file_id"] not in seen:
+            seen.add(row["file_id"])
+            expected[chunk_id] = row
+    return expected
+
+
+@pytest.mark.parametrize("include_text", [True, False])
+@pytest.mark.parametrize("count", [16, 200, 2000])
+def test_first_rank_per_file_matches_reference(store_and_ids, include_text, count):
+    store, _e, ids = store_and_ids
+    ids = ids[:count]
+    expected = expected_rows(store, ids, include_text)
+    assert store.chunk_rows(ids, include_text=include_text, first_per_file=True) == expected
+
+    connection = store.conn
+
+    class NoJSON:
+        def execute(self, sql, args=()):
+            if "json_each" in sql:
+                raise sqlite3.OperationalError("no such table: json_each")
+            return connection.execute(sql, args)
+
+    with patch.object(store, "conn", NoJSON()):
+        assert store.chunk_rows(ids, include_text=include_text, first_per_file=True) == expected
+
+
+def test_rank_collapse_crosses_batches_and_preserves_page(store_and_ids):
+    store, e, ids = store_and_ids
+    results = [(cid, 1.0 / (i + 1)) for i, cid in enumerate(ids)]
+    old = Store.chunk_rows
+
+    def baseline(self, ids, *, include_text=True, first_per_file=False):
+        return old(self, ids, include_text=include_text, first_per_file=False)
+
+    for include_text in (True, False):
+        with patch.object(Store, "chunk_rows", baseline):
+            expected = search._files_from_chunks(store, results, include_text=include_text)
+        assert search._files_from_chunks(store, results, include_text=include_text) == expected
+    for q in (
+        "invoice mode:exhaustive", '"invoice project" mode:exhaustive',
+        "content:invoice mode:exhaustive", "invoice -content:unmatched mode:exhaustive",
+        "invoice", "notexistzzqq",
+    ):
+        for offset in (0, 7):
+            with patch.object(Store, "chunk_rows", baseline):
+                expected = search.search_page(store, e, q, limit=12, offset=offset)
+            assert search.search_page(store, e, q, limit=12, offset=offset) == expected

@@ -991,10 +991,13 @@ def _files_from_chunks(store: Store, results: Sequence[tuple[int, float]], *, in
     """Collapse a chunk ranking to file ids, keeping the best chunk per file."""
     ids = [chunk_id for chunk_id, _ in results]
     rows = {}
+    # Let SQLite collapse a broad ranked pool before transferring repeated
+    # file metadata and inflating text. The usual 50/200-candidate pool
+    # retains its simpler indexed lookup (measured cheaper on short docs).
+    collapse = len(ids) >= 256
     for start in range(0, len(ids), 2000):
         batch = ids[start:start + 2000]
-        rows.update(store.chunk_rows(batch) if include_text else
-                    store.chunk_rows(batch, include_text=False))
+        rows.update(store.chunk_rows(batch, include_text=include_text, first_per_file=collapse))
     ordered: list[int] = []
     seen: set[int] = set()
     best_chunk: dict[int, object] = {}

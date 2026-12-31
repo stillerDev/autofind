@@ -3443,23 +3443,53 @@ class Store:
         # opened without the extension (or with a vec table of another width).
         return image_vector_ops.search_blob_vectors(self.conn, query_vector, limit)
 
-    def chunk_rows(self, ids: Iterable[int], *, include_text: bool = True) -> dict[int, dict]:
+    def chunk_rows(
+        self, ids: Iterable[int], *, include_text: bool = True, first_per_file: bool = False,
+    ) -> dict[int, dict]:
         """Chunk metadata plus its text slice, keyed by chunk id.
 
         The text is cut from the file's stored blocks: a chunk is ~1 200 chars
         inside a 16 384-char block, so a query inflates one block per hit
-        instead of the whole document.
+        instead of the whole document. Ranked callers can keep only the first
+        requested chunk of each file, before decoding any of its text.
         """
         ids = list(ids)
         if not ids:
             return {}
-        placeholders = ",".join("?" * len(ids))
-        rows = self.conn.execute(
-            f"SELECT c.id, c.ord, c.start, c.len, f.id AS file_id, f.path, f.kind, "
-            f"f.size, f.mtime, f.text_hash "
-            f"FROM chunks c JOIN files f ON f.id = c.file_id WHERE c.id IN ({placeholders})",
-            ids,
-        ).fetchall()
+        rows = None
+        if first_per_file and len(ids) >= 32:
+            # JSON table carries the exact incoming rank in its array key;
+            # SQLite's documented bare-column MIN rule selects c.id from
+            # the unique minimum rank of each file.
+            try:
+                rows = self.conn.execute(
+                    "WITH chosen AS ("
+                    "SELECT c.id, min(CAST(j.key AS INTEGER)) AS rank "
+                    "FROM json_each(?) j JOIN chunks c ON c.id=j.value "
+                    "GROUP BY c.file_id) "
+                    "SELECT c.id,c.ord,c.start,c.len,f.id AS file_id,f.path,f.kind,f.size,f.mtime,f.text_hash "
+                    "FROM chosen JOIN chunks c ON c.id=chosen.id JOIN files f ON f.id=c.file_id",
+                    (json.dumps([int(chunk_id) for chunk_id in ids], separators=(",", ":")),),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                rows = None
+        if rows is None:
+            placeholders = ",".join("?" * len(ids))
+            rows = self.conn.execute(
+                f"SELECT c.id, c.ord, c.start, c.len, f.id AS file_id, f.path, f.kind, "
+                f"f.size, f.mtime, f.text_hash "
+                f"FROM chunks c JOIN files f ON f.id = c.file_id WHERE c.id IN ({placeholders})",
+                ids,
+            ).fetchall()
+            if first_per_file and len(rows) > 1 and len({row["file_id"] for row in rows}) < len(rows):
+                by_id = {row["id"]: row for row in rows}
+                seen = set()
+                rows = []
+                for chunk_id in ids:
+                    row = by_id.get(chunk_id)
+                    if row is not None and row["file_id"] not in seen:
+                        seen.add(row["file_id"])
+                        rows.append(row)
         texts = self.text_rows({row["text_hash"] for row in rows}) if include_text else {}
         out: dict[int, dict] = {}
         for row in rows:
