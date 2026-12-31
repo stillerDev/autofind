@@ -1483,34 +1483,6 @@ def _rank(
 
     text_filter = _text_filter(parsed)
 
-    # File metadata for every candidate, including fuzzy-only files that have no
-    # chunk in the pool.
-    file_rows: dict[int, Any] = {
-        int(row["file_id"]): row for row in chunk_rows.values()
-    }
-    missing = {
-        file_id
-        for file_id in (
-            *lexical_files, *tri_files, *semantic_files, *fuzzy_files_ids(fuzzy),
-            *regex_files, *symbol_files,
-        )
-        if file_id not in file_rows
-    }
-    if plan is not None:
-        for plan_row in plan.rows:
-            fid = int(plan_row["id"])
-            if fid in missing:
-                file_rows[fid] = {"path": plan_row["path"], "kind": plan_row["kind"],
-                                  "size": plan_row["size"], "mtime": plan_row["mtime"], "file_id": fid}
-                missing.remove(fid)
-    missing_ids = list(missing)
-    for start in range(0, len(missing_ids), 2000):
-        for file_row in store.file_rows_by_ids(missing_ids[start:start + 2000]):
-            file_rows[int(file_row["id"])] = {
-                "path": file_row["path"], "kind": file_row["kind"], "size": file_row["size"],
-                "mtime": file_row["mtime"], "file_id": file_row["id"],
-            }
-
     # `in:` pushdown: the scope is resolved against the in-memory path index
     # (one C-level byte scan) and out-of-scope files are dropped before fusion.
     # Without this a narrow folder burns pool slots on files `matches()` would
@@ -1538,6 +1510,31 @@ def _rank(
         if fuzzy:
             # nameindex.search returns (file_id, score) tuples, not dict rows.
             fuzzy = [row for row in fuzzy if int(row[0]) in scope_ids]
+
+    # The same ranked candidates drive metadata lookup and later filtering.
+    # Folder scope has already removed out-of-scope channel entries, but
+    # allowed() still checks every canonical file path and metadata filter.
+    candidate_ids = set(lexical_files) | set(tri_files) | set(semantic_files) | {
+        fid for fid, _ in fuzzy
+    } | set(regex_files) | set(symbol_files)
+    file_rows: dict[int, Any] = {
+        fid: row for row in chunk_rows.values()
+        if (fid := int(row["file_id"])) in candidate_ids
+    }
+    missing = candidate_ids.difference(file_rows)
+    if plan is not None:
+        for plan_row in plan.rows:
+            fid = int(plan_row["id"])
+            if fid in missing:
+                file_rows[fid] = plan_row
+                missing.remove(fid)
+    missing_ids = list(missing)
+    for start in range(0, len(missing_ids), 2000):
+        for file_row in store.file_rows_by_ids(missing_ids[start:start + 2000], include_name=False):
+            # Keep the canonical SQLite row instead of copying its fields
+            # into another per-hit dict. No name-index snapshot substitutes
+            # for the current database metadata.
+            file_rows[int(file_row["id"])] = file_row
 
     # Document-date mode: `since` also matches the date the document claims
     # for itself, so a receipt screenshotted yesterday still surfaces when it
@@ -1570,9 +1567,6 @@ def _rank(
     # Facets over every candidate that survives the filters — not just the
     # sliced page — so `type:` tabs can show real counts, the way kensaku
     # counts its matched set.
-    candidate_ids = set(lexical_files) | set(tri_files) | set(semantic_files) | {
-        fid for fid, _ in fuzzy
-    } | set(regex_files) | set(symbol_files)
     allowed_ids = {fid for fid in candidate_ids if allowed(fid)}
     # Tags and collections are a set of file ids the index already knows. The
     # intersection happens here, before the facets, so the tab counts describe

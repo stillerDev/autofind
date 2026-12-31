@@ -4140,13 +4140,16 @@ class Store:
                 index[key] = int(row["id"])
         return {path: index[key] for path, key in wanted.items() if key in index}
 
-    def file_rows_by_ids(self, ids: Iterable[int]) -> list[sqlite3.Row]:
+    def file_rows_by_ids(self, ids: Iterable[int], *, include_name: bool = True) -> list[sqlite3.Row]:
         ids = list(ids)
         if not ids:
             return []
         placeholders = ",".join("?" * len(ids))
+        # Ranked search derives the basename from the canonical path and
+        # never needs a second name string in its retained metadata rows.
+        fields = "id, path, name, kind, size, mtime" if include_name else "id, path, kind, size, mtime"
         return self.conn.execute(
-            f"SELECT id, path, name, kind, size, mtime FROM files WHERE id IN ({placeholders})",
+            f"SELECT {fields} FROM files WHERE id IN ({placeholders})",
             ids,
         ).fetchall()
 
