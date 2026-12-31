@@ -758,6 +758,26 @@ class NameIndex:
             (np.searchsorted(offsets, starts, side="right") - 1).tolist()
         )
 
+    def _token_positions(self, matches, blob, offsets, encoded: bytes) -> set[int]:
+        # Optional native scan avoids creating one Python match object per
+        # occurrence for dense tokens. Rare hits and absent terms keep the
+        # established regex path; their probe is bounded to 1024 starts.
+        if (
+            len(self) < 32768 or os.environ.get("AUTOFIND_NATIVE_FUZZY") != "1"
+            or b"\x00" in encoded
+        ):
+            return self._literal_positions(matches, offsets)
+        from .native_fuzzy import literal_positions
+
+        starts = (match.start() for match in matches)
+        probe = list(islice(starts, 1024))
+        if len(probe) == 1024:
+            native = literal_positions(blob, offsets, encoded)
+            if native is not None:
+                return native
+        found = np.fromiter(chain(probe, starts), dtype=np.int64)
+        return set((np.searchsorted(offsets, found, side="right") - 1).tolist())
+
     def _all_tokens(self, tokens: Sequence[str], limit: int) -> list[tuple[int, float]]:
         """Names/paths containing every token, ranked above single-token hits."""
         names = memoryview(self.blob)
@@ -768,7 +788,8 @@ class NameIndex:
         for token in tokens:
             if len(token) < 2:
                 return []
-            pattern = re.compile(re.escape(token.encode("utf-8", "surrogatepass")))
+            encoded = token.encode("utf-8", "surrogatepass")
+            pattern = re.compile(re.escape(encoded))
             name_matches, path_matches = pattern.finditer(names), pattern.finditer(paths)
             first_name, first_path = next(name_matches, None), next(path_matches, None)
             if first_name is None and first_path is None:
@@ -776,6 +797,7 @@ class NameIndex:
             probes.append((
                 chain((first_name,), name_matches) if first_name is not None else (),
                 chain((first_path,), path_matches) if first_path is not None else (),
+                encoded,
             ))
 
         # A query has at most six tokens in search(). Pack the two counts in
@@ -787,9 +809,9 @@ class NameIndex:
             return []
         counts = np.zeros(len(self), dtype=np.uint8)
         matched: set[int] | None = None
-        for name_matches, path_matches in probes:
-            in_name = self._literal_positions(name_matches, self.offsets)
-            in_path = self._literal_positions(path_matches, self.path_lower_offsets)
+        for name_matches, path_matches, encoded in probes:
+            in_name = self._token_positions(name_matches, self.blob_array, self.offsets, encoded)
+            in_path = self._token_positions(path_matches, self.path_lower_array, self.path_lower_offsets, encoded)
             union = in_name | in_path
             matched = union if matched is None else matched & union
             if not matched:

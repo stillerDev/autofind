@@ -119,6 +119,48 @@ pub unsafe extern "C" fn af_rank_subsequence(
     hits.len() as isize
 }
 
+/// Exact file positions for a non-NUL literal in a packed, NUL-terminated
+/// record array. The caller supplies rows writable i64 output slots.
+/// Returns -1 for malformed layout; the Python regex remains the fallback.
+#[no_mangle]
+pub unsafe extern "C" fn af_literal_positions(
+    blob: *const u8, blob_len: usize, offsets: *const i64, rows: usize,
+    needle: *const u8, needle_len: usize, output: *mut i64,
+) -> isize {
+    if rows == 0 { return 0; }
+    if needle_len == 0 || blob.is_null() || offsets.is_null()
+        || needle.is_null() || output.is_null() { return -1; }
+    let blob = slice::from_raw_parts(blob, blob_len);
+    let offsets = slice::from_raw_parts(offsets, rows + 1);
+    let needle = slice::from_raw_parts(needle, needle_len);
+    if needle.contains(&0) { return -1; }
+    if offsets[0] != 0 || offsets[rows] != blob_len as i64 { return -1; }
+
+    let first = needle[0];
+    let mut count = 0;
+    for i in 0..rows {
+        let start = offsets[i];
+        let end = offsets[i + 1];
+        if start < 0 || end <= start || end as usize > blob.len()
+            || blob[end as usize - 1] != 0 { return -1; }
+        let hay = &blob[start as usize..end as usize - 1];
+        if hay.len() < needle.len() { continue; }
+        let last = hay.len() - needle.len();
+        let mut at = 0;
+        while at <= last {
+            let Some(pos) = hay[at..=last].iter().position(|&b| b == first) else { break; };
+            at += pos;
+            if &hay[at..at + needle.len()] == needle {
+                *output.add(count) = i as i64;
+                count += 1;
+                break;
+            }
+            at += 1;
+        }
+    }
+    count as isize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

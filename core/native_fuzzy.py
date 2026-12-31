@@ -1,4 +1,4 @@
-"""Optional, checksummed native fuzzy scorer. The default engine is unchanged.
+"""Optional, checksummed native fuzzy scorer and dense literal nomination. The default engine is unchanged.
 
 This borrows immutable NameIndex arrays for one synchronous call. The native
 DLL is not needed for installation, and unsupported inputs use the existing
@@ -19,8 +19,7 @@ _DLL_DIR = Path(__file__).resolve().parent.parent / "native" / "fuzzy"
 MIN_CANDIDATES = 256
 
 
-@lru_cache(maxsize=1)
-def _load_rank():
+def _checked_library():
     if sys.platform != "win32":
         return None
     path = (_DLL_DIR / "af_fuzzy.dll").resolve()
@@ -35,6 +34,17 @@ def _load_rank():
         library.af_fuzzy_abi.restype = C.c_uint32
         if library.af_fuzzy_abi() != _ABI:
             return None
+        return library
+    except (OSError, ValueError, AttributeError, UnicodeError):
+        return None
+
+
+@lru_cache(maxsize=1)
+def _load_rank():
+    library = _checked_library()
+    if library is None:
+        return None
+    try:
         rank = library.af_rank_subsequence
         rank.argtypes = [C.c_void_p, C.c_size_t, C.c_void_p, C.c_void_p, C.c_size_t,
                          C.c_void_p, C.c_size_t, C.c_void_p, C.c_size_t, C.c_bool,
@@ -74,3 +84,45 @@ def rank_candidates(index, needle: str, candidates, limit: int):
         return None
     return [(int(index.ids[p]), float(score)) for p, score in
             zip(out_positions[:count], out_scores[:count])]
+
+
+@lru_cache(maxsize=1)
+def _load_literal():
+    library = _checked_library()
+    if library is None:
+        return None
+    try:
+        literal = library.af_literal_positions
+        literal.argtypes = [C.c_void_p, C.c_size_t, C.c_void_p, C.c_size_t,
+                            C.c_void_p, C.c_size_t, C.c_void_p]
+        literal.restype = C.c_ssize_t
+        return literal
+    except AttributeError:
+        # Older ABI-1 DLLs did not provide the optional export.
+        return None
+
+
+def literal_positions(blob, offsets, encoded: bytes) -> set[int] | None:
+    """Exact non-NUL token positions, or None for the established regex scan."""
+    literal = _load_literal()
+    if literal is None or not encoded or b"\x00" in encoded:
+        return None
+    if (
+        blob.dtype != np.dtype("uint8") or offsets.dtype != np.dtype("int64")
+        or blob.ndim != 1 or offsets.ndim != 1 or not len(offsets)
+        or not blob.flags.c_contiguous or not offsets.flags.c_contiguous
+        or not blob.flags.aligned or not offsets.flags.aligned
+    ):
+        return None
+    rows = len(offsets) - 1
+    if not rows:
+        return set()
+    try:
+        output = np.empty(rows, dtype=np.int64)
+    except MemoryError:
+        return None
+    count = literal(blob.ctypes.data, blob.nbytes, offsets.ctypes.data, rows,
+                    C.c_char_p(encoded), len(encoded), output.ctypes.data)
+    if count < 0 or count > rows:
+        return None
+    return set(output[:count].tolist())
