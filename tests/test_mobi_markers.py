@@ -54,3 +54,23 @@ def test_mobi_legacy_result_exact(tmp_path, data):
                 expected = re.sub(r"\s+", " ", text).strip()[:cap]
                 break
         assert extract_mobi(path, cap) == expected
+
+
+@pytest.mark.parametrize("block", [1, 2, 3, 7, 32, 257, 65536])
+def test_book_whitespace_block_boundaries(monkeypatch, block):
+    from core.extract import fb2
+
+    monkeypatch.setattr(fb2, "_MOBI_TEXT_BLOCK", block)
+    rng = random.Random(67)
+    for _ in range(400):
+        data = "".join(rng.choices("abc XYZ\r\n\t\xa0\u3000\x1c\x00\U0001f600", k=rng.randrange(200)))
+        assert fb2._collapse_book_whitespace(data) == re.sub(r"\s+", " ", data).strip()
+    for data in ("", "word" * 200, "a" + " " * (block * 2) + "b", " " * (block * 2),
+                 "\u3000" * (block * 2) + "end", "start" + "\n" * (block * 2)):
+        assert fb2._collapse_book_whitespace(data) == re.sub(r"\s+", " ", data).strip()
+
+
+def test_regex_and_split_agree_on_unicode_whitespace():
+    whitespace = re.compile(r"\s")
+    assert all(bool(whitespace.fullmatch(chr(code))) == chr(code).isspace()
+               for code in range(0x110000))

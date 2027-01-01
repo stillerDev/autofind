@@ -171,6 +171,28 @@ def extract_wps(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
 _MOBI_MARKUP = re.compile(r"<(?:html|body)", re.IGNORECASE)
 
 
+_MOBI_TEXT_BLOCK = 64 * 1024
+
+
+def _collapse_book_whitespace(text: str) -> str:
+    """Equivalent to regex whitespace collapse without a full-book word list."""
+    if len(text) <= _MOBI_TEXT_BLOCK:
+        return " ".join(text.split())
+    joined: list[str] = []
+    pending = False
+    for pos in range(0, len(text), _MOBI_TEXT_BLOCK):
+        piece = text[pos:pos + _MOBI_TEXT_BLOCK]
+        clean = " ".join(piece.split())
+        if clean:
+            # A block boundary may be inside a word or inside a whitespace
+            # run. Preserve only actual whitespace, including all-empty blocks.
+            if joined and (pending or piece[0].isspace()):
+                joined.append(" ")
+            joined.append(clean)
+        pending = piece[-1].isspace()
+    return "".join(joined)
+
+
 def extract_mobi(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
     """MOBI/AZW3: uncompressed text or embedded HTML inside the container."""
     data = _read_prefix(path, max_bytes)
@@ -181,7 +203,7 @@ def extract_mobi(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
             continue
         if _MOBI_MARKUP.search(text):
             body = re.sub(r"<[^>]+>", " ", text)
-            return re.sub(r"\s+", " ", body).strip()[:max_bytes]
+            return _collapse_book_whitespace(body)[:max_bytes]
         if text.count(" ") / max(len(text), 1) > 0.05:
-            return re.sub(r"\s+", " ", text).strip()[:max_bytes]
+            return _collapse_book_whitespace(text)[:max_bytes]
     return ""
