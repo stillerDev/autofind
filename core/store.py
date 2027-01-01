@@ -1926,6 +1926,53 @@ class Store:
                     if row["hash"] is not None else ""
                 )
 
+    def iter_matching_file_ids(
+        self, ids: Collection[int], predicate: Callable[[str], bool],
+    ) -> Iterator[int]:
+        """Evaluate a deterministic text-only predicate over canonical files.
+
+        Larger streaming batches amortize SQL setup for broad filters. Within
+        one SQLite cursor snapshot, copies referencing the same plaintext
+        text row have the same verdict; retain only a boolean, never a blob.
+        """
+        if len(ids) < 512 or not self.readonly or self.sealed:
+            yield from (fid for fid, text in self.iter_file_texts(ids) if predicate(text))
+            return
+        wanted = list(ids)
+        try:
+            batch_size = max(1, min(2000, self.conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)))
+        except (AttributeError, sqlite3.Error):
+            batch_size = 200
+        empty_matches = predicate("")
+        # A bounded existence probe avoids the extra per-document memo
+        # bookkeeping on a narrow selection in a large unique-text corpus.
+        # This is only an optimization choice, never candidate admission.
+        reuse_verdicts = self.conn.execute(
+            "SELECT 1 FROM file_texts LIMIT 1 OFFSET ?", (len(wanted) - 1,),
+        ).fetchone() is None
+        for start in range(0, len(wanted), batch_size):
+            batch = wanted[start:start + batch_size]
+            rows = self.conn.execute(
+                "SELECT f.id AS file_id, t.hash, t.raw_len, t.block_size, t.offsets, t.data "
+                "FROM files f LEFT JOIN file_texts t ON t.hash = f.text_hash "
+                f"WHERE f.id IN ({','.join('?' * len(batch))})", batch,
+            )
+            verdicts: dict[str, bool] = {}
+            for row in rows:
+                digest = row["hash"]
+                if digest is None:
+                    accepted = empty_matches
+                elif not reuse_verdicts or vault_mod.Vault.is_sealed(row["data"]):
+                    # Never memoize evidence derived from encrypted data.
+                    accepted = predicate(_row_text(row))
+                elif digest in verdicts:
+                    accepted = verdicts[digest]
+                else:
+                    accepted = predicate(_row_text(row))
+                    verdicts[digest] = accepted
+                if accepted:
+                    yield int(row["file_id"])
+
     def replace_chunks(
         self,
         file_id: int,

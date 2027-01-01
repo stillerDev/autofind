@@ -1009,8 +1009,13 @@ def _listing(
                     matched_ids, parsed.not_contents
                 )
                 if content_mask is None:
-                    allowed_ids = [fid for fid, text in store.iter_file_texts(matched_ids.tolist())
-                                   if text_filter(text, "")]
+                    if parsed.not_regexes:
+                        allowed_ids = [fid for fid, text in store.iter_file_texts(matched_ids.tolist())
+                                       if text_filter(text, "")]
+                    else:
+                        allowed_ids = list(store.iter_matching_file_ids(
+                            matched_ids.tolist(), lambda text: text_filter(text, ""),
+                        ))
                     content_mask = np.isin(matched_ids, allowed_ids)
                 matched[matched_positions] = content_mask
                 matched_positions = np.nonzero(matched)[0]
@@ -1147,8 +1152,11 @@ def _listing(
         )
     if text_filter is not None:
         hit_paths = {hit.file_id: hit.path for hit in hits}
-        text_matches = {fid for fid, text in store.iter_file_texts(hit_paths)
-                        if text_filter(text, hit_paths[fid])}
+        if _text_only_verification(parsed):
+            text_matches = set(store.iter_matching_file_ids(hit_paths, lambda text: text_filter(text, "")))
+        else:
+            text_matches = {fid for fid, text in store.iter_file_texts(hit_paths)
+                            if text_filter(text, hit_paths[fid])}
         hits = [hit for hit in hits if hit.file_id in text_matches]
         kinds = [hit.kind for hit in hits]
     image_hits = [hit for hit in hits if hit.is_image]
@@ -1216,6 +1224,14 @@ def _text_filter(parsed: ParsedQuery):
         return True
 
     return matches
+
+
+def _text_only_verification(parsed: ParsedQuery) -> bool:
+    # Any-field quoted phrases may be satisfied by the file path. Regexes
+    # keep the canonical per-file predicate path as well.
+    return not parsed.not_regexes and not any(
+        term.field == "any" and term.phrase and term.text for term in parsed.terms
+    )
 
 
 def _facets(kinds: Sequence[str]) -> dict[str, int]:
@@ -1651,8 +1667,11 @@ def _rank(
                 chunk_rows.get(fid, {}).get("text", ""), file_rows[fid]["path"]
             )}
         allowed_ids -= verify_ids
-        allowed_ids.update(fid for fid, text in store.iter_file_texts(verify_ids)
-                           if text_filter(text, file_rows[fid]["path"]))
+        if _text_only_verification(parsed):
+            allowed_ids.update(store.iter_matching_file_ids(verify_ids, lambda text: text_filter(text, "")))
+        else:
+            allowed_ids.update(fid for fid, text in store.iter_file_texts(verify_ids)
+                               if text_filter(text, file_rows[fid]["path"]))
     if plan is not None and not plan.fresh(store):
         return retry_legacy()
     kind_facets: dict[str, int] = {}
