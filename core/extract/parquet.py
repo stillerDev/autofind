@@ -151,7 +151,11 @@ def extract_parquet(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
         return ""
     try:
         parquet = pq.ParquetFile(str(path))
-        columns = parquet.schema.names[:MAX_COLUMNS]
+        schema = parquet.schema
+        # ParquetSchema.names lists leaf names without their parent paths.
+        # Arrow's projection expects the full path for a nested leaf, while
+        # the column cap must still count individual leaves, not whole structs.
+        columns = [schema.column(index).path for index, _ in enumerate(schema.names[:MAX_COLUMNS])]
         lines: list[str] = []
         for batch in parquet.iter_batches(batch_size=64, columns=columns):
             bounded = (os.environ.get("AUTOFIND_STREAM_PARQUET_ROWS", "0") == "1"

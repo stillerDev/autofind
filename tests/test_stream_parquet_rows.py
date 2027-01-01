@@ -71,7 +71,7 @@ def test_large_batch_row_slices_exact_and_late_error_not_hidden(monkeypatch):
     for fail in (False, True):
         for mode in ("0", "1"):
             batch = Batch(fail)
-            file = SimpleNamespace(schema=SimpleNamespace(names=["text"]),
+            file = SimpleNamespace(schema=SimpleNamespace(names=["text"], column=lambda _: SimpleNamespace(path="text")),
                                    iter_batches=lambda batch=batch, **kwargs: iter([batch]))
             monkeypatch.setenv("AUTOFIND_STREAM_PARQUET_ROWS", mode)
             with mock.patch.object(pq, "ParquetFile", return_value=file):
@@ -82,7 +82,7 @@ def test_large_batch_row_slices_exact_and_late_error_not_hidden(monkeypatch):
 
 def test_small_batch_retains_original_conversion(monkeypatch):
     batch = SimpleNamespace(nbytes=40, to_pylist=lambda: [{"text": "small"}])
-    file = SimpleNamespace(schema=SimpleNamespace(names=["text"]),
+    file = SimpleNamespace(schema=SimpleNamespace(names=["text"], column=lambda _: SimpleNamespace(path="text")),
                            iter_batches=lambda batch=batch, **kwargs: iter([batch]))
     monkeypatch.setenv("AUTOFIND_STREAM_PARQUET_ROWS", "1")
     with mock.patch.object(pq, "ParquetFile", return_value=file):
