@@ -165,6 +165,12 @@ def extract_wps(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
     return "\n".join(parts)[:max_bytes]
 
 
+# Neither HTML marker contains a letter with non-ASCII case variants.
+# Search for the marker directly instead of allocating one or two lowercased
+# copies of the entire decoded book.
+_MOBI_MARKUP = re.compile(r"<(?:html|body)", re.IGNORECASE)
+
+
 def extract_mobi(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
     """MOBI/AZW3: uncompressed text or embedded HTML inside the container."""
     data = _read_prefix(path, max_bytes)
@@ -173,7 +179,7 @@ def extract_mobi(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
             text = data.decode(encoding)
         except UnicodeDecodeError:
             continue
-        if "<html" in text.lower() or "<body" in text.lower():
+        if _MOBI_MARKUP.search(text):
             body = re.sub(r"<[^>]+>", " ", text)
             return re.sub(r"\s+", " ", body).strip()[:max_bytes]
         if text.count(" ") / max(len(text), 1) > 0.05:
