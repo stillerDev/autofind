@@ -48,7 +48,7 @@ def test_streamed_cli_reports_same_preview_and_never_downgrades_rich_rows(tmp_pa
     source.unlink()
 
 
-def test_streamed_cli_rolls_back_late_input_failure_and_closes_file(tmp_path, monkeypatch):
+def test_streamed_cli_rolls_back_late_input_failure_and_closes_file(tmp_path, monkeypatch, capsys):
     source = tmp_path / "broken.efu"
     prefix = b"Filename,Size,Date Modified,Date Created,Attributes\n"
     lines = b"".join(f"C:\\Synthetic\\new-{i:05d}.txt,1,0,0,0\n".encode() for i in range(5000))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from core.config import IndexConfig
@@ -148,6 +149,44 @@ def test_case_variant_efu_header_preserves_size_and_mtime(tmp_path):
     path.write_text(f"filename,size,date_modified\n{name},17,133012345670000000\n", encoding="utf-8")
     assert detect_format(path) == "efu"
     assert read_list(path) == [Entry(name, 17, filetime_to_unix(133012345670000000))]
+
+
+def test_file_list_cli_reports_directory_instead_of_traceback(tmp_path, capsys):
+    from core.cli import _import_file_list
+
+    directory = tmp_path / "not-a-file"
+    directory.mkdir()
+    args = SimpleNamespace(path=directory, write=False, json=True)
+    assert _import_file_list(args, IndexConfig(home=tmp_path), tmp_path / "index.db") == 2
+    output = capsys.readouterr()
+    assert "cannot read file list" in output.err
+    assert not output.out
+
+
+def test_file_list_cli_reports_unreadable_csv_encoding(tmp_path, capsys):
+    from core.cli import _import_file_list
+
+    path = tmp_path / "invalid.efu"
+    path.write_bytes(b"Filename,Size,Date Modified\nC:\\\\fixture\\\\bad-\xff.txt,17,133012345670000000\n")
+    args = SimpleNamespace(path=path, write=False, json=True)
+    assert _import_file_list(args, IndexConfig(home=tmp_path), tmp_path / "index.db") == 2
+    output = capsys.readouterr()
+    assert "cannot read file list" in output.err
+    assert not output.out
+
+
+def test_file_list_cli_valid_dry_run_still_returns_json(tmp_path, capsys):
+    import json
+
+    from core.cli import _import_file_list
+
+    path = tmp_path / "valid.efu"
+    path.write_text(EFU, encoding="utf-8-sig")
+    db = tmp_path / "index.db"
+    args = SimpleNamespace(path=path, write=False, json=True)
+    assert _import_file_list(args, IndexConfig(home=tmp_path), db) == 0
+    assert json.loads(capsys.readouterr().out) == {"format": "efu", "entries": 4, "write": False}
+    assert not db.exists()
 
 
 if __name__ == "__main__":

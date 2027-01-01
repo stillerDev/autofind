@@ -2209,6 +2209,7 @@ def _cmd_import(args, config: IndexConfig, db_path: Path) -> int:
 def _import_file_list(args, config: IndexConfig, db_path: Path) -> int:
     """Seed names from another tool's export: names become searchable at once,
     content is extracted by the next normal index run."""
+    import csv
     from contextlib import closing, nullcontext
     from itertools import chain
 
@@ -2218,43 +2219,61 @@ def _import_file_list(args, config: IndexConfig, db_path: Path) -> int:
         print("give the list file:  autofind import list export.efu --write", file=sys.stderr)
         return 2
     source = Path(args.path)
-    if not source.exists():
-        print(f"list not found: {source}", file=sys.stderr)
-        return 2
-    fmt = detect_format(source)
     bounded = os.environ.get("AUTOFIND_STREAM_IMPORT_LIST", "0") == "1"
-    # Keep the original materialized readers for existing library callers.
-    # For a large export the CLI can consume one entry at a time instead.
-    source_entries = closing(iter_list(source, fmt)) if bounded else nullcontext(read_list(source, fmt))
-    with source_entries as entries:
-        iterator = iter(entries)
-        first = next(iterator, None)
-        if first is None:
-            print(f"{fmt} list is empty: {source}", file=sys.stderr)
-            return 1
-        remaining = chain((first,), iterator)
-        if not args.write:
-            count = len(entries) if isinstance(entries, list) else sum(1 for _ in remaining)
-            if args.json:
-                print(json.dumps({"format": fmt, "entries": count, "write": False}, ensure_ascii=False))
-            else:
-                print(f"{fmt} list: {count} entries. add --write to seed the index")
-            return 0
-        if not db_path.exists():
-            # The legacy reader validated the whole file even without a DB.
-            if bounded:
-                for _ in remaining:
-                    pass
-            print(f"no index at {db_path}; run: autofind index <folder>", file=sys.stderr)
+    try:
+        if not source.exists():
+            print(f"list not found: {source}", file=sys.stderr)
             return 2
-        store = _open_store(config, db_path, readonly=False)
+        fmt = detect_format(source)
+        source_entries = closing(iter_list(source, fmt)) if bounded else nullcontext(read_list(source, fmt))
+    except (OSError, ValueError, csv.Error) as exc:
+        print(f"cannot read file list {source}: {exc}", file=sys.stderr)
+        return 2
+
+    class ListReadError(Exception):
+        pass
+
+    def checked_entries(entries):
+        # Streaming source validation can fail after the first row. Keep its
+        # error separate from errors writing the index, and preserve rollback.
         try:
-            report = seed_index(store, remaining)
-            # No partial import if the input fails late: only commit after
-            # the reader finishes. close() rolls back an unfinished write.
-            store.commit()
-        finally:
-            store.close()
+            yield from entries
+        except (OSError, ValueError, csv.Error) as exc:
+            raise ListReadError(str(exc)) from exc
+
+    try:
+        with source_entries as entries:
+            iterator = iter(checked_entries(entries)) if bounded else iter(entries)
+            first = next(iterator, None)
+            if first is None:
+                print(f"{fmt} list is empty: {source}", file=sys.stderr)
+                return 1
+            remaining = chain((first,), iterator)
+            if not args.write:
+                count = len(entries) if isinstance(entries, list) else sum(1 for _ in remaining)
+                if args.json:
+                    print(json.dumps({"format": fmt, "entries": count, "write": False}, ensure_ascii=False))
+                else:
+                    print(f"{fmt} list: {count} entries. add --write to seed the index")
+                return 0
+            if not db_path.exists():
+                # The legacy reader validated the whole file even without a DB.
+                if bounded:
+                    for _ in remaining:
+                        pass
+                print(f"no index at {db_path}; run: autofind index <folder>", file=sys.stderr)
+                return 2
+            store = _open_store(config, db_path, readonly=False)
+            try:
+                report = seed_index(store, remaining)
+                # No partial import if the input fails late: only commit after
+                # the reader finishes. close() rolls back an unfinished write.
+                store.commit()
+            finally:
+                store.close()
+    except ListReadError as exc:
+        print(f"cannot read file list {source}: {exc}", file=sys.stderr)
+        return 2
     if args.json:
         print(json.dumps({**report, "format": fmt}, ensure_ascii=False, indent=2))
         return 0
