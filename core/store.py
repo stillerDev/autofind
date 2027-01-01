@@ -859,6 +859,10 @@ def _iter_chunk_texts(conn: sqlite3.Connection) -> Iterator[tuple[int, str]]:
         digest = row["text_hash"]
         if digest != current:
             current = digest
+            # The next decompression may allocate both all decoded blocks and
+            # their joined document. Do not retain the previous full string
+            # during that allocation; already yielded chunks are independent.
+            text = ""
             text = _read_text(conn, digest, admit_blocks=admit_blocks, scan_cache=scan_cache)
         start = int(row["start"])
         yield int(row["id"]), text[start:start + int(row["len"])]
