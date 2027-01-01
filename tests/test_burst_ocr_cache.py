@@ -32,7 +32,7 @@ def test_burst_anchor_cache_preserves_grouping_order_and_reasons():
             hashes[i+1] = f"hash{i % 35}"
     original = group._match_burst
 
-    def baseline(hit, bucket, ocr_words=None):
+    def baseline(hit, bucket, ocr_words=None, ocr_index=None):
         return original(hit, bucket, None)
 
     with patch.object(group, "_match_burst", baseline):
@@ -56,3 +56,42 @@ def test_ocr_overlap_matches_legacy_union_and_cache_is_bounded():
     long_text = "long " * 200
     assert group._burst_words(long_text, cache) == {"long"}
     assert long_text not in cache
+
+
+
+def test_dense_ocr_index_exact_order_and_collision_fallback():
+    rng = random.Random(2027)
+    center = rng.getrandbits(63)
+    hits = []
+    for i in range(520):
+        # Distinct text keeps anchors even when their hashes are very close.
+        text = f"invoice unique{i} alpha{i} beta{i} gamma{i} delta{i}"
+        hits.append(SimpleNamespace(file_id=i + 1, name=f"screen-{i}.png",
+                                    path=f"C:/screens/screen-{i}.png", kind="image",
+                                    phash=center ^ (1 << (i % 63)), width=1280, height=720,
+                                    mtime=rng.randrange(400), snippet=text))
+    for i, index in enumerate((0, 100, 150, 300, 500)):
+        anchor = hits[index]
+        # Exact .6 and greater Jaccard, chronological ordering and equal
+        # timestamps remain governed by the real burst verification.
+        text = " ".join(anchor.snippet.split()[:5]) if i % 2 else anchor.snippet
+        hits.append(SimpleNamespace(**{**vars(anchor), "file_id": 1000+i,
+                                       "name": f"copy-{i}.png", "snippet": text,
+                                       "mtime": anchor.mtime + (900 if i % 2 else 901)}))
+    for i, text in enumerate(("", " \t ", "invoice", "invoice unique150", "invoice unique150 alpha150",
+                              " ".join(["long"] * 200))):
+        hits.append(SimpleNamespace(file_id=2000+i, name=f"other-{i}.png", path=f"C:/screens/other-{i}.png",
+                                    kind="image", phash=center, width=1280, height=720,
+                                    mtime=300, snippet=text))
+    canonical = group._match_burst
+    with patch.object(group, "_match_burst", side_effect=lambda hit, bucket, words=None, index=None:
+                      canonical(hit, bucket, words)):
+        expected = _describe(group.group_hits(hits))
+    with patch.object(group._BurstOCRIndex, "candidates", wraps=None, autospec=True,
+                      side_effect=group._BurstOCRIndex.candidates) as candidates:
+        assert _describe(group.group_hits(hits)) == expected
+        assert candidates.called
+    # Forced hashed-word collisions broaden nominations but cannot change a
+    # single group, including short/blank/long OCR and time-window boundaries.
+    with patch("builtins.hash", return_value=0):
+        assert _describe(group.group_hits(hits)) == expected

@@ -17,6 +17,7 @@ no extra pass over the files: versions come from the path, bursts from the
 from __future__ import annotations
 
 import bisect
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -197,6 +198,69 @@ class Group:
         return len(self.members) + 1
 
 
+class _BurstOCRIndex:
+    """Bounded query-local conservative OCR overlap nominations."""
+
+    def __init__(self, bucket: Sequence[tuple], words: dict[str, set[str]]) -> None:
+        self.words = words
+        self.blocks = [0] * 1024
+        self.blank = 0
+        self.entries: list[tuple] = []
+        self.valid = True
+        for entry in bucket:
+            self.add(entry)
+
+    def add(self, entry: tuple) -> None:
+        if not self.valid:
+            return
+        text = entry[2].representative.snippet
+        if (len(self.entries) >= 1024 or not math.isfinite(entry[0])
+                or not isinstance(text, str) or len(text) > 512):
+            self.valid = False
+            self.blocks.clear()
+            self.entries.clear()
+            return
+        bit = 1 << len(self.entries)
+        self.entries.append(entry)
+        words = _burst_words(text, self.words)
+        if not words:
+            self.blank |= bit
+        for word in words:
+            self.blocks[hash(word) & 1023] |= bit
+
+    def candidates(self, text: str, low: float, high: float, count: int) -> list[tuple] | None:
+        if (not self.valid or not math.isfinite(low) or not math.isfinite(high)
+                or BURST_MIN_OCR_OVERLAP != 0.6 or not isinstance(text, str) or len(text) > 512):
+            return None
+        words = self.words.get(text)
+        if words is None:
+            words = set(text.lower().split())
+        # Jaccard >= .6 requires at least ceil(.6 * len(right)) common
+        # words. Use only a conservative bound of one, two or three.
+        # Hash collisions add candidates but cannot remove a real match.
+        if not words:
+            mask = self.blank
+        else:
+            once = twice = thrice = 0
+            for word in words:
+                current = self.blocks[hash(word) & 1023]
+                thrice |= twice & current
+                twice |= once & current
+                once |= current
+            mask = thrice if len(words) >= 4 else twice if len(words) >= 2 else once
+        if mask.bit_count() >= count // 2:
+            return None
+        admitted = []
+        while mask:
+            bit = mask & -mask
+            entry = self.entries[bit.bit_length() - 1]
+            mask ^= bit
+            if low <= entry[0] < high:
+                admitted.append(entry)
+        admitted.sort()
+        return admitted
+
+
 def group_hits(hits: Sequence, bursts: bool = True, hashes: dict[int, str] | None = None) -> list[Group]:
     """Collapse versions, copies and bursts, keeping the best-ranked member visible.
 
@@ -218,6 +282,8 @@ def group_hits(hits: Sequence, bursts: bool = True, hashes: dict[int, str] | Non
     # made a screenshot-heavy query O(anchors) per hit: one "screenshot" search
     # on this corpus profiled at 3.3k hits x ~550 anchors, 1.8M rsplit calls.
     anchors: dict[tuple, list] = {}
+    ocr_indexes: dict[tuple, _BurstOCRIndex] = {}
+    ocr_probes: dict[tuple, int] = {}
     seq = count()
     # OCR comparisons can revisit the same anchor hundreds of times in a
     # busy screenshot bucket. Cache only for this grouping call, and only
@@ -234,7 +300,27 @@ def group_hits(hits: Sequence, bursts: bool = True, hashes: dict[int, str] | Non
             and width >= BURST_MIN_SIDE and height >= BURST_MIN_SIDE
         )
         if burstable:
-            anchor = _match_burst(hit, anchors.get((folder(hit.path), width, height)), ocr_words)
+            bucket_key = (folder(hit.path), width, height)
+            bucket = anchors.get(bucket_key)
+            ocr_index = ocr_indexes.get(bucket_key)
+            if (ocr_index is None and bucket and 128 <= len(bucket) <= 1024
+                    and len(ocr_indexes) < 8 and isinstance(hit.snippet, str)
+                    and len(hit.snippet) <= 512 and hit.snippet.strip()
+                    and (bucket_key in ocr_probes or len(ocr_probes) < 8)
+                    and len(bucket) >= ocr_probes.get(bucket_key, 96) + 32):
+                # Random hashes already reject most anchors cheaply. Build
+                # the index only if a small sample shows costly OCR work;
+                # retry at most once per 32 additional anchors.
+                ocr_probes[bucket_key] = len(bucket)
+                lo = bisect.bisect_left(bucket, (hit.mtime - BURST_WINDOW_SECONDS,))
+                hi = bisect.bisect_right(bucket, (hit.mtime + BURST_WINDOW_SECONDS + 1,))
+                sample = bucket[lo:lo + 16]
+                if hi - lo >= 128 and sum(
+                    hamming(hit.phash, getattr(entry[2].representative, "phash", 0))
+                    <= BURST_MAX_DISTANCE for entry in sample
+                ) >= 8:
+                    ocr_index = ocr_indexes[bucket_key] = _BurstOCRIndex(bucket, ocr_words)
+            anchor = _match_burst(hit, bucket, ocr_words, ocr_index)
             if anchor is not None:
                 anchor.members.append(hit)
                 anchor.reason = "burst"
@@ -269,6 +355,8 @@ def group_hits(hits: Sequence, bursts: bool = True, hashes: dict[int, str] | Non
             # two screenshots share a timestamp.
             entry = (hit.mtime, next(seq), group)
             bisect.insort(anchors.setdefault((folder(hit.path), width, height), []), entry)
+            if ocr_index is not None:
+                ocr_index.add(entry)
     return result
 
 
@@ -284,7 +372,8 @@ def _burst_words(text: str, cache: dict[str, set[str]]) -> set[str]:
 
 
 def _match_burst(hit, bucket: Sequence[tuple] | None,
-                 ocr_words: dict[str, set[str]] | None = None) -> Group | None:
+                 ocr_words: dict[str, set[str]] | None = None,
+                 ocr_index: _BurstOCRIndex | None = None) -> Group | None:
     """First image group this screenshot is a repeat of, if any.
 
     The bucket is (folder, width, height) and sorted by mtime, so every entry
@@ -297,8 +386,12 @@ def _match_burst(hit, bucket: Sequence[tuple] | None,
     phash = getattr(hit, "phash", 0)
     lo = bisect.bisect_left(bucket, (hit.mtime - BURST_WINDOW_SECONDS,))
     hi = bisect.bisect_right(bucket, (hit.mtime + BURST_WINDOW_SECONDS + 1,))
+    admitted = None
+    if ocr_index is not None and hi - lo >= 128:
+        admitted = ocr_index.candidates(hit.snippet, hit.mtime - BURST_WINDOW_SECONDS,
+                                        hit.mtime + BURST_WINDOW_SECONDS + 1, hi - lo)
     right: set[str] | None = None
-    for _, _, group in bucket[lo:hi]:
+    for _, _, group in bucket[lo:hi] if admitted is None else admitted:
         other = group.representative
         distance = hamming(phash, getattr(other, "phash", 0))
         if distance > BURST_MAX_DISTANCE:
