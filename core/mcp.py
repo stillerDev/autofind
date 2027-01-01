@@ -1398,21 +1398,20 @@ class McpServer:
         if row is None:
             return _missing_file_error(store, path)
         body = store.file_text(int(row["id"]))
+        start = 0
         if query:
             position = body.lower().find(query.lower())
             if position != -1:
                 start = max(position - budget // 3, 0)
-                body = body[start:start + budget]
-            else:
-                body = body[:budget]
-        else:
-            body = body[:budget]
+        end = start + budget
+        truncated = start > 0 or end < len(body)
+        body = body[start:end]
         return _text({
             "path": path,
             "modified": format_file_date(float(row["mtime"])),
             "size": int(row["size"]),
             "text": body,
-            "truncated": len(body) >= budget,
+            "truncated": truncated,
         })
 
     def _read_matches(self, arguments: dict) -> dict:

@@ -244,5 +244,44 @@ def test_read_symbol_exact_budget_reports_omitted_body_lines(tmp_path):
         store_mod.clear_bm25_cache()
 
 
+def test_read_snippet_truncated_flag_tracks_omitted_indexed_text(tmp_path):
+    db = tmp_path / "index.db"
+    config = IndexConfig(home=tmp_path / "home")
+    embedder = HashingEmbedder()
+    complete = "a" * 200
+    tail = "prefix " * 100 + "needle"
+    short = "short indexed text"
+    with Store(db, embedder.name, embedder.dim) as store:
+        for index, (name, body) in enumerate((("complete.txt", complete),
+                                              ("late.txt", tail),
+                                              ("short.txt", short)), start=1):
+            fid = store.upsert_file(str(tmp_path / name), len(body), index, str(index), "text")
+            store.replace_chunks(fid, [body], None)
+        store.commit()
+    server = McpServer(db, config)
+    try:
+        cases = [
+            ("complete.txt", "", complete, False),
+            ("late.txt", "needle", tail[-(len("needle") + 200 // 3):], True),
+            ("late.txt", "missing", tail[:200], True),
+            ("short.txt", "", short, False),
+        ]
+        actual_flags = []
+        for name, query, expected, _ in cases:
+            result = server.handle({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "read_snippet", "arguments": {
+                    "path": str(tmp_path / name), "query": query, "max_chars": 200}},
+            })["result"]
+            assert not result.get("isError"), result
+            data = json.loads(result["content"][0]["text"])
+            assert data["text"] == expected
+            actual_flags.append(data["truncated"])
+        assert actual_flags == [case[3] for case in cases]
+    finally:
+        server.close()
+        store_mod.clear_bm25_cache()
+
+
 if __name__ == "__main__":
     unittest.main()
