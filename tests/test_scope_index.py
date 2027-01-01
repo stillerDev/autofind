@@ -13,6 +13,7 @@ from core.store import Store
 
 
 def test_sorted_positions_equivalent_and_bounded(monkeypatch):
+    monkeypatch.setattr(nameindex, "_SCOPE_PACK_MIN_FILES", 1)
     paths = [
         r"C:\Docs\Ä.txt",
         "C:/Docs/a.txt",
@@ -248,3 +249,51 @@ def test_negative_scope_compact_page_parity_and_invalidation(tmp_path, monkeypat
             second = search.search_page(r, e, f'-in:"{excluded}"', limit=900, group=False)
             assert second.total == 601 and ids[0] in {h.file_id for h in second.hits}
     nameindex.NAME_CACHE.clear()
+
+
+def test_packed_scope_order_exact_arbitrary_byte_keys(monkeypatch):
+    rng = np.random.default_rng(2027)
+    monkeypatch.setattr(nameindex, "_SCOPE_PACK_MIN_FILES", 1)
+    monkeypatch.setattr(nameindex, "_SCOPE_PACK_TILE_BYTES", 53)
+
+    def compare(paths):
+        blob = np.frombuffer(b"".join(path + b"\x00" for path in paths), dtype=np.uint8)
+        offsets = np.r_[0, np.cumsum([len(path) + 1 for path in paths])].astype(np.int64)
+        actual = nameindex._packed_scope_order(blob, offsets)
+        assert actual is not None
+        assert actual.dtype == np.int32
+        assert actual.tolist() == sorted(range(len(paths)), key=paths.__getitem__)
+        return blob, offsets
+
+    # Padded keys can collide when one path has extra literal NUL bytes.
+    paths = [b"", b"a", b"a\x00", b"a\x00b", b"\x00", b"\xff", b"\x00\xff"]
+    paths.extend(bytes([i]) for i in range(256))
+    paths.extend(rng.bytes(i % 159) for i in range(700))
+    paths.extend([b"same", b"same\x00", b"same", b""] * 20)
+    compare(paths)
+
+    # Verified common prefix, including one outlier earlier than the shared
+    # root; removing a sample-only prefix would silently corrupt ordering.
+    root = b"x" * 40 + b"\x00root/path/"
+    common = [root + rng.bytes(i % 37) for i in range(1000)]
+    compare(common)
+    common[91] = b"a" + common[91][1:]
+    blob, offsets = compare(common)
+    monkeypatch.setattr(nameindex, "_SCOPE_PACK_MAX_BYTES", 0)
+    assert nameindex._packed_scope_order(blob, offsets) is None
+    monkeypatch.setattr(nameindex, "_SCOPE_PACK_MAX_BYTES", 32 * 1024 * 1024)
+    assert nameindex._packed_scope_order(np.zeros(193+1, dtype=np.uint8),
+                                        np.array([0,194], dtype=np.int64)) is None
+
+
+def test_packed_scope_budget_falls_back_to_exact_original_order(monkeypatch):
+    monkeypatch.setenv("AUTOFIND_SCOPE_INDEX", "1")
+    monkeypatch.setattr(nameindex, "_SCOPE_PACK_MIN_FILES", 1)
+    monkeypatch.setattr(nameindex, "_SCOPE_PACK_MAX_BYTES", 0)
+    paths = [f"C:/docs/{i % 31}/{'报告' if i % 2 else 'Résumé'}{i}.txt" for i in range(600)]
+    rows = [{"id": i+1, "path": path, "name": Path(path).name, "kind": "text",
+             "size": 1, "mtime": 1, "char_mask": 0} for i, path in enumerate(paths)]
+    index = nameindex.NameIndex.from_rows(rows)
+    expected = sorted(range(len(paths)), key=index._scope_key)
+    assert index.scope_positions(["c:/docs/2"]).tolist() == [i for i in range(len(paths)) if i % 31 == 2]
+    assert index._scope_order.tolist() == expected

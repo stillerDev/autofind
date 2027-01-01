@@ -73,6 +73,9 @@ ALPHABET_CHARS = frozenset(chr(code) for code in range(0x20, 0x7F))
 # Bumped whenever the alpha table's byte range changes: a sidecar saved under
 # a different table must not be read by code whose column math assumes this one.
 SCOPE_ORDER_BUILD_BUDGET = 64 * 1024 * 1024
+_SCOPE_PACK_MIN_FILES = 65_536
+_SCOPE_PACK_MAX_BYTES = 32 * 1024 * 1024
+_SCOPE_PACK_TILE_BYTES = 256 * 1024
 
 def _whole_key_tiles(edges, count: int) -> Iterable[tuple[int, int]]:
     """Coalesce adjacent complete equal-key groups into bounded sort spans."""
@@ -135,6 +138,56 @@ def _name_order_bounded(lower_array, path_array, offsets, path_offsets) -> array
     for start, end in _whole_key_tiles(edges, count):
         result.extend(sorted(map(int, ordered[start:end]), key=key))
     return result
+
+
+def _packed_scope_order(blob, offsets) -> np.ndarray | None:
+    """Stable exact path-byte order without one Python bytes key per file.
+
+    Pack bounded short records into fixed-width zero-padded rows. The final
+    length key resolves padding collisions (e.g. b"a" vs b"a\x00"). Numeric
+    big-endian chunks provide byte lexicographic order, independent of NumPy
+    string comparison rules. Long or oversized inputs retain the old sort.
+    """
+    count = len(offsets) - 1
+    if count < _SCOPE_PACK_MIN_FILES or count <= 0:
+        return None
+    starts = offsets[:-1]
+    lengths = offsets[1:] - starts - 1  # exclude exactly the record delimiter
+    shortest, longest = int(lengths.min()), int(lengths.max())
+    if shortest < 0 or longest > 192 or offsets[0] < 0 or offsets[-1] > len(blob):
+        return None
+    skip_cap = (min(64, shortest) // 8) * 8
+    if count * max(8, ((longest - skip_cap + 7) // 8) * 8) > _SCOPE_PACK_MAX_BYTES:
+        return None  # even the longest permitted shared prefix cannot fit
+    # Remove only a prefix verified against *every* record, not a sample.
+    # The common root directory often accounts for a large fraction of keys.
+    common = 0
+    for i in range(skip_cap):
+        if np.any(blob[starts + i] != blob[int(starts[0]) + i]):
+            break
+        common = i + 1
+    common = (common // 8) * 8
+    if common:
+        starts = starts + common
+        lengths = lengths - common
+    width = max(8, ((longest - common + 7) // 8) * 8)
+    if count * width > _SCOPE_PACK_MAX_BYTES:
+        return None
+    keys = np.zeros((count, width), dtype=np.uint8)
+    columns = np.arange(width, dtype=np.int64)
+    tile = max(1, _SCOPE_PACK_TILE_BYTES // width)
+    safe = len(blob) - 1
+    for start in range(0, count, tile):
+        end = min(start + tile, count)
+        valid = columns[None, :] < lengths[start:end, None]
+        positions = starts[start:end, None] + columns[None, :]
+        np.minimum(positions, safe, out=positions)
+        block = blob[positions]
+        block[~valid] = 0
+        keys[start:end] = block
+    packed = keys.view(">u8").reshape(count, width // 8)
+    order = np.lexsort((lengths, *(packed[:, j] for j in range(packed.shape[1] - 1, -1, -1))))
+    return order.astype(np.int32, copy=False)
 
 
 def scope_index_enabled() -> bool:
@@ -1231,7 +1284,8 @@ class NameIndex:
         with self._scope_lock:
             if self._scope_order is None:
                 try:
-                    self._scope_order = np.asarray(
+                    order = _packed_scope_order(self.path_lower_array, self.path_lower_offsets)
+                    self._scope_order = order if order is not None else np.asarray(
                         sorted(range(count), key=self._scope_key), dtype=np.int32
                     )
                 except MemoryError:
