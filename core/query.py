@@ -749,6 +749,13 @@ def _apply_key(query: ParsedQuery, token: Token, now: float | None) -> None:
             query.hints.append(Hint("bad_size", value))
             query.terms.append(Term(literal))
             return
+        # The visual builder emits separate Min and Max size tokens. Both
+        # must constrain the result, regardless of their order. A disjoint
+        # intersection intentionally retains low > high, matching no files.
+        if query.size is not None:
+            low = max((n for n in (query.size.low, window.low) if n is not None), default=None)
+            high = min((n for n in (query.size.high, window.high) if n is not None), default=None)
+            window = Range(low, high)
         query.size = window
         query.chips.append(Chip("size", value, literal, literal))
         return
