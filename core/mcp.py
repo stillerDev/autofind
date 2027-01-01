@@ -1448,7 +1448,7 @@ class McpServer:
         offset = _decode_cursor(arguments.get("cursor"))
         store = self._open()
         # One extra row tells us whether a next page exists without a count.
-        rows = store.find_symbols(name, offset + size + 1, offset=offset)
+        rows = store.find_symbols(name, size + 1, offset=offset)
         window = rows[:size]
         next_offset = offset + size if len(rows) > size else None
         short = bool(arguments.get("short_paths"))

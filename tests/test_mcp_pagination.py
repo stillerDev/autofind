@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from core.config import IndexConfig
 from core.embed import HashingEmbedder
@@ -94,6 +95,44 @@ class CursorPaginationTests(unittest.TestCase):
         }))
         hits = payload["hits"]
         self.assertTrue(hits)  # 0 fell back to the default page, not an empty one
+
+
+def test_deep_symbol_page_only_fetches_one_extra_row(tmp_path):
+    db = tmp_path / "index.db"
+    embedder = HashingEmbedder()
+    with Store(db, embedder.name, embedder.dim) as store:
+        file_id = store.upsert_file(str(tmp_path / "fixture.py"), 1024, 1.0, "x" * 64, "code")
+        store.replace_symbols(file_id, [
+            (f"sym_{i:03}", "function", i + 1, f"def sym_{i:03}(): pass")
+            for i in range(250)
+        ])
+    server = McpServer(db, IndexConfig(home=tmp_path))
+    actual = []
+    find_symbols = Store.find_symbols
+
+    def counted(store, name, limit=40, offset=0):
+        rows = find_symbols(store, name, limit, offset)
+        actual.append(len(rows))
+        return rows
+
+    def page(cursor):
+        return json_payload(server.handle({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "find_symbol",
+                       "arguments": {"name": "sym_", "page_size": 3, "cursor": cursor}},
+        }))
+
+    try:
+        with patch.object(Store, "find_symbols", counted):
+            middle = page("o100")
+            tail = page("o249")
+        assert [row["symbol"] for row in middle["definitions"]] == ["sym_100", "sym_101", "sym_102"]
+        assert middle["next_cursor"] == "o103"
+        assert [row["symbol"] for row in tail["definitions"]] == ["sym_249"]
+        assert tail["next_cursor"] is None
+        assert actual == [4, 1]
+    finally:
+        server.close()
 
 
 if __name__ == "__main__":
