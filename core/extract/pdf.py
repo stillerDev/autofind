@@ -306,7 +306,16 @@ def _inflate(raw: bytes) -> bytes:
 
 def _content_text(content: bytes) -> str:
     out: list[str] = []
-    for piece in PIECE_RE.findall(content):
+    blocks: list[str] = []
+    large = len(content) >= 1024 * 1024 and os.environ.get("AUTOFIND_STREAM_PDF_FALLBACK") == "1"
+    # Large streams can hold millions of tiny operators. Keep only a
+    # bounded group of decoded pieces instead of the full findall byte list
+    # and full decoded string list. Keep the existing fast small-stream path.
+    pieces = (
+        (match.group(0) for match in PIECE_RE.finditer(content))
+        if large else PIECE_RE.findall(content)
+    )
+    for piece in pieces:
         if piece in (b"Td", b"TD", b"T*", b"ET"):
             out.append("\n")
         elif piece.startswith(b"("):
@@ -319,7 +328,16 @@ def _content_text(content: bytes) -> str:
                 out.append(bytes.fromhex(hex_body.decode("ascii")).decode("latin-1"))
             except ValueError:
                 continue
-    text = "".join(out)
+        if large and len(out) >= 1024:
+            blocks.append("".join(out))
+            out.clear()
+    if blocks:
+        blocks.append("".join(out))
+        text = "".join(blocks)
+        blocks.clear()
+        out.clear()
+    else:
+        text = "".join(out)
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{2,}", "\n", text)
     return text.strip()
