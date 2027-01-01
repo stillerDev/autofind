@@ -2492,6 +2492,7 @@ def _cmd_export(args, config: IndexConfig, db_path: Path) -> int:
     from .personal import expand_aliases
     from .query import understand
     from .search import search_page
+    from .search_output import format_file_date
     from .store import Store
 
     if not db_path.exists():
@@ -2527,7 +2528,7 @@ def _cmd_export(args, config: IndexConfig, db_path: Path) -> int:
                 hit.path,
                 hit.kind,
                 hit.size,
-                time.strftime("%Y-%m-%d %H:%M", time.localtime(hit.mtime)),
+                format_file_date(hit.mtime),
                 round(float(hit.score), 6),
                 hit.opens,
                 "; ".join(tags.get(hit.file_id, [])),

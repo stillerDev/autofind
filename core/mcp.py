@@ -31,6 +31,7 @@ from .embed import get_embedder
 from .personal import expand_aliases
 from .query import understand
 from .search import search_page
+from .search_output import format_file_date
 from .store import Store
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -1101,7 +1102,7 @@ class McpServer:
                 ("file" if short else "path"): (
                     self._short_id(hit.path, fresh) if short else hit.path
                 ),
-                "modified": time.strftime("%Y-%m-%d", time.localtime(hit.mtime)),
+                "modified": format_file_date(hit.mtime, date_only=True),
             }
             if CONTENT_CHANNELS.intersection(hit.channels):
                 snippet = _snippet(hit.snippet)
@@ -1321,7 +1322,7 @@ class McpServer:
             body = body[:budget]
         return _text({
             "path": path,
-            "modified": time.strftime("%Y-%m-%d %H:%M", time.localtime(float(row["mtime"]))),
+            "modified": format_file_date(float(row["mtime"])),
             "size": int(row["size"]),
             "text": body,
             "truncated": len(body) >= budget,
@@ -1396,7 +1397,7 @@ class McpServer:
             "embedder": embedder.name,
             "semantic": bool(getattr(embedder, "semantic", False)),
             "newest_file": (
-                time.strftime("%Y-%m-%d %H:%M", time.localtime(float(newest["m"])))
+                format_file_date(float(newest["m"]))
                 if newest and newest["m"] else None
             ),
             "index_age_seconds": (
@@ -1558,8 +1559,8 @@ class McpServer:
             "symbols": int(stats.get("symbols", 0)),
             "db_mb": round(int(stats.get("db_bytes", 0)) / 1048576, 1),
             "span": [
-                time.strftime("%Y-%m-%d", time.localtime(float(span["lo"]))) if span["lo"] else None,
-                time.strftime("%Y-%m-%d", time.localtime(float(span["hi"]))) if span["hi"] else None,
+                format_file_date(float(span["lo"]), date_only=True) if span["lo"] else None,
+                format_file_date(float(span["hi"]), date_only=True) if span["hi"] else None,
             ],
             "roots": roots,
             "kinds": kinds,
@@ -1833,7 +1834,7 @@ class McpServer:
         ).fetchall()
         files = [
             {"path": row["path"],
-             "modified": time.strftime("%Y-%m-%d", time.localtime(float(row["mtime"])))}
+             "modified": format_file_date(float(row["mtime"]), date_only=True)}
             for row in rows
         ]
         screen: list[dict] = []

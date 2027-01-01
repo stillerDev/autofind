@@ -2,6 +2,24 @@
 
 from __future__ import annotations
 
+import time
+from datetime import UTC, datetime, timedelta
+
+
+def format_file_date(timestamp: float, *, date_only: bool = False) -> str:
+    """Format local file time without losing a row to Windows CRT date limits."""
+    pattern = "%Y-%m-%d" if date_only else "%Y-%m-%d %H:%M"
+    try:
+        return time.strftime(pattern, time.localtime(timestamp))
+    except (OSError, OverflowError, ValueError):
+        # Windows localtime rejects negative Unix seconds even though NTFS
+        # can store them. Arithmetic avoids the CRT and labels the fallback.
+        try:
+            utc = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(seconds=timestamp)
+        except (OverflowError, ValueError):
+            return str(timestamp)
+        return utc.strftime(pattern) + " UTC"
+
 
 def comparison_payload(result: dict) -> dict:
     page = result["page"]

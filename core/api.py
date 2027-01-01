@@ -1978,6 +1978,8 @@ class Handler(BaseHTTPRequestHandler):
         a table. The rows come from `_run_search`, so an export can never drift
         from what the screen shows.
         """
+        from .search_output import format_file_date
+
         fmt = ((query.get("format") or ["csv"])[0] or "csv").lower()
         if fmt not in ("csv", "json", "md"):
             fmt = "csv"
@@ -2033,7 +2035,7 @@ class Handler(BaseHTTPRequestHandler):
                     _csv_cell(hit.path),
                     hit.kind,
                     hit.size,
-                    time.strftime("%Y-%m-%d %H:%M", time.localtime(hit.mtime)),
+                    format_file_date(hit.mtime),
                     round(float(hit.score), 6),
                     hit.opens,
                     _csv_cell("; ".join(tags.get(hit.file_id, []))),
