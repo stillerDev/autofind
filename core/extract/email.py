@@ -7,6 +7,8 @@ reduced to the text a human would read.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import codecs
 import email
 import email.policy
@@ -23,6 +25,8 @@ MAX_MESSAGES = 200
 MAX_BODY_BYTES = 500_000
 _MBOX_READ_BYTES = 65536
 _PLAIN_PREFIX_MIN_BYTES = 2 * 1024 * 1024
+_BASE64_PREFIX_MIN_CHARS = 2 * 1024 * 1024
+_BASE64_DATA = re.compile(r"[A-Za-z0-9+/]*")
 _PREFIX_ENCODINGS = {"ascii", "utf-8", "utf-8-sig", "cp1251", "iso8859-1"}
 
 _TAG = re.compile(r"<[^>]+>")
@@ -103,6 +107,53 @@ def _decode_plain_prefix(data: bytes, charset: str | None, budget: int) -> str |
     return None
 
 
+def _base64_attachment_prefix(part: Message, budget: int) -> bytes | None:
+    """Strictly validate canonical base64 before decoding a bounded byte prefix.
+
+    Invalid alphabets, padding and unusual MIME payloads must retain the
+    standard library's repair/defect semantics, not silently truncate errors.
+    Only an ordinary parsed EmailMessage with a large ASCII backing payload
+    is eligible; the private attribute is a read-only size/identity guard.
+    """
+    if type(part) is not EmailMessage or budget <= 0:
+        return None
+    cte_header = part.get("content-transfer-encoding", "")
+    cte = cte_header.cte if hasattr(cte_header, "cte") else str(cte_header).strip().lower()
+    if cte != "base64":
+        return None
+    stored = getattr(part, "_payload", None)
+    if (type(stored) is not str or len(stored) < max(_BASE64_PREFIX_MIN_CHARS, budget * 4)
+            or not stored.isascii()):
+        return None
+    encoded = part.get_payload()
+    if encoded is not stored:
+        return None  # non-ASCII repair/custom behavior is not this fast path
+    needed = ((budget + 2) // 3) * 4
+    prefix: list[str] = []
+    kept = total = padding = 0
+    for start in range(0, len(stored), _MBOX_READ_BYTES):
+        block = stored[start:start + _MBOX_READ_BYTES].replace("\r", "").replace("\n", "")
+        if not block:
+            continue
+        data = block.rstrip("=")
+        if (padding and data) or _BASE64_DATA.fullmatch(data) is None:
+            return None
+        padding += len(block) - len(data)
+        if padding > 2:
+            return None
+        total += len(block)
+        if kept < needed:
+            piece = block[:needed - kept]
+            prefix.append(piece)
+            kept += len(piece)
+    if total % 4:
+        return None
+    try:
+        return base64.b64decode("".join(prefix), validate=True)[:budget]
+    except (binascii.Error, ValueError):
+        return None
+
+
 def _body(message: Message, budget: int) -> str:
     parts: list[str] = []
     for part in message.walk():
@@ -115,7 +166,9 @@ def _body(message: Message, budget: int) -> str:
         if disposition == "attachment":
             name = part.get_filename() or ""
             if Path(name).suffix.lower() in {".txt", ".md", ".csv", ".log"}:
-                payload = cast(bytes, part.get_payload(decode=True) or b"")
+                payload = _base64_attachment_prefix(part, budget)
+                if payload is None:
+                    payload = cast(bytes, part.get_payload(decode=True) or b"")
                 try:
                     parts.append(payload[:budget].decode("utf-8", "replace"))
                 except Exception:
