@@ -1354,6 +1354,8 @@ class Store:
         # fresh index, which measured as the largest single wall cost.
         self._new_paths: set[str] = set()
         self._raw_new_path = os.environ.get("AUTOFIND_RAW_NEW_PATH", "0") == "1"
+        self._batch_content_revision = os.environ.get("AUTOFIND_BATCH_CONTENT_REVISION", "0") == "1"
+        self._content_revision_dirty = False
         self._pending_fts_rows: list[tuple[int, str | tuple[str, int, int]]] = []
         self._file_key: tuple[int, int] | None = None
         self._response_cache_nonce: str | None = None
@@ -1533,6 +1535,8 @@ class Store:
         personal_store.save_search_query(self.conn, q)
 
     def get_meta(self, key: str) -> str | None:
+        if key == "bm25_content_revision":
+            return self._content_revision()
         return _get_meta(self.conn, key)
 
     def set_meta(self, key: str, value: str) -> None:
@@ -2340,6 +2344,7 @@ class Store:
         return removed
 
     def _commit_transaction(self) -> None:
+        self._flush_content_revision()
         # Every controlled Store-owned commit must release the v2 guard in
         # the same SQLite transaction, including seal/unseal/reseal paths.
         if getattr(self, "_generation_batch_started", False):
@@ -2353,6 +2358,7 @@ class Store:
 
     def rollback(self) -> None:
         self._pending_fts_rows.clear()
+        self._content_revision_dirty = False
         self.conn.rollback()
         self._generation_batch_started = False
 
@@ -2929,7 +2935,7 @@ class Store:
             # Rapid commits can leave identical filesystem timestamps. The
             # persisted content revision changes in the same transaction as
             # supported chunk replacements/deletions, including reused ids.
-            cache_key = (*cache_key, _meta(self.conn, "bm25_content_revision"))
+            cache_key = (*cache_key, self._content_revision())
         # The sidecar works in BOTH modes: sealed (encrypted) and normal
         # (plaintext). The CLI used to pass ram_bm25=False and silently lose
         # the content channel on indexes without FTS; now the sidecar is
@@ -3204,12 +3210,32 @@ class Store:
     def _advance_bm25_content_revision(self) -> None:
         # Keep the existing persisted timestamp-shaped marker, but never
         # reuse it when the wall clock repeats or moves backwards.
+        if self._batch_content_revision and self.conn.in_transaction:
+            # One marker write per transaction: chunk changes are only visible
+            # to other connections after commit, and Store readers flush first.
+            self._content_revision_dirty = True
+            return
+        self._content_revision_dirty = False
+        self._write_content_revision()
+
+    def _write_content_revision(self) -> None:
         self.conn.execute(
             "INSERT INTO meta(key,value) VALUES('bm25_content_revision',?) "
             "ON CONFLICT(key) DO UPDATE SET value="
             "CAST(MAX(CAST(meta.value AS INTEGER)+1,CAST(excluded.value AS INTEGER)) AS TEXT)",
             (str(time.time_ns()),),
         )
+
+    def _flush_content_revision(self) -> None:
+        if not self._content_revision_dirty:
+            return
+        self._content_revision_dirty = False
+        if self.conn.in_transaction:
+            self._write_content_revision()
+
+    def _content_revision(self) -> str | None:
+        self._flush_content_revision()
+        return _meta(self.conn, "bm25_content_revision")
 
     def _chunks_fingerprint(self, clock: tuple | None = None) -> tuple[int, ...]:
         """(tokenizer layout, chunk count, max chunk id, content revision).
@@ -3225,7 +3251,7 @@ class Store:
             "SELECT (SELECT COUNT(*) FROM chunks), "
             "COALESCE((SELECT MAX(id) FROM chunks), 0)"
         ).fetchone()
-        revision = _meta(self.conn, "bm25_content_revision")
+        revision = self._content_revision()
         legacy = (int(bm25mod.BM25_LAYOUT), int(row[0]), int(row[1]), int(revision or 0))
         if clock is not None:
             return (*legacy, *store_generation.fingerprint_words(clock))
