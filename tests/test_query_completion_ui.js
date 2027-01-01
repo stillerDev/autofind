@@ -93,3 +93,16 @@ test("Enter does not activate a stale suggestion after input changes without rep
   assert.equal(f.input.value,"new");
   assert.equal(f.box.hidden,true);
 });
+
+
+test("language completion offers supported programming languages, not invalid spoken languages", () => {
+  const ctx = helpers();
+  const options = Array.from(vm.runInContext('tokenCompletions("lang:")', ctx), option => option.value);
+  assert.ok(options.includes("lang:python"));
+  assert.ok(options.includes("lang:rust"));
+  assert.ok(!options.includes("lang:ru"));
+  assert.ok(!options.includes("lang:en"));
+  assert.ok(!options.includes("lang:zh"));
+  assert.deepEqual(Array.from(vm.runInContext('tokenCompletions("lang:jav")', ctx), option => option.value),
+    ["lang:javascript", "lang:java"]);
+});

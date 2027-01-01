@@ -256,7 +256,10 @@ const TOKEN_VALUES = {
   sym: ["parse_query", "main", "index"],
   from: ["@", "@company.com"],
   subject: ["report", "invoice"],
-  lang: ["ru", "en", "zh"],
+  // lang: filters by source-file extension family, not spoken language.
+  lang: ["rust", "python", "javascript", "typescript", "go", "java", "kotlin",
+    "c", "cpp", "csharp", "ruby", "php", "shell", "sql", "html", "css", "swift",
+    "lua", "vue", "svelte", "json", "yaml", "toml", "markdown"],
 };
 
 const TOKEN_KINDS = Object.keys(TOKEN_VALUES).concat([
