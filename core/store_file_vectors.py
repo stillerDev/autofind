@@ -8,12 +8,15 @@ import threading
 import uuid
 from array import array
 from collections.abc import Callable
+from io import BytesIO
+from itertools import chain
 from typing import Any
 
 from .lazynp import np
 
 CACHE: dict[str, Any] = {"key": None, "ids": None, "bits": None}
 LOCK = threading.Lock()
+_STREAM_AUTO_ROWS = 16_384
 
 
 REVISION_KEY = "file_vector_revision"
@@ -115,24 +118,31 @@ def load_file_vectors(
                 "SELECT file_id, bits FROM file_vectors WHERE dim = ? ORDER BY file_id",
                 (int(dim),),
             )
-            if os.environ.get("AUTOFIND_STREAM_FILE_VECTORS", "0") == "1":
-                # Pack the snapshot directly while reading the cursor. Keep
-                # only typed IDs and joined bits, not one SQLite tuple, int
-                # and byte object per file. Freeze bits as immutable bytes,
-                # exactly like the legacy loader.
+            # Probe only the initial cursor batch instead of a separate COUNT
+            # whose snapshot might differ. Explicit 0/1 keep their meanings.
+            mode = os.environ.get("AUTOFIND_STREAM_FILE_VECTORS", "auto")
+            prefix = cursor.fetchmany(_STREAM_AUTO_ROWS) if mode == "auto" else []
+            stream = mode == "1" or (mode == "auto" and len(prefix) >= _STREAM_AUTO_ROWS)
+            if stream:
+                # Consume the current cursor snapshot exactly once. BytesIO
+                # can expose its private buffer as immutable bytes on CPython,
+                # avoiding an unconditional full-size bytearray-to-bytes copy.
                 identifiers = array("q")
-                packed = bytearray()
-                for file_id, blob in cursor:
-                    identifiers.append(int(file_id))
-                    packed.extend(blob)
+                rows_to_pack = chain(prefix, cursor)
+                del prefix
+                with BytesIO() as packed:
+                    for file_id, blob in rows_to_pack:
+                        identifiers.append(int(file_id))
+                        packed.write(blob)
+                    data = packed.getvalue()
                 if identifiers:
                     ids = np.frombuffer(identifiers, dtype=np.int64)
-                    bits = np.frombuffer(bytes(packed), dtype=np.uint8).reshape(len(identifiers), -1)
+                    bits = np.frombuffer(data, dtype=np.uint8).reshape(len(identifiers), -1)
                 else:
                     ids = np.zeros(0, dtype=np.int64)
                     bits = np.zeros((0, 0), dtype=np.uint8)
             else:
-                rows = cursor.fetchall()
+                rows = prefix if mode == "auto" else cursor.fetchall()
                 if not rows:
                     ids = np.zeros(0, dtype=np.int64)
                     bits = np.zeros((0, 0), dtype=np.uint8)
