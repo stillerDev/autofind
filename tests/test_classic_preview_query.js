@@ -39,3 +39,26 @@ for (const kind of ["text", "code", "image"]) {
     assert.match(body.innerHTML, /original words/);
   });
 }
+
+
+for (const query of ["target", ""]) {
+  test("code Quick Look only shows source line numbers for a known file prefix: " + query, async () => {
+    const body = {innerHTML: "", querySelector: () => ({})};
+    const excerpt = query ? "…middle of a line\nconst target = 42;" : "// file begins here\nconst target = 42;";
+    const rendered = [];
+    const ctx = vm.createContext({
+      state: {query}, hideHoverPreview() {},
+      $: id => id === "preview-body" ? body : {classList: {add() {}}},
+      api: async () => ({name: "fixture.js", path: "fixture.js", size: 2000, mtime: 1, opens: 0,
+        kind: "code", exists: true, text: excerpt}),
+      QUICKLOOK_PREVIEW_CHARS: 200, esc: String, t: String, fmtSize: String, fmtDate: String,
+      highlight: text => {rendered.push("excerpt"); return text;},
+      numberedCode: (text, q, first) => {rendered.push(first); return text;},
+      notesEditor: () => "", loadNoteInto() {},
+    });
+    vm.runInContext(source.slice(source.indexOf("async function openPreview("), source.indexOf("function closePreview(")), ctx);
+    await ctx.openPreview(7);
+    assert.deepEqual(rendered, [query ? "excerpt" : 1]);
+    assert.match(body.innerHTML, /const target = 42;/);
+  });
+}

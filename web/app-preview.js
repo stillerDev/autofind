@@ -55,8 +55,11 @@ async function openPreview(fileId) {
         .catch(() => {});
     } else {
       const isCode = data.kind === "code";
+      // Search snippets can start mid-file (and trim leading lines), so
+      // absolute line numbers are only known for an unqueried prefix.
+      const numbered = isCode && !query;
       body.innerHTML = `${meta}
-        <div class="pv-text${isCode ? " is-code" : ""}">${isCode
+        <div class="pv-text${isCode ? " is-code" : ""}">${numbered
           ? numberedCode(data.text || "", query, 1, 1)
           : highlight(data.text || "", query, 1)}</div>
         ${missing}
