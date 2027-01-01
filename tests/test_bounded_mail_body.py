@@ -123,3 +123,52 @@ def test_text_attachment_decoding_preserves_existing_byte_prefix(charset, raw, b
     part = _plain_part(raw, charset)
     part.add_header("Content-Disposition", "attachment", filename="notes.txt")
     assert extract._body(part, budget) == expected
+
+@pytest.mark.parametrize("tile", [7, 23, 65536])
+@pytest.mark.parametrize("charset", ["utf-8", "utf-8-sig", "ascii", "cp1251", "latin-1"])
+def test_base64_plain_prefix_matches_full_body(tile, charset, monkeypatch):
+    monkeypatch.setattr(extract, "_MBOX_READ_BYTES", tile)
+    monkeypatch.setattr(extract, "_PLAIN_PREFIX_MIN_BYTES", 1)
+    monkeypatch.setattr(extract, "_BASE64_PREFIX_MIN_CHARS", 1)
+    payloads = [
+        b" " * 1000,
+        b"   alpha " + b" " * 500 + b"tail\n ",
+        (" \u041f\u0440\u0438\u0432\u0435\u0442 \u00a0\u6c49\U0001f600\n" * 100).encode(),
+        b"\xef\xbb\xbf" + b" report " * 200,
+        b"\xc3\xa9" * 500 + b"\xe2\x82",
+        b"\xc3\xa9" * 500 + b"\xff\x98",
+        b"\xe0" * 500 + b"  xyz",
+    ]
+    for raw in payloads:
+        part = _plain_part(raw, charset)
+        expected = extract._decode_bytes(raw, charset).strip()[:40]
+        assert extract._base64_plain_prefix(part, 40) == expected
+        assert extract._body(part, 40) == expected
+        assert not part.defects
+
+
+@pytest.mark.parametrize("suffix", ["%", "=AAAA", "====", "A", " \t"])
+def test_base64_plain_prefix_preserves_malformed_fallback(suffix, monkeypatch):
+    monkeypatch.setattr(extract, "_MBOX_READ_BYTES", 17)
+    monkeypatch.setattr(extract, "_PLAIN_PREFIX_MIN_BYTES", 1)
+    monkeypatch.setattr(extract, "_BASE64_PREFIX_MIN_CHARS", 1)
+    msg = _plain_part(b"hello " * 100)
+    msg.set_payload(msg.get_payload() + suffix)
+    assert extract._base64_plain_prefix(msg, 10) is None
+    with monkeypatch.context() as legacy:
+        legacy.setattr(extract, "_base64_plain_prefix", lambda *_: None)
+        expected = extract._body(msg, 10)
+        defects = [type(defect) for defect in msg.defects]
+    msg.defects.clear()
+    assert extract._body(msg, 10) == expected
+    assert [type(defect) for defect in msg.defects] == defects
+
+
+def test_base64_plain_prefix_skips_unknown_codec_and_unusually_short_payload(monkeypatch):
+    monkeypatch.setattr(extract, "_BASE64_PREFIX_MIN_CHARS", 1)
+    monkeypatch.setattr(extract, "_PLAIN_PREFIX_MIN_BYTES", 1)
+    assert extract._base64_plain_prefix(_plain_part(b"hello " * 100, "utf-16"), 10) is None
+    part = _plain_part(b"x")
+    part.set_payload("\n" * 1000 + part.get_payload())
+    assert extract._base64_plain_prefix(part, 10) is None
+    assert extract._body(part, 10) == "x"

@@ -16,6 +16,7 @@ import html
 import mailbox
 import os
 import re
+from collections.abc import Callable, Iterator
 from email.message import EmailMessage, Message
 from email.parser import BytesFeedParser
 from pathlib import Path
@@ -74,6 +75,17 @@ def _decode_plain_prefix(data: bytes, charset: str | None, budget: int) -> str |
     encoding selected for the entire body. Return None for other codecs so
     their exact existing whole-stream semantics remain untouched.
     """
+    def chunks() -> Iterator[tuple[bytes, bool]]:
+        for start in range(0, len(data), _MBOX_READ_BYTES):
+            end = min(start + _MBOX_READ_BYTES, len(data))
+            yield data[start:end], end == len(data)
+
+    return _decode_plain_chunks(chunks, charset, budget)
+
+
+def _decode_plain_chunks(
+    chunks: Callable[[], Iterator[tuple[bytes, bool]]], charset: str | None, budget: int,
+) -> str | None:
     if charset:
         try:
             if codecs.lookup(charset).name not in _PREFIX_ENCODINGS:
@@ -87,9 +99,8 @@ def _decode_plain_prefix(data: bytes, charset: str | None, budget: int) -> str |
         kept = total = trailing = 0
 
         try:
-            for start in range(0, len(data), _MBOX_READ_BYTES):
-                end = min(start + _MBOX_READ_BYTES, len(data))
-                text = decoder.decode(data[start:end], final=end == len(data))
+            for raw, final in chunks():
+                text = decoder.decode(raw, final=final)
                 if not total:
                     text = text.lstrip()
                 if not text:
@@ -154,6 +165,48 @@ def _base64_attachment_prefix(part: Message, budget: int) -> bytes | None:
         return None
 
 
+def _base64_plain_prefix(part: Message, budget: int) -> str | None:
+    """Decode canonical large Base64 text in tiles; preserve full charset validation."""
+    if type(part) is not EmailMessage or budget <= 0:
+        return None
+    stored = getattr(part, "_payload", None)
+    if (type(stored) is not str or len(stored) < max(_BASE64_PREFIX_MIN_CHARS, budget * 4)
+            or not stored.isascii()):
+        return None
+    header = part.get("content-transfer-encoding", "")
+    cte = header.cte if hasattr(header, "cte") else str(header).strip().lower()
+    if cte != "base64" or part.get_payload() is not stored:
+        return None
+
+    def chunks() -> Iterator[tuple[bytes, bool]]:
+        carry = ""
+        decoded_bytes = 0
+        for start in range(0, len(stored), _MBOX_READ_BYTES):
+            block = carry + stored[start:start + _MBOX_READ_BYTES].replace("\r", "").replace("\n", "")
+            # Keep one full quartet until the next input tile, so any padding
+            # before that final quartet is invalid even across a tile boundary.
+            end = max(0, ((len(block) - 4) // 4) * 4)
+            carry = block[end:]
+            if end:
+                prefix = block[:end]
+                if "=" in prefix:
+                    raise binascii.Error("nonfinal padding")
+                decoded = base64.b64decode(prefix, validate=True)
+                decoded_bytes += len(decoded)
+                yield decoded, False
+        final = base64.b64decode(carry, validate=True)
+        if len(carry) % 4 or len(carry) - len(carry.rstrip("=")) > 2:
+            raise binascii.Error("noncanonical padding")
+        if decoded_bytes + len(final) < max(_PLAIN_PREFIX_MIN_BYTES, budget * 2):
+            raise binascii.Error("decoded body below streaming threshold")
+        yield final, True
+
+    try:
+        return _decode_plain_chunks(chunks, part.get_content_charset(), budget)
+    except (binascii.Error, ValueError):
+        return None  # preserve repair, defects and unusual codecs via legacy path
+
+
 def _body(message: Message, budget: int) -> str:
     parts: list[str] = []
     for part in message.walk():
@@ -185,6 +238,14 @@ def _body(message: Message, budget: int) -> str:
         ctype = part.get_content_type()
         if ctype not in ("text/plain", "text/html"):
             continue
+        if ctype == "text/plain":
+            bounded = _base64_plain_prefix(part, budget)
+            if bounded is not None:
+                if bounded:
+                    parts.append(bounded)
+                if sum(len(item) for item in parts) >= budget:
+                    break
+                continue
         raw = part.get_payload(decode=True)
         if raw:
             charset = part.get_content_charset()
