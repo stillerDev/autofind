@@ -96,5 +96,39 @@ class ReadToolsTests(unittest.TestCase):
         self.assertIn("Project", payload["text"])
 
 
+def test_read_symbol_qualified_path_uses_same_unicode_matching_as_find_symbol(tmp_path):
+    root = tmp_path / "source"
+    root.mkdir()
+    path = root / "fixture.py"
+    symbol = "func\u0411"
+    lookup = "func\u0431"
+    path.write_text(f"def {symbol}():\n    return 'fixture'\n", encoding="utf-8")
+    config = IndexConfig(home=tmp_path / "home")
+    db = tmp_path / "index.db"
+    embedder = HashingEmbedder()
+    with Store(db, embedder.name, embedder.dim) as store:
+        run_index([root], config, store, embedder)
+    server = McpServer(db, config)
+
+    def call(name, arguments):
+        result = server.handle({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        })["result"]
+        assert not result.get("isError"), result
+        return json.loads(result["content"][0]["text"])
+
+    try:
+        found = call("find_symbol", {"name": lookup})
+        assert found["definitions"][0]["symbol"] == symbol
+        original = call("read_symbol", {"name": symbol, "path": str(path)})
+        folded = call("read_symbol", {"name": lookup, "path": str(path)})
+        assert folded == original
+        assert "return 'fixture'" in folded["text"]
+    finally:
+        server.close()
+        store_mod.clear_bm25_cache()
+
+
 if __name__ == "__main__":
     unittest.main()

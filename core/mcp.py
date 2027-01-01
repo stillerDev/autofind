@@ -1466,8 +1466,8 @@ class McpServer:
                     return _error("pass name, or line, to know what to read")
                 found = store.conn.execute(
                     "SELECT name, kind, line FROM symbols WHERE file_id = ? "
-                    "AND lower(name) = lower(?) ORDER BY line LIMIT 1",
-                    (int(row["id"]), name),
+                    "AND lowered = ? ORDER BY line LIMIT 1",
+                    (int(row["id"]), name.lower()),
                 ).fetchone()
                 if found is None:
                     return _error(
