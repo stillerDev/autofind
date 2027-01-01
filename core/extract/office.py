@@ -265,6 +265,7 @@ def extract_xlsx(path: str | Path) -> str:
             # The table cells we keep are capped, so capping the string table
             # to match is safe: past the caps the cells read empty anyway.
             kept_bytes = 0
+            prefix_full = False
             try:
                 for _, item in xml_events(archive, "xl/sharedStrings.xml", budget, detach_cleared=S_SI):
                     if item.tag != S_SI:
@@ -272,11 +273,16 @@ def extract_xlsx(path: str | Path) -> str:
                     # Keep parsing and charging every XML event after the
                     # count cap, but no later item can enter the retained
                     # string table. Avoid assembling text we will discard.
-                    if len(shared) < MAX_SHARED_STRINGS:
+                    if not prefix_full and len(shared) < MAX_SHARED_STRINGS:
                         text = "".join(node.text or "" for node in item.iter(S_T))
                         if kept_bytes + len(text) <= MAX_SHARED_STRING_BYTES:
                             shared.append(text)
                             kept_bytes += len(text)
+                        else:
+                            # Shared-string cell references are positional.
+                            # Omitting one item and retaining a later one would
+                            # shift every following ID onto the wrong text.
+                            prefix_full = True
                     item.clear()
             except _DEATHS:
                 pass  # rows below read whatever strings made it through

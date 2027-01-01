@@ -167,6 +167,30 @@ class XlsxBudgetTests(unittest.TestCase):
         self.assertIn("абв | гд", text)
         self.assertNotIn("ежз", text, "past the byte cap cells read empty")
 
+    def test_shared_string_byte_cap_never_shifts_later_cell_references(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "prefix.xlsx"
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr(
+                    "xl/sharedStrings.xml",
+                    f'<sst xmlns="{S}"><si><t>first</t></si>'
+                    '<si><t>too long for remaining budget</t></si>'
+                    '<si><t>tiny</t></si></sst>',
+                )
+                archive.writestr(
+                    "xl/worksheets/sheet1.xml",
+                    f'<worksheet xmlns="{S}"><sheetData>'
+                    '<row><c t="s"><v>0</v></c></row>'
+                    '<row><c><v>42</v></c><c t="s"><v>1</v></c></row>'
+                    '<row><c><v>43</v></c><c t="s"><v>2</v></c></row>'
+                    '</sheetData></worksheet>',
+                )
+            self.assertEqual(office.extract_xlsx(path).splitlines(),
+                             ["first", "42 | too long for remaining budget", "43 | tiny"])
+            with mock.patch.object(office, "MAX_SHARED_STRING_BYTES", 9):
+                self.assertEqual(office.extract_xlsx(path).splitlines(),
+                                 ["first", "42 | ", "43 | "])
+
     def test_shared_string_count_cap(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "capped.xlsx"
