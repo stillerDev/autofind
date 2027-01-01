@@ -30,3 +30,13 @@ def test_plain_decoder_preserves_bom_code_pages_and_binary_rules():
     assert extract_plain_bytes("sample".encode("utf-16")).endswith("sample")
     assert extract_plain_bytes(b"abc\x00def") == ""
     assert extract_plain_bytes(b"line\r\nnext\tword") == "line\r\nnext\tword"
+
+
+
+def test_utf16_bom_is_encoding_marker_not_indexed_text():
+    source = "def first():\n    return 'sample'\n"
+    for bom, encoding in ((b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be")):
+        data = bom + source.encode(encoding)
+        assert extract_plain_bytes(data) == source
+        # The encoding marker should not remove a deliberate following FEFF.
+        assert extract_plain_bytes(bom + ("\ufeff" + source).encode(encoding)) == "\ufeff" + source

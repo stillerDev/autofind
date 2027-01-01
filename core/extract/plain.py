@@ -29,10 +29,9 @@ def extract_plain_bytes(data: bytes) -> str:
     if not data:
         return ""
     # UTF-16 has NUL bytes in ASCII text; handle the BOM before the binary test.
-    if data.startswith(b"\xff\xfe"):
-        return data.decode("utf-16-le", errors="replace")
-    if data.startswith(b"\xfe\xff"):
-        return data.decode("utf-16-be", errors="replace")
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        # The BOM selects endianness; it is not part of the text content.
+        return data.decode("utf-16", errors="replace")
     # JPEG/PDF/OPC (and a leading NUL) are binaries even when every byte decodes
     # cleanly as latin-1 — the marker table existed for exactly this case.
     if data.startswith(BINARY_MARKERS):

@@ -50,6 +50,36 @@ class NativeTextTests(unittest.TestCase):
     def test_utf8_bom(self):
         self._check(b"\xef\xbb\xbf" + "BOM текст".encode())
 
+    def test_utf16_bom_before_binary_gate(self):
+        for bom, encoding in ((b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be")):
+            for source in ("", "def first():\n    return 'sample'\n", "\ufeffsample \u041f\u0440\u0438\u0432\u0435\u0442"):
+                data = bom + source.encode(encoding)
+                self._check(data)
+                if len(data) > 2:
+                    self._check(data, cap=len(data) - 1)
+
+    def test_utf16_document_is_searchable_with_native_reader(self):
+        from core.config import IndexConfig
+        from core.embed import HashingEmbedder
+        from core.indexer import run_index
+        from core.search import search_page
+        from core.store import Store
+
+        source = "Ordinary fixture document with unique needletext and sample words."
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            root = home / "corpus"
+            root.mkdir()
+            path = root / "notes.txt"
+            path.write_bytes(source.encode("utf-16"))
+            embedder = HashingEmbedder()
+            with Store(home / "index.db", embedder.name, embedder.dim) as store:
+                run_index([root], IndexConfig(home=home / "profile"), store, embedder)
+                fid = int(store.get_file(str(path))["id"])
+                self.assertEqual(store.file_text(fid), source)
+                page = search_page(store, embedder, "content:needletext")
+                self.assertEqual([hit.file_id for hit in page.hits], [fid])
+
     def test_cp1251(self):
         self._check("привет мир".encode("cp1251"))
 

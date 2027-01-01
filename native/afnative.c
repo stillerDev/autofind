@@ -191,12 +191,18 @@ static PyObject *af_finish(unsigned char *buf, size_t n, PyObject *expected, int
         return result;
     }
 
-    /* Same binary gate as extract_plain_bytes(): NUL in the first 4096 bytes. */
+    /* Match extract_plain_bytes(): UTF-16 BOM identifies text before the
+       NUL binary gate, and the BOM is consumed by the endian-aware decoder. */
     size_t probe = n < 4096 ? n : 4096;
     PyObject *text = Py_None;
-    if (memchr(PyBytes_AS_STRING(bytes), 0, probe) == NULL) {
-        Py_ssize_t len = PyBytes_GET_SIZE(bytes);
-        const char *raw = PyBytes_AS_STRING(bytes);
+    Py_ssize_t len = PyBytes_GET_SIZE(bytes);
+    const char *raw = PyBytes_AS_STRING(bytes);
+    if (len >= 2 && (((unsigned char)raw[0] == 0xFF && (unsigned char)raw[1] == 0xFE)
+                     || ((unsigned char)raw[0] == 0xFE && (unsigned char)raw[1] == 0xFF))) {
+        int byteorder = 0;
+        text = PyUnicode_DecodeUTF16(raw, len, "replace", &byteorder);
+        if (!text) { Py_DECREF(digest); Py_DECREF(bytes); return NULL; }
+    } else if (memchr(raw, 0, probe) == NULL) {
         int skip_bom = (len >= 3 && (unsigned char)raw[0]==0xEF && (unsigned char)raw[1]==0xBB && (unsigned char)raw[2]==0xBF) ? 3 : 0;
         PyObject *candidate = NULL;
         int ok = 0;
