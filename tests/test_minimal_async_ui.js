@@ -311,3 +311,35 @@ for (const trigger of ["clear", "escape"]) {
     assert.equal(panes.details.hidden, true);
   });
 }
+
+
+test("minimal details show a current epoch timestamp instead of stale card metadata", async () => {
+  const {ctx, requests, body} = detailsEnvironment();
+  ctx.state.items[0].mtime = 1700000000;
+  const result = vm.runInContext("showDetails()", ctx);
+  requests[0].resolve({name: "first.txt", exists: true, text: "", size: 0, mtime: 0});
+  await result;
+  assert.ok(body.innerHTML.includes(new Date(0).toLocaleString("en-US")));
+  assert.ok(!body.innerHTML.includes(new Date(1700000000000).toLocaleString("en-US")));
+});
+
+test("minimal hover displays current zero-byte file size rather than cached card size", async () => {
+  const host = {hidden: true, innerHTML: "", querySelector: () => null};
+  const item = {file_id: 1, name: "fixture.txt", kind: "text", size: 12345};
+  const card = {isConnected: true, dataset: {index: "0"}};
+  const sizes = [];
+  const ctx = vm.createContext({
+    $: () => host, state: {items: [item], hoverId: 1, hoverSeq: 2, query: ""},
+    AbortController, searchSuspended: () => false, tileGlyph: () => "", tileKind: x => x.kind,
+    extension: () => ".txt", size: value => {sizes.push(value); return value + " B";},
+    esc: String, t: key => key, highlight: String, afToken: () => "",
+    HOVER_PREVIEW_CHARS: 100, HOVER_TEXT_CHARS: 100, HOVER_OCR_CHARS: 100,
+    api: async () => ({name: "fixture.txt", exists: true, size: 0, text: ""}),
+    placeHover() {}, paintOcrBoxes() {}, ocrShotMarkup: () => "",
+  });
+  vm.runInContext(section("async function showHover(", "wireHover();"), ctx);
+  await ctx.showHover(1, card, 2);
+  assert.deepEqual(sizes, [12345, 0]);
+  assert.match(host.innerHTML, /0 B/);
+  assert.doesNotMatch(host.innerHTML, /12345 B/);
+});

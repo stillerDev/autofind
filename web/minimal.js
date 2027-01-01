@@ -529,7 +529,7 @@ async function showDetails() {
       <dl>
         <dt>${esc(t("minimal.details.type"))}</dt><dd>${esc(data.kind || item.kind || "—")}</dd>
         <dt>${esc(t("minimal.details.size"))}</dt><dd>${esc(size(data.size ?? item.size))}</dd>
-        <dt>${esc(t("minimal.details.modified"))}</dt><dd>${esc(new Date(Number(data.mtime || item.mtime) * 1000).toLocaleString(dateLocale()))}</dd>
+        <dt>${esc(t("minimal.details.modified"))}</dt><dd>${esc(new Date(Number(data.mtime ?? item.mtime) * 1000).toLocaleString(dateLocale()))}</dd>
         <dt>${esc(t("minimal.details.opens"))}</dt><dd>${esc(data.opens ?? 0)}</dd>
       </dl>
       <pre>${esc(String(data.text || data.image?.ocr || "").slice(0, PREVIEW_CHARS) || t("minimal.details.noText"))}</pre>`;
@@ -1091,7 +1091,7 @@ async function showHover(id, cardNode, ticket) {
   state.hoverAbort = controller;
   const heading = (data) => `<div class="hv-head">${tileGlyph(tileKind(item), "hv-type-icon")}
       <div class="hv-title"><strong>${esc(data.name || item.name)}</strong>
-      <span>${esc(String(item.ext || extension(item.name)).replace(/^\./, "").toUpperCase())} · ${esc(size(data.size || item.size))}</span></div></div>`;
+      <span>${esc(String(item.ext || extension(item.name)).replace(/^\./, "").toUpperCase())} · ${esc(size(data.size ?? item.size))}</span></div></div>`;
   const message = (key) => `<div class="hv-empty">${esc(t(key))}</div>`;
   host.innerHTML = heading(item) + message("minimal.hover.loading");
   host.hidden = false;
