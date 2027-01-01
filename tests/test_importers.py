@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from core.config import IndexConfig
 from core.embed import HashingEmbedder
@@ -122,6 +123,31 @@ class SeedTests(unittest.TestCase):
                 self.assertNotEqual(row["sha256"], "")  # now it has real content
             finally:
                 store.close()
+
+
+def test_listary_bom_preserves_first_exported_path(tmp_path):
+    path = tmp_path / "list.txt"
+    names = [r"C:\fixture\first.txt", r"C:\fixture\second.txt"]
+    path.write_text("\n".join(names), encoding="utf-8-sig")
+    with patch("core.importers.Path.stat", side_effect=FileNotFoundError):
+        assert [row.path for row in read_list(path)] == names
+
+
+def test_autodetect_uses_actual_header_not_filename_substrings(tmp_path):
+    path = tmp_path / "list.txt"
+    names = [r"C:\fixture\Filename notes.txt", r"C:\fixture\Size report.txt"]
+    path.write_text("\n".join(names), encoding="utf-8")
+    assert detect_format(path) == "listary"
+    with patch("core.importers.Path.stat", side_effect=FileNotFoundError):
+        assert [row.path for row in read_list(path)] == names
+
+
+def test_case_variant_efu_header_preserves_size_and_mtime(tmp_path):
+    path = tmp_path / "export.efu"
+    name = r"C:\fixture\report.txt"
+    path.write_text(f"filename,size,date_modified\n{name},17,133012345670000000\n", encoding="utf-8")
+    assert detect_format(path) == "efu"
+    assert read_list(path) == [Entry(name, 17, filetime_to_unix(133012345670000000))]
 
 
 if __name__ == "__main__":

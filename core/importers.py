@@ -63,6 +63,11 @@ def filetime_to_unix(ticks: int) -> float:
     return ticks / 10_000_000.0 - FILETIME_EPOCH_DELTA
 
 
+def _efu_field(name: str) -> str:
+    """Normalise recognised CSV header spellings without inspecting filenames."""
+    return name.strip().lower().replace("_", " ")
+
+
 def read_efu(path: str | Path) -> list[Entry]:
     """Everything's EFU export. Malformed rows are skipped, not fatal."""
     return list(iter_efu(path))
@@ -71,16 +76,18 @@ def read_efu(path: str | Path) -> list[Entry]:
 def iter_efu(path: str | Path) -> Generator[Entry, None, None]:
     with open(path, encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
+        if reader.fieldnames is not None:
+            reader.fieldnames = [_efu_field(name) for name in reader.fieldnames]
         for row in reader:
-            filename = (row.get("Filename") or row.get("filename") or "").strip()
+            filename = (row.get("filename") or "").strip()
             if not filename:
                 continue
             try:
-                size = int(row.get("Size") or 0)
+                size = int(row.get("size") or 0)
             except (TypeError, ValueError):
                 size = 0
             mtime = 0.0
-            raw_time = str(row.get("Date Modified") or row.get("date_modified") or "").strip()
+            raw_time = str(row.get("date modified") or "").strip()
             try:
                 # Everything writes FILETIME ticks; other exports carry an ISO
                 # string or an RFC-2822 date (e.g. "Mon, 12 Nov 2026 18:24:00 +0000").
@@ -109,7 +116,7 @@ def read_listary(path: str | Path) -> list[Entry]:
 
 
 def iter_listary(path: str | Path) -> Generator[Entry, None, None]:
-    with open(path, encoding="utf-8", errors="replace") as handle:
+    with open(path, encoding="utf-8-sig", errors="replace") as handle:
         for line in handle:
             line = line.strip().strip('"')
             if not line or not PATH_RE.match(line):
@@ -124,8 +131,12 @@ def iter_listary(path: str | Path) -> Generator[Entry, None, None]:
 def detect_format(path: str | Path) -> str:
     """'efu' when the file starts with an EFU header, else 'listary'."""
     with open(path, encoding="utf-8-sig", errors="replace") as handle:
-        head = handle.read(4096)
-    if "Filename" in head and ("Date Modified" in head or "Size" in head):
+        head = handle.readline(4096)
+    try:
+        fields = {_efu_field(name) for name in next(csv.reader([head]), [])}
+    except csv.Error:
+        return "listary"
+    if "filename" in fields and ("date modified" in fields or "size" in fields):
         return "efu"
     return "listary"
 
