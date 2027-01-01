@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import hashlib
 import os
+import sqlite3
 import tempfile
 import time
 import unittest
 from pathlib import Path
+
+import pytest
 
 from core import finders
 from core.config import IndexConfig
@@ -173,3 +176,51 @@ class FinderTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_duplicate_covering_nomination_matches_canonical_orphans_and_ties(partial):
+    with sqlite3.connect(":memory:") as conn:
+        conn.executescript("""
+            CREATE TABLE dirs(dir_id INTEGER PRIMARY KEY, path TEXT);
+            CREATE TABLE file_rows(id INTEGER PRIMARY KEY, dir_id INTEGER, name TEXT,
+                kind TEXT, size INTEGER, mtime REAL, sha256 BLOB);
+            CREATE INDEX idx_files_sha256 ON file_rows(sha256);
+            CREATE VIEW files AS SELECT id, d.path || '/' || r.name AS path,
+                name, kind, size, mtime, sha256 FROM file_rows r JOIN dirs d USING(dir_id);
+            INSERT INTO dirs VALUES (1, '/synthetic'), (2, '/other');
+        """)
+        rows = [(i, 1, f"unique-{i}", "text", 200, 1.0, i.to_bytes(4, "big"))
+                for i in range(1, 1200)]
+        # Equal-sized groups exercise existing sort ties and cutoff. An orphan
+        # sharing a digest must not increase the canonical duplicate count.
+        for i in range(1200, 1220):
+            rows.append((i, 1 + i % 2, f"duplicate-{i}", "text", 500, 1.0, b"copy" + bytes([i % 5])))
+        rows.extend([(1220, 99, "orphan-copy", "text", 500, 1.0, b"copy\x01"),
+                     (1221, 99, "orphan-unique", "text", 200, 1.0, (42).to_bytes(4, "big"))])
+        if partial:
+            conn.execute("DROP INDEX idx_files_sha256")
+            conn.execute("CREATE INDEX idx_files_sha256 ON file_rows(sha256) WHERE length(sha256) > 0")
+        rows.extend([(1222, 1, "empty-text", "text", 200, 1.0, ""),
+                     (1223, 1, "empty-text-copy", "text", 200, 1.0, ""),
+                     (1224, 1, "empty-blob", "text", 200, 1.0, b""),
+                     (1225, 1, "empty-blob-copy", "text", 200, 1.0, b"")])
+        conn.executemany("INSERT INTO file_rows VALUES (?,?,?,?,?,?,?)", rows)
+        assert finders._sparse_duplicate_hashes(conn)
+        baseline = ("SELECT f.path, f.name, f.kind, f.size, f.mtime, d.copies AS score "
+                    "FROM files f JOIN (SELECT sha256, COUNT(*) AS copies FROM files "
+                    "WHERE length(sha256) > 0 GROUP BY sha256 HAVING COUNT(*) > 1) d "
+                    "ON d.sha256 = f.sha256 WHERE length(f.sha256) > 0 ORDER BY d.copies DESC, f.size DESC")
+        for limit in (0, 1, 3, 10, 50, -1):
+            assert finders.duplicates(conn, limit) == finders._rows(conn, baseline, (), limit)
+        assert len(finders.duplicates(conn)) == 20
+        assert all(hit.score == 4 for hit in finders.duplicates(conn))
+        # The dense guard returns the old query plan, and a legacy files
+        # table is never interpreted via an unrelated raw nomination table.
+        conn.execute("UPDATE file_rows SET sha256=?", (b"dense",))
+        assert not finders._sparse_duplicate_hashes(conn)
+        assert finders.duplicates(conn) == finders._rows(conn, baseline)
+        conn.execute("DROP VIEW files")
+        conn.execute("CREATE TABLE files AS SELECT '/legacy' AS path, * FROM file_rows")
+        assert not finders._sparse_duplicate_hashes(conn)
+        assert finders.duplicates(conn) == finders._rows(conn, baseline)
