@@ -14,6 +14,7 @@ from . import filevec, lifespan
 from .chunker import chunk_spans, normalize
 from .config import IndexConfig
 from .embed.hashing import HashingEmbedder
+from .embed.static import StaticEmbedder
 from .extract import PLAIN_KINDS, extract_text
 from .extract.dates import find_doc_date
 from .extract.plain import extract_plain_bytes
@@ -187,9 +188,15 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
     passages: Iterable[str]
     # The built-in hashing encoder consumes one string at a time. Avoid a
     # second document-sized list of overlapping chunk strings for large files;
-    # custom/semantic encoders and small files keep their existing list input.
+    # Static-e5 can also consume bounded batches directly from these spans.
+    # Custom/ONNX encoders and small files keep their existing list input.
     large_hash = type(encoder) is HashingEmbedder and len(text) >= 65536
-    if large_hash:
+    # The measured win is on multilingual documents, where each retained
+    # passage can use two or four bytes per character. The ASCII book control
+    # was dominated by extraction and kept the established path instead.
+    large_static = (type(encoder) is StaticEmbedder and len(text) >= 1024 * 1024
+                    and not text.isascii())
+    if large_hash or large_static:
         norm = normalize(text)
         del text  # do not retain the pre-normalized CRLF/Unicode document
         spans = chunk_spans(norm, config.chunk_chars, config.chunk_overlap)
@@ -202,6 +209,8 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
     mark = time.perf_counter()
     if large_hash:
         vectors = encoder.encode_passages(passages, deduplicate=True)
+    elif large_static:
+        vectors = encoder.encode_passage_spans(norm, spans)
     else:
         vectors = encoder.encode_passages(passages)
     timing["embed"] = time.perf_counter() - mark

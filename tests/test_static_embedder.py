@@ -149,6 +149,51 @@ class StaticEmbedderTests(PackCase):
         self.assertEqual(small.tobytes(), expected[:64].tobytes())
 
 
+    def test_passage_spans_match_materialized_strings_at_batch_boundaries(self):
+        rng = np.random.default_rng(16)
+        matrix = rng.normal(size=(4, 384)).astype(np.float32)
+        embedder = self.make(["alpha", "beta", "\u043e\u0442\u0447\u0435\u0442", "\u6c49\u5b57"], matrix)
+        items = ["alpha beta", "\u043e\u0442\u0447\u0435\u0442 \u6c49\u5b57", "ZZZunknown", "", "alpha " * 600] * 110
+        document = "|".join(items)
+        spans = []
+        position = 0
+        for item in items:
+            spans.append((position, position + len(item)))
+            position += len(item) + 1
+        for count in (0, 1, 255, 511, 512, 519, len(spans)):
+            with self.subTest(count=count):
+                expected = embedder.encode_passages(items[:count])
+                actual = embedder.encode_passage_spans(document, spans[:count])
+                self.assertEqual(actual.tobytes(), expected.tobytes())
+                self.assertEqual(actual.shape, expected.shape)
+
+    def test_worker_large_static_document_uses_spans_with_exact_persisted_payload(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from core.config import IndexConfig
+        from core.index_extract import _extract_text_job
+
+        embedder = self.make(["alpha", "beta"], np.eye(2, 384, dtype=np.float32))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "report.txt"
+            path.write_bytes(("alpha beta. \u043e\u0442\u0447\u0435\u0442 \U0001f600 \r\n" * 80_000).encode("utf-8"))
+            entry = SimpleNamespace(path=str(path), size=path.stat().st_size, kind="text")
+            config = IndexConfig(home=root / "home")
+            with patch("core.index_extract.StaticEmbedder", object):
+                expected = _extract_text_job(entry, config, embedder=embedder)
+            with patch("core.index_extract.chunk_text", side_effect=AssertionError("eager chunk list")):
+                actual = _extract_text_job(entry, config, embedder=embedder)
+            path.write_bytes(b"alpha beta. \r\n" * 80_000)
+            entry.size = path.stat().st_size
+            with patch.object(embedder, "encode_passage_spans", side_effect=AssertionError("ASCII guard")):
+                ascii_result = _extract_text_job(entry, config, embedder=embedder)
+            self.assertTrue(ascii_result["spans"])
+        del expected["timing"], actual["timing"]
+        self.assertEqual(actual, expected)
+
+
 class FactoryOrderTests(unittest.TestCase):
     def test_static_pack_beats_e5_in_auto_but_flag_overrides(self):
         # No models here at all: auto falls through to hashing, and asking for

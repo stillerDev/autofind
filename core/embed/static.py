@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import mmap
 import struct
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 
 from ..lazynp import np
@@ -98,6 +98,14 @@ class StaticEmbedder:
     def encode_passages(self, texts: Iterable[str]) -> np.ndarray:
         return self._encode([PASSAGE_PREFIX + text for text in texts])
 
+    def encode_passage_spans(self, text: str, spans: Sequence[tuple[int, int]]) -> np.ndarray:
+        """Encode document slices without keeping every prefixed passage alive."""
+        if len(spans) < _TOKENIZE_BATCH_MIN:
+            return self.encode_passages(text[start:end] for start, end in spans)
+        batches = ([PASSAGE_PREFIX + text[lo:hi] for lo, hi in spans[start:start + _TOKENIZE_BATCH]]
+                   for start in range(0, len(spans), _TOKENIZE_BATCH))
+        return self._encode_bounded_batches(batches, len(spans))
+
     def encode_query(self, text: str) -> np.ndarray:
         return self._encode([QUERY_PREFIX + text])[0]
 
@@ -133,22 +141,27 @@ class StaticEmbedder:
         # Each encoding owns token IDs, offsets, masks and strings. For a
         # large document retain just one batch, not every encoded passage.
         # Static tokenization has no padding; contexts are independent.
-        bounded = len(texts) >= _TOKENIZE_BATCH_MIN
-        if bounded:
-            out = np.zeros((len(texts), self.dim), dtype=np.float32)
-            for start in range(0, len(texts), _TOKENIZE_BATCH):
-                batch = self.tokenizer.encode_batch(texts[start:start + _TOKENIZE_BATCH])
-                self._pool_batch(batch, out, start)
-                del batch
-        else:
-            batch = self.tokenizer.encode_batch(texts)
-            out = np.zeros((len(batch), self.dim), dtype=np.float32)
-            self._pool_batch(batch, out, 0)
+        if len(texts) >= _TOKENIZE_BATCH_MIN:
+            batches = (texts[start:start + _TOKENIZE_BATCH]
+                       for start in range(0, len(texts), _TOKENIZE_BATCH))
+            return self._encode_bounded_batches(batches, len(texts))
+        batch = self.tokenizer.encode_batch(texts)
+        out = np.zeros((len(batch), self.dim), dtype=np.float32)
+        self._pool_batch(batch, out, 0)
         norms = np.linalg.norm(out, axis=1, keepdims=True)
-        if bounded:
-            out /= np.clip(norms, 1e-6, None)
-            return out
         return (out / np.clip(norms, 1e-6, None)).astype(np.float32)
+
+    def _encode_bounded_batches(self, batches: Iterable[list[str]], count: int) -> np.ndarray:
+        out = np.zeros((count, self.dim), dtype=np.float32)
+        start = 0
+        for texts in batches:
+            batch = self.tokenizer.encode_batch(texts)
+            self._pool_batch(batch, out, start)
+            start += len(texts)
+            del batch
+        norms = np.linalg.norm(out, axis=1, keepdims=True)
+        out /= np.clip(norms, 1e-6, None)
+        return out
 
     def _pool_batch(self, batch, out: np.ndarray, start: int) -> None:
         for position, item in enumerate(batch):
