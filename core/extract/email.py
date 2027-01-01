@@ -314,7 +314,12 @@ def _mbox_text_stream(box: mailbox.mbox, key: int | str) -> str:
 def extract_mbox(path: str | Path, max_bytes: int = MAX_BODY_BYTES) -> str:
     blocks: list[str] = []
     total = 0
-    box = mailbox.mbox(str(path))
+    try:
+        # A mailbox may disappear after the scanner sees it. Opening for
+        # extraction must never recreate that missing input as an empty file.
+        box = mailbox.mbox(str(path), create=False)
+    except mailbox.NoSuchMailboxError:
+        return ""
     stream = os.environ.get("AUTOFIND_STREAM_MBOX_PARSE", "0") == "1"
     try:
         for index, key in enumerate(box.iterkeys() if stream else box.keys()):

@@ -70,3 +70,27 @@ def test_streaming_bypasses_whole_message_bytes_and_preserves_caps(tmp_path, mon
         assert [mail.extract_mbox(path, budget) for budget in (0, 70, 500000)] == expected
     assert "Broken MIME" not in expected[-1]
     path.unlink()
+
+def test_missing_mbox_read_does_not_create_file(tmp_path, monkeypatch):
+    for stream in ("0", "1"):
+        monkeypatch.setenv("AUTOFIND_STREAM_MBOX_PARSE", stream)
+        path = tmp_path / f"disappeared-{stream}.mbox"
+        # Simulate the scanner seeing a mailbox that disappears before extraction.
+        path.write_bytes(b"")
+        path.unlink()
+        assert mail.extract_mbox(path) == ""
+        assert not path.exists()
+        missing_parent = tmp_path / "absent" / "mail.mbox"
+        assert mail.extract_mbox(missing_parent) == ""
+        assert not missing_parent.parent.exists()
+
+
+def test_existing_empty_mbox_is_read_without_rewriting(tmp_path, monkeypatch):
+    path = tmp_path / "empty.mbox"
+    path.write_bytes(b"")
+    original = path.stat()
+    for stream in ("0", "1"):
+        monkeypatch.setenv("AUTOFIND_STREAM_MBOX_PARSE", stream)
+        assert mail.extract_mbox(path) == ""
+        assert path.read_bytes() == b""
+        assert path.stat().st_mtime_ns == original.st_mtime_ns
