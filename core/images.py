@@ -174,6 +174,19 @@ def thumbnail_bytes(image: Image.Image, size: int | None = None, quality: int = 
     return buffer.getvalue()
 
 
+# Pillow HSV samples are uint8. These tables implement exactly the uniform
+# numpy.histogram bins over [0, 255], including 255 in the final bin.
+_HUE_BINS = np.minimum(np.arange(256, dtype=np.intp) * 12 // 255, 11)
+_SV_BINS = np.minimum(np.arange(256, dtype=np.intp) * 4 // 255, 3)
+
+
+def _color_histogram(hsv: np.ndarray) -> np.ndarray:
+    hue = np.bincount(_HUE_BINS[hsv[..., 0]].ravel(), minlength=12)
+    sat = np.bincount(_SV_BINS[hsv[..., 1]].ravel(), minlength=4)
+    val = np.bincount(_SV_BINS[hsv[..., 2]].ravel(), minlength=4)
+    return np.concatenate([hue, sat, val]).astype(np.float32)
+
+
 def visual_features(image: Image.Image) -> np.ndarray:
     """Layout-and-colour descriptor: coarse RGB grid, HSV histogram, edge density.
 
@@ -194,10 +207,7 @@ def visual_features(image: Image.Image) -> np.ndarray:
     grid_vector = (np.asarray(grid, dtype=np.float32) / 255.0).reshape(-1)
 
     hsv = np.asarray(working.convert("HSV").resize((64, 64), RESAMPLE), dtype=np.uint8)
-    hue = np.histogram(hsv[..., 0], bins=12, range=(0, 255))[0].astype(np.float32)
-    sat = np.histogram(hsv[..., 1], bins=4, range=(0, 255))[0].astype(np.float32)
-    val = np.histogram(hsv[..., 2], bins=4, range=(0, 255))[0].astype(np.float32)
-    histogram = np.concatenate([hue, sat, val])
+    histogram = _color_histogram(hsv)
     histogram /= max(histogram.sum(), 1.0)
 
     edges = _edge_grid(working)
