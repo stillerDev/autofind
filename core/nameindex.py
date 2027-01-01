@@ -1800,6 +1800,65 @@ def search_rows(store, text: str, limit: int = 50) -> list[tuple[int, float]]:
         params = (signed, signed)
     tokens = needle.split()
     multi = 2 <= len(tokens) <= 6
+    if 2 <= len(needle) <= 6 and needle.isascii() and needle.isalnum() and limit <= 512:
+        # For a non-literal subsequence of n<=6 characters, the maximum
+        # possible score is 14*n + n*(n-1) + 2 <= 116: at least one gap
+        # breaks the longest run. Every literal scores strictly above 120.
+        # A bounded probe can prove a full literal page is available before
+        # spending Python scoring work on the much larger bloom survivors.
+        clause = " WHERE (char_mask & ?) = ?" if mask else ""
+        try:
+            # The maximum row id is only a cheap plan hint; sparse IDs
+            # cannot affect correctness. Tiny fresh corpora use one scan.
+            maximum = store.conn.execute("SELECT MAX(id) FROM file_rows").fetchone()[0]
+            sample_size = max(1024, min(4096, limit * 16))
+            sample_sql = (
+                "SELECT COUNT(*), COALESCE(SUM(instr(lower(name), ?) > 0),0), "
+                "COALESCE(SUM(instr(lower(name), ?) > 0 OR "
+                "length(CAST(name AS BLOB)) <> length(name) OR typeof(name) <> 'text'),0) FROM "
+                "(SELECT name, char_mask FROM file_rows {} LIMIT ?)" + clause
+            )
+            candidates, literal_count, selected_count = (0, 0, 0)
+            if maximum is not None and maximum >= 32768:
+                candidates, literal_count, selected_count = store.conn.execute(
+                    sample_sql.format(""), (needle, needle, sample_size, *params),
+                ).fetchone()
+            if needle.isdigit() and literal_count >= limit and selected_count * 5 > candidates * 4:
+                # A nearly universal literal (e.g. "txt") would just repeat
+                # the ordinary scan with extra SQL work. Check the other end
+                # of the index before declining: numbered filenames can be
+                # much denser at one end than the other.
+                tail_candidates, tail_literals, tail_selected = store.conn.execute(
+                    sample_sql.format("ORDER BY id DESC"), (needle, needle, sample_size, *params),
+                ).fetchone()
+                candidates += tail_candidates
+                literal_count += tail_literals
+                selected_count += tail_selected
+            if literal_count >= limit and selected_count * 5 <= candidates * 4:
+                # SQLite lower() is ASCII-only: include every non-ASCII or
+                # embedded-NUL row that passed the same bloom, then verify
+                # with the canonical Python lowercase scorer. No Unicode
+                # literal can be lost to the SQL candidate filter.
+                literal_sql = sql + (" AND " if mask else " WHERE ") + (
+                    "(instr(lower(name), ?) > 0 OR length(CAST(name AS BLOB)) <> length(name) "
+                    "OR typeof(name) <> 'text')"
+                )
+                literal_cursor = store.conn.execute(literal_sql, (*params, needle))
+                literal_cursor.row_factory = None
+                literals = {}
+                for file_id, name in literal_cursor:
+                    hay = str(name or "").lower()
+                    if needle in hay:
+                        score = _score(needle, hay)
+                        if score is not None:
+                            literals[int(file_id)] = score
+                if len(literals) >= limit:
+                    if len(literals) > limit * 8:
+                        import heapq
+                        return heapq.nlargest(limit, literals.items(), key=lambda item: item[1])
+                    return sorted(literals.items(), key=lambda item: item[1], reverse=True)[:limit]
+        except (sqlite3.Error, ValueError, UnicodeError, TypeError):
+            pass  # the canonical scan below retains legacy error behavior
     best: dict[int, float] = {}
     try:
         # Only positional columns are needed; avoid sqlite3.Row wrappers and

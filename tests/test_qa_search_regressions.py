@@ -255,3 +255,54 @@ def test_fusion_ignores_duplicate_channel_entries():
     assert scores == {1: 1 / 61, 2: 1 / 62}
     assert channels == {1: ['fuzzy'], 2: ['fuzzy']}
     assert maximum == 1 / 61
+
+
+
+def test_cold_short_literal_proof_preserves_unicode_legacy_and_tie_order():
+    import sqlite3
+    from types import SimpleNamespace
+
+    from core.nameindex import _score, char_mask
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("CREATE TABLE file_rows (id INTEGER PRIMARY KEY, name TEXT, char_mask INTEGER)")
+        names = ("note.txt", "n_o_t_e.txt", "note-final.txt", "not_e.txt", "report.txt",
+                 "key.txt", "\u212aey.txt", "k_e_y.txt", "note\x00tail.txt", "\u03a3note.txt",
+                 b"note\xff", "1000.txt", "0100.txt", "0_0_0.txt", "\u0130nvoice.txt")
+        rows = []
+        for i in range(33000):
+            name = names[i % len(names)]
+            mask = char_mask(str(name).lower())
+            signed = mask - (1 << 64) if mask >= (1 << 63) else mask
+            rows.append((i+1, name, signed))
+        conn.executemany("INSERT INTO file_rows VALUES(?,?,?)", rows)
+        store = SimpleNamespace(conn=conn)
+        for needle in ("note", "key", "000", "rp", "txt", "zzzz", "in", "report", "n"):
+            mask = char_mask(needle)
+            signed = mask - (1 << 64) if mask >= (1 << 63) else mask
+            scores = []
+            for fid, name in conn.execute("SELECT id,name FROM file_rows WHERE (char_mask & ?) = ?",
+                                          (signed, signed)):
+                value = _score(needle, str(name).lower())
+                if value is not None:
+                    scores.append((fid, value))
+            scores.sort(key=lambda item: -item[1])
+            for limit in (1, 50, 200, 600):
+                trace = []
+                conn.set_trace_callback(trace.append)
+                try:
+                    actual = search_rows(store, needle, limit)
+                finally:
+                    conn.set_trace_callback(None)
+                assert actual == scores[:limit]
+                if needle == "note" and limit == 50:
+                    assert any("SELECT id, name FROM file_rows" in sql and "typeof(name)" in sql
+                               for sql in trace)
+        # The score bound used to prove the shortcut is conservative even
+        # for a maximally long non-literal run separated by one gap.
+        for n in range(2, 7):
+            value = _score("a" * n, "a" * (n-1) + "_a")
+            assert value is not None and value < 120
+    finally:
+        conn.close()
