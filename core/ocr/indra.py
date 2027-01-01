@@ -40,6 +40,7 @@ import math
 import os
 import threading
 import urllib.request
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -466,6 +467,8 @@ def is_dark_line(gray: np.ndarray, box: LineBox) -> bool:
 PAD_Y = 0.2
 PAD_X = 0.3
 WIDTH_MULTIPLE = 8
+_TALL_CROP_MIN_LINES = 32
+_TALL_CROP_MIN_BYTES = 8 * 1024 * 1024
 
 
 @dataclass(slots=True)
@@ -477,11 +480,10 @@ class Crop:
     ink: np.ndarray
 
 
-def crop_line(
-    gray: np.ndarray, box: LineBox, height: int, window: int, dark: bool
-) -> Crop:
-    """One line cropped and scaled. A tall window (window > 1) keeps the text
-    scale and adds the page above and below."""
+def _crop_geometry(
+    box: LineBox, height: int, window: int,
+) -> tuple[int, int, int, int, int, int, int, int]:
+    """The exact crop bounds and final dimensions, before allocating pixels."""
     pad_y = (window * (1.0 + 2.0 * PAD_Y) - 1.0) / 2.0
     height = height * window
     line_h = max(box.height, 1.0)
@@ -490,13 +492,22 @@ def crop_line(
     ix1 = math.ceil(box.x1 + PAD_X * line_h)
     iy1 = math.ceil(box.y1 + pad_y * line_h)
     cw, ch = max(ix1 - ix0, 1), max(iy1 - iy0, 1)
+    out_w = round(cw * height / ch)
+    out_w = min(max(out_w, WIDTH_MULTIPLE), 4096)
+    return ix0, iy0, ix1, iy1, cw, ch, height, out_w
+
+
+def crop_line(
+    gray: np.ndarray, box: LineBox, height: int, window: int, dark: bool
+) -> Crop:
+    """One line cropped and scaled. A tall window (window > 1) keeps the text
+    scale and adds the page above and below."""
+    ix0, iy0, ix1, iy1, cw, ch, height, out_w = _crop_geometry(box, height, window)
     crop = np.full((ch, cw), 0 if dark else 255, dtype=np.uint8)
     sy0, sy1 = max(iy0, 0), min(iy1, gray.shape[0])
     sx0, sx1 = max(ix0, 0), min(ix1, gray.shape[1])
     if sy0 < sy1 and sx0 < sx1:
         crop[sy0 - iy0 : sy1 - iy0, sx0 - ix0 : sx1 - ix0] = gray[sy0:sy1, sx0:sx1]
-    out_w = round(cw * height / ch)
-    out_w = min(max(out_w, WIDTH_MULTIPLE), 4096)
     resized = resize(crop, out_w, height)
     ink = resized.astype(np.float32) / 255.0
     if not dark:
@@ -1139,11 +1150,41 @@ class Engine:
         """Text and confidence per line box."""
         dark = [is_dark_line(page, box) for box in boxes]
         crops = [crop_line(page, box, self.height, 1, d) for box, d in zip(boxes, dark)]
+        tall_widths = (
+            [_crop_geometry(box, self.height, self.window)[-1] for box in boxes]
+            if (os.environ.get("AUTOFIND_STREAM_INDRA_CROPS", "0") == "1"
+                and self.window > 1 and len(boxes) >= _TALL_CROP_MIN_LINES) else []
+        )
+        stream_tall = (bool(tall_widths)
+                       and sum(tall_widths) * self.height * self.window * 4 >= _TALL_CROP_MIN_BYTES)
         tall = (
             [crop_line(page, box, self.height, self.window, d) for box, d in zip(boxes, dark)]
-            if self.window > 1
+            if self.window > 1 and not stream_tall
             else []
         )
+
+        retained: dict[int, Crop] | None = None
+
+        def batches(lines: list[int], use_tall: bool) -> Iterator[tuple[list[int], list[Crop]]]:
+            # Exact same width ordering and area limit, but a large page's
+            # tall recognizer windows are created only for the current batch.
+            # Specialized lines need no tall crop unless they fall back.
+            if use_tall and stream_tall:
+                widths = [tall_widths[j] for j in lines]
+                for part in width_batches(widths):
+                    idx = [lines[i] for i in part]
+                    yield idx, [crop_line(page, boxes[j], self.height, self.window, dark[j]) for j in idx]
+            elif retained is not None and not use_tall:
+                widths = [retained[j].w for j in lines]
+                for part in width_batches(widths):
+                    idx = [lines[i] for i in part]
+                    yield idx, [retained.pop(j) for j in idx]
+            else:
+                src = tall if use_tall else crops
+                widths = [src[j].w for j in lines]
+                for part in width_batches(widths):
+                    idx = [lines[i] for i in part]
+                    yield idx, [src[j] for j in idx]
         all_lines = list(range(len(crops)))
         # (group index or None for base, line indices)
         plan: list[tuple[int | None, list[int]]] = []
@@ -1165,15 +1206,14 @@ class Engine:
             plan.append((None, all_lines))
 
         best: list[tuple[str, float]] = [("", -1.0)] * len(crops)
+        if stream_tall:
+            # Classification has finished. Only specialized recognizers use
+            # the short crops now, and each reads its lines once. The base
+            # recognizer and any later fallback both use tall windows.
+            retained = {j: crops[j] for group, lines in plan if group is not None for j in lines}
+            crops.clear()
         for group, lines in plan:
-            src = tall if group is None and self.window > 1 else crops
-            # Batch on the crops actually fed to the recognizer: a tall window
-            # changes the width, so crops[j].w understates it and can push a
-            # batch past MAX_AREA.
-            widths = [src[j].w for j in lines]
-            for part in width_batches(widths):
-                idx = [lines[i] for i in part]
-                batch = [src[j] for j in idx]
+            for idx, batch in batches(lines, group is None and self.window > 1):
                 session, vocab = (
                     (self.groups[group].session, self.groups[group].vocab)
                     if group is not None
@@ -1188,6 +1228,7 @@ class Engine:
                         else (vocab.decode_chars(ids) if group is not None else vocab.decode(ids))
                     )
                     best[j] = (text, conf)
+                del batch
 
         # Fallback for lines that yielded no text from specialized recognizers:
         # the base recognizer includes full Cyrillic, Latin, Greek, math and
@@ -1195,16 +1236,13 @@ class Engine:
         # silently dropped.
         empty = [j for j, (text, _) in enumerate(best) if not text.strip()]
         if empty:
-            src = tall if self.window > 1 else crops
-            widths = [src[j].w for j in empty]
-            for part in width_batches(widths):
-                idx = [empty[i] for i in part]
-                batch = [src[j] for j in idx]
+            for idx, batch in batches(empty, self.window > 1):
                 for j, (ids, conf) in zip(idx, run_ctc(self.rec, batch)):
                     if conf >= MIN_CONF:
                         text = self.vocab.decode(ids)
                         if text.strip() and conf > best[j][1]:
                             best[j] = (text, conf)
+                del batch
         return best
 
     def line_groups(self, crops: list[Crop]):
