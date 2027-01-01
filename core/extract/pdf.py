@@ -30,6 +30,7 @@ from types import ModuleType
 from typing import Any
 
 from ..config import MAX_FILE_BYTES
+from .prefix import read_prefix
 
 STREAM_RE = re.compile(rb"stream\r?\n(.*?)\r?\nendstream", re.S)
 PIECE_RE = re.compile(rb"\((?:[^()\\]|\\.)*\)|<[0-9A-Fa-f\s]*>|T\*|Td|TD|Tj|TJ|ET")
@@ -273,8 +274,7 @@ def extract_pdf(path: str | Path, max_bytes: int = MAX_FILE_BYTES, ocr: bool = T
         return partial
 
     try:
-        with open(path, "rb") as handle:
-            data = handle.read(min(int(max_bytes), MAX_PDF_FALLBACK_BYTES))
+        data = read_prefix(path, min(int(max_bytes), MAX_PDF_FALLBACK_BYTES))
     except OSError:
         return ""
     return _minimal_text(data)
