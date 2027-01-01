@@ -3775,6 +3775,28 @@ class Store:
         self._flush_pending_fts()
         hits: list[tuple[int, float]] = []
         ids = sorted(file_ids)
+        # Short nearby file scopes often occupy a much smaller FTS rowid range.
+        # Use the existing chunk-file index to fetch each file's endpoints in
+        # the same SQLite statement. The MATCH rank remains global and the
+        # canonical file-id predicate still confirms every admitted chunk.
+        if (not self.sealed and limit > 0 and 0 < len(ids) <= 64
+                and all(type(fid) is int for fid in ids)
+                and ids[-1] - ids[0] <= max(512, len(ids) * 8)):
+            try:
+                values = ",".join("(?)" for _ in ids)
+                rows = self.conn.execute(
+                    f"WITH scoped(fid) AS (VALUES {values}), bounds AS ("
+                    "SELECT min((SELECT min(id) FROM chunks WHERE file_id=s.fid)) lo, "
+                    "max((SELECT max(id) FROM chunks WHERE file_id=s.fid)) hi FROM scoped s) "
+                    "SELECT f.rowid AS id, bm25(chunks_fts) AS score "
+                    "FROM bounds CROSS JOIN chunks_fts f CROSS JOIN chunks c "
+                    "WHERE chunks_fts MATCH ? AND f.rowid>=bounds.lo AND f.rowid<=bounds.hi "
+                    "AND c.id=f.rowid AND c.file_id IN (SELECT fid FROM scoped) "
+                    "ORDER BY score, id LIMIT ?", (*ids, match_query, limit),
+                )
+                return [(int(row[0]), float(row[1])) for row in rows]
+            except sqlite3.OperationalError:
+                pass  # retain the established FTS query on unsupported SQLite
         # Each batch scans the same global FTS postings. Use one bounded
         # batch for the usual <=2,000-file cold scope when SQLite supports
         # enough parameters; global BM25 statistics and (score,id) ties
