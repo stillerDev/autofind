@@ -39,7 +39,8 @@ def chunk_spans(
 
     The spans are real regions of the source: `text[start:end]` is the chunk,
     with the original line breaks and spacing intact. Overlap is expressed by
-    starting the next span a little before the previous one ended, which is the
+    starting the next span a little before the previous one ended when it fits
+    within the chunk budget, which is the
     same window `_tail` used to prepend — only now it is a slice, not a copy.
     """
     text = normalize(text)
@@ -60,10 +61,16 @@ def chunk_spans(
                 buf_start, length = None, 0
             spans.extend(_hard_split_spans(text, s_start, s_end, chunk_chars, overlap))
             continue
-        if length + (s_end - s_start) + 1 > chunk_chars and buf_start is not None:
+        if buf_start is not None and (
+            length + (s_end - s_start) + 1 > chunk_chars
+            or s_end - buf_start > chunk_chars
+        ):
             spans.append((buf_start, buf_end))
             tail = _tail_start(text, buf_end, overlap)
-            if tail is None:
+            # Real spans include all separator characters. A wide gap or a
+            # near-limit next sentence can make even an overlap alone exceed
+            # the chunk budget; discard that optional tail, not new content.
+            if tail is None or s_end - tail > chunk_chars:
                 buf_start, length = None, 0
             else:
                 buf_start = tail  # buf_end stays put: the overlap tail reuses it
