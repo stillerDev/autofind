@@ -655,7 +655,7 @@ function setPanel(open, tab) {
     drawer._returnFocus = null;
     if (restore && previous?.isConnected) previous.focus();
   }
-  $("scrim").classList.toggle("show", Boolean(open) && !$("dups-drawer").classList.contains("open"));
+  $("scrim").classList.toggle("show", Boolean(open) || $("dups-drawer").classList.contains("open"));
   $("panel-btn").classList.toggle("on", Boolean(open));
   if (open && tab) setDrawerTab(tab);
   updateActionButtons();

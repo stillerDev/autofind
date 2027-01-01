@@ -316,7 +316,7 @@ function setDups(open) {
     drawer._returnFocus = null;
     if (restore && previous?.isConnected) previous.focus();
   }
-  $("scrim").classList.toggle("show", Boolean(open) && !$("panel").classList.contains("open"));
+  $("scrim").classList.toggle("show", Boolean(open) || $("panel").classList.contains("open"));
   updateActionButtons();
   if (!open) {
     state.dupStream?.abort();

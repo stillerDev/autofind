@@ -43,3 +43,15 @@ for(const [id,close,method] of [["panel","panel-close","setPanel"],["dups-drawer
     assert.match(html,new RegExp('<aside[^>]*id="'+id+'"[^>]*\\binert\\b'));
   });
 }
+
+test("shared scrim stays visible while either drawer is open",()=>{
+  const f=fixture(),scrim=f.get("scrim");
+  f.ctx.setPanel(true);assert.equal(scrim.classes.has("show"),true);
+  f.ctx.setDups(true);assert.equal(scrim.classes.has("show"),true);
+  f.ctx.setDups(false);assert.equal(scrim.classes.has("show"),true);
+  f.ctx.setPanel(false);assert.equal(scrim.classes.has("show"),false);
+  f.ctx.setDups(true);assert.equal(scrim.classes.has("show"),true);
+  f.ctx.setPanel(true);assert.equal(scrim.classes.has("show"),true);
+  f.ctx.setPanel(false);assert.equal(scrim.classes.has("show"),true);
+  f.ctx.setDups(false);assert.equal(scrim.classes.has("show"),false);
+});
