@@ -41,6 +41,11 @@ TEXT_P = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}p"
 TEXT_H = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}h"
 TEXT_SPAN = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}span"
 TEXT_A = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}a"
+_ODF_INLINE_WHITESPACE = {
+    "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}s": " ",
+    "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}tab": "\t",
+    "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}line-break": "\n",
+}
 
 MAX_SHEET_ROWS = 20_000
 MAX_SLIDES = 500
@@ -538,6 +543,12 @@ def extract_opendocument(path: str | Path) -> str:
                     # These inline runs belong to the enclosing paragraph or
                     # heading, including their following plain-text tail.
                     # Clearing them now would erase both before itertext().
+                    continue
+                elif node.tag in _ODF_INLINE_WHITESPACE:
+                    # Preserve a search-text separator and the following
+                    # visible text. Repeated-space counts describe layout,
+                    # so one space is sufficient for searchable word breaks.
+                    node.text = _ODF_INLINE_WHITESPACE[node.tag]
                     continue
                 node.clear()  # paragraphs and headings are what we keep
         except _DEATHS:

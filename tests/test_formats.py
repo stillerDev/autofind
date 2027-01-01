@@ -253,6 +253,20 @@ class ExtractorTests(unittest.TestCase):
                 "ordinary paragraph",
             ])
 
+    def test_odt_inline_whitespace_preserves_words_and_token_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "whitespace.odt"
+            make_odt(path, [
+                '<text:span>first<text:s text:c="3"/>second</text:span>'
+                '<text:tab/>third<text:line-break/>fourth',
+                'keep<text:s text:c="5"/>bounded',
+            ])
+            expected = "first second\tthird\nfourth\nkeep bounded"
+            self.assertEqual(extract_text(path, "odt"), expected)
+            with mock.patch("core.extract.office._TEXT_BATCH_MIN_BYTES", 0), \
+                 mock.patch("core.extract.office._TEXT_BATCH_RUNS", 1):
+                self.assertEqual(extract_text(path, "odt"), expected)
+
     def test_rtf_strips_control_words(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "note.rtf"
