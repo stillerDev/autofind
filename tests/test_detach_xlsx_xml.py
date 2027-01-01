@@ -69,10 +69,10 @@ def test_byte_cap_can_admit_shorter_later_strings_and_malformed_member(tmp_path,
         archive.writestr("xl/sharedStrings.xml", f'<sst xmlns="{S}">'
                          "<si><t>wide</t></si><si><t>ok</t></si><si><t>x</t></si><broken>")
         archive.writestr("xl/worksheets/sheet1.xml", f'<worksheet xmlns="{S}"><sheetData>'
-                         '<row><c t="s"><v>0</v></c><c t="s"><v>1</v></c></row>'
+                         '<row><c t="s"><v>0</v></c><c t="s"><v>1</v></c><c t="s"><v>2</v></c></row>'
                          "</sheetData></worksheet>")
     monkeypatch.setattr(office, "_DETACH_XLSX_MIN_BYTES", 0)
     monkeypatch.setattr(office, "MAX_SHARED_STRING_BYTES", 3)
     for mode in ("0", "1"):
         monkeypatch.setenv("AUTOFIND_DETACH_XLSX_XML", mode)
-        assert office.extract_xlsx(path) == "ok | x"
+        assert office.extract_xlsx(path) == " | ok | x"
