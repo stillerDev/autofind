@@ -168,6 +168,31 @@ class RowShapeTests(unittest.TestCase):
         for line in text.splitlines()[1:]:
             self.assertTrue(line.endswith('"'), f"whole row kept: {line!r}")
 
+    def test_byte_cap_drops_incomplete_quoted_multiline_record(self):
+        complete = b'name,note\nalpha,"complete' + b" " * 120 + b'\nmultiline"\n'
+        partial = b'beta,"unfinished\nmiddle\n'
+        content = complete + partial + b'tail"\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "quoted.csv"
+            path.write_bytes(content)
+            cap = len(complete + partial) + 1
+            expected = 'columns: name (text), note (text)\nname = "alpha", note = "complete multiline"'
+            for stream in ("0", "1"):
+                with self.subTest(stream=stream), \
+                     mock.patch.dict("os.environ", {"AUTOFIND_STREAM_DELIMITED_LINES": stream}), \
+                     mock.patch("core.extract.delimited._STREAM_DELIMITED_MIN_CHARS", 0):
+                    self.assertEqual(extract_delimited(path, max_bytes=cap), expected)
+                    self.assertEqual(extract_delimited_with_digest(path, max_bytes=cap),
+                                     (hashlib.sha256(content).digest(), expected))
+                    self.assertIn('name = "beta", note = "unfinished middle tail"',
+                                  extract_delimited(path))
+
+    def test_complete_malformed_csv_keeps_existing_best_effort_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "malformed.csv"
+            path.write_bytes(b'name,note\nalpha,"unfinished')
+            self.assertIn('name = "alpha", note = "unfinished"', extract_delimited(path))
+
     def test_utf16_with_bom_decodes(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "unicode.csv"

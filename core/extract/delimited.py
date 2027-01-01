@@ -68,11 +68,11 @@ def _physical_lines(text: str, stop: int) -> Iterator[str]:
         position = end
 
 
-def _records(text: str, delimiter: str, *, stop: int | None = None):
+def _records(text: str, delimiter: str, *, stop: int | None = None, strict: bool = False):
     """Parsed records as lists of fields; the reader stops at a malformed row
     instead of raising, because a spreadsheet export is read, not obeyed."""
     reader = csv.reader(io.StringIO(text) if stop is None else _physical_lines(text, stop),
-                        delimiter=delimiter)
+                        delimiter=delimiter, strict=strict)
     while True:
         try:
             row = next(reader)
@@ -224,7 +224,10 @@ def _extract_delimited_data(
     out_size = 0
     sampled = False
 
-    for fields in _records(text, delimiter, stop=stop if stream else None):
+    # A physical newline can be inside a quoted multiline field. At
+    # a bounded input edge require a completed CSV record; otherwise the
+    # reader would silently return the unfinished quoted cell as a row.
+    for fields in _records(text, delimiter, stop=stop if stream else None, strict=truncated):
         if names is None:
             names = [_column_name(raw, index) for index, raw in enumerate(fields)]
             kinds = ["empty"] * len(names)
