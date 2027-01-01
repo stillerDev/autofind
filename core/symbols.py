@@ -28,9 +28,12 @@ from .config import MAX_TEXT_FIELD_CHARS
 
 # One entry per language family. Order inside a table matters: the first match
 # wins, so the more specific pattern is listed first.
+# Python permits Unicode XID identifiers, including combining marks not
+# matched by re's \w. Capture the source spelling up to header delimiters;
+# validate it with Python's own identifier predicate in extract().
 PYTHON: list[tuple[str, re.Pattern[str]]] = [
-    ("class", re.compile(r"^\s*class\s+([A-Za-z_]\w*)")),
-    ("function", re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(")),
+    ("class", re.compile(r"^\s*class\s+([^\s(:\[]+)")),
+    ("function", re.compile(r"^\s*(?:async\s+)?def\s+([^\s(]+)\s*\(")),
 ]
 
 JS: list[tuple[str, re.Pattern[str]]] = [
@@ -226,6 +229,9 @@ def extract(text: str, language: str, limit: int = MAX_SYMBOLS) -> list[Symbol]:
         for kind, pattern in patterns:
             match = pattern.match(line)
             if match:
+                if (language == "python" and (guarded or (kind, pattern) in _ORIGINAL_PATTERNS["python"])
+                        and not match.group(1).isidentifier()):
+                    break
                 name = match.group(1).strip("\"'`[]")
                 if not name or len(name) > 120:
                     break

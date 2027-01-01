@@ -16,6 +16,11 @@ def reference(text, language, limit=symbols.MAX_SYMBOLS):
         for kind, pattern in symbols.LANGUAGES.get(language, []):
             match = pattern.match(line)
             if match:
+                # The Python built-in extractor validates Unicode XID names;
+                # the lexical guard must still preserve that same contract.
+                if (language == "python" and (kind, pattern) in symbols._ORIGINAL_PATTERNS["python"]
+                        and not match.group(1).isidentifier()):
+                    break
                 name = match.group(1).strip("\"'`[]")
                 if not name or len(name) > 120:
                     break
