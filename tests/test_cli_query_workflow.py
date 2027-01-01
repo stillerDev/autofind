@@ -166,3 +166,41 @@ def test_cli_personal_actions_keep_valid_id_and_path_resolution(tmp_path):
         assert file_id in store.pinned_ids()
         assert store.tags_for([file_id]) == {file_id: ["fixture"]}
         assert store.notes_for([file_id]) == {file_id: "fixture"}
+
+
+def test_pin_top_does_not_pin_reused_id_from_stale_search(tmp_path, capsys):
+    from core import cli
+
+    config, db, embedder, old_path = _fixture(tmp_path)
+    replacement = old_path.with_name("replacement.txt")
+    real_open = cli._open_store
+
+    def replace_before_write(config, db_path, readonly=True):
+        assert not readonly
+        with Store(db_path, embedder.name, embedder.dim) as store:
+            old_id = int(store.get_file(str(old_path))["id"])
+            store.drop_file(old_id)
+            store.commit()
+            new_id = store.upsert_file(str(replacement), 1, 1, "replacement", "text")
+            store.commit()
+            assert new_id == old_id  # SQLite reuses the last rowid.
+        return real_open(config, db_path, readonly=readonly)
+
+    with patch.object(cli, "_open_store", side_effect=replace_before_write):
+        result = cli._cmd_pin_top(SimpleNamespace(query="budget"), config, db)
+    with Store(db, embedder.name, embedder.dim, readonly=True) as store:
+        assert not store.pinned_ids(), "stale hit pinned the unrelated replacement"
+    assert result == 1
+    output = capsys.readouterr()
+    assert "pinned " not in output.out
+    assert "index changed" in output.err
+
+
+def test_pin_top_unchanged_hit_is_pinned(tmp_path, capsys):
+    from core import cli
+
+    config, db, embedder, path = _fixture(tmp_path)
+    assert cli._cmd_pin_top(SimpleNamespace(query="budget"), config, db) == 0
+    with Store(db, embedder.name, embedder.dim, readonly=True) as store:
+        assert store.pinned_ids() == {int(store.get_file(str(path))["id"])}
+    assert str(path) in capsys.readouterr().out

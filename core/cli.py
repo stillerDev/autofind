@@ -1647,6 +1647,13 @@ def _cmd_pin_top(args, config: IndexConfig, db_path: Path) -> int:
         return 1
     store = _open_store(config, db_path, readonly=False)
     try:
+        # The last rowid can be reused after indexing removes a file. Verify
+        # the selected path under the same writer transaction as the pin.
+        store.conn.execute("BEGIN IMMEDIATE")
+        row = store.file_by_id(int(hit.file_id))
+        if row is None or row["path"] != hit.path:
+            print("index changed since search; retry pin-top", file=sys.stderr)
+            return 1
         store.set_pin(int(hit.file_id), True)
         store.commit()
         print(f"pinned {hit.path}")
