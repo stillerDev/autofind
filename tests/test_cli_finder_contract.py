@@ -130,3 +130,31 @@ def test_finder_accepts_finite_fractional_threshold(tmp_path,capsys):
         assert [row["name"] for row in json.loads(capsys.readouterr().out)]==["large"]
     finally:
         conn.close()
+
+def test_dead_finder_stops_sql_scan_when_requested_limit_is_reached():
+    import sqlite3
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE files(path,name,kind,size,mtime)")
+    conn.executemany("INSERT INTO files VALUES(?,?,?,?,?)", [
+        (f"fixture/{i}", f"{i}", "text", 1, 1.0) for i in range(500)
+    ])
+    steps = 0
+
+    def count_step():
+        nonlocal steps
+        steps += 1
+        return 0
+
+    conn.set_progress_handler(count_step, 1)
+    try:
+        # Simulated missing path status: no filesystem access.
+        with patch.object(finders, "_is_missing", return_value=True) as missing:
+            rows = finders.dead_paths(conn, limit=1)
+        assert [row.path for row in rows] == ["fixture/0"]
+        assert missing.call_count == 1
+        # The query has no ORDER BY or filtering; it only needs the first row.
+        # Reading the complete table here incurs thousands of SQLite steps.
+        assert steps < 100
+    finally:
+        conn.close()

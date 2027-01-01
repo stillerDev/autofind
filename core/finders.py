@@ -88,14 +88,19 @@ def dead_paths(conn: sqlite3.Connection, limit: int = 100000) -> list[Found]:
         return []
     rows = conn.execute(
         "SELECT path, name, kind, size, mtime, 0 FROM files"
-    ).fetchall()
+    )
     found = []
-    for r in rows:
-        if _is_missing(r[0]):
-            found.append(Found(path=r[0], name=r[1], kind=r[2], size=int(r[3] or 0),
-                               mtime=float(r[4] or 0)))
-        if len(found) >= limit:
-            break
+    try:
+        # Stop reading the SQLite cursor as soon as the requested page is
+        # full; collecting every indexed path first wastes time and RAM.
+        for r in rows:
+            if _is_missing(r[0]):
+                found.append(Found(path=r[0], name=r[1], kind=r[2], size=int(r[3] or 0),
+                                   mtime=float(r[4] or 0)))
+            if len(found) >= limit:
+                break
+    finally:
+        rows.close()
     return found
 
 
