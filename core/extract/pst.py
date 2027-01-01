@@ -22,6 +22,8 @@ import re
 import struct
 from pathlib import Path
 
+from .prefix import read_prefix as _read_prefix
+
 MAGIC = b"PSTHEAD\0"       # legacy synthetic export layout
 REAL_MAGIC = b"!BDN"       # [MS-PST] header magic
 # Real MAPI property IDs: PR_SUBJECT (0x0037001E/1F), PR_BODY (0x00370001/2)
@@ -111,8 +113,7 @@ def _scan_real(data: bytes) -> list[str]:
 
 def extract_pst(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
     """Read message subjects and bodies from a PST or PST-like stream."""
-    with open(path, "rb") as handle:
-        data = handle.read(max_bytes)
+    data = _read_prefix(path, max_bytes)
     if data.startswith(MAGIC):
         parts = _tagged_records(data, len(MAGIC))
     elif data.startswith(REAL_MAGIC):

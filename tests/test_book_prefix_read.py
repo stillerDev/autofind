@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
-from core.extract import fb2
+from core.extract import fb2, prefix
 
 
 @pytest.mark.parametrize("size", [0, 100, 65535, 65536, 65537, 150000, 250000])
@@ -24,9 +24,9 @@ def test_opened_size_is_only_a_hint(tmp_path, hint):
     path = tmp_path / "growing.fb2"
     data = b"abcdef" * 40000
     path.write_bytes(data)
-    with patch.object(fb2.os, "fstat", return_value=SimpleNamespace(st_size=hint)):
+    with patch.object(prefix.os, "fstat", return_value=SimpleNamespace(st_size=hint)):
         assert fb2._read_prefix(path, 200000) == data[:200000]
-    with patch.object(fb2.os, "fstat", side_effect=OSError("failed stat")):
+    with patch.object(prefix.os, "fstat", side_effect=OSError("failed stat")):
         assert fb2._read_prefix(path, 300000) == data
 
 
@@ -64,6 +64,6 @@ def test_short_file_never_requests_full_cap(tmp_path):
         def read(self, n):
             requests.append(n)
             return self.handle.read(n)
-    with patch.object(fb2, "open", return_value=TrackingFile(), create=True):
+    with patch.object(prefix, "open", return_value=TrackingFile(), create=True):
         assert fb2._read_prefix(path, 20 * 1024 * 1024) == b"abc"
     assert requests == [65536]

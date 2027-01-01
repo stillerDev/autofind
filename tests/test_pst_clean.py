@@ -49,3 +49,18 @@ def test_tagged_and_real_marker_records_match_legacy(tmp_path):
         with patch.object(pst, "_clean", _legacy):
             expected = pst.extract_pst(path)
         assert pst.extract_pst(path) == expected
+
+
+def test_pst_prefix_matches_original_cap_and_malformed_tail(tmp_path):
+    body = "Invoice sample and report ".encode("utf-16le")
+    frame = b"BODY" + struct.pack("<H", len(body)) + body
+    path = tmp_path / "sample.pst"
+    for value in (pst.MAGIC + frame * 3000, pst.REAL_MAGIC + b"SUBJ" + b"\0" * 4 + body + b"\0" * 100000):
+        path.write_bytes(value)
+        for cap in (0, 100, 65536, 65537, 100000, 20 * 1024 * 1024, -1):
+            def legacy(path, max_bytes):
+                with open(path, "rb") as handle:
+                    return handle.read(max_bytes)
+            with patch.object(pst, "_read_prefix", legacy):
+                expected = pst.extract_pst(path, cap)
+            assert pst.extract_pst(path, cap) == expected
