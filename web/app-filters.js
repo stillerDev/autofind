@@ -187,12 +187,13 @@ async function loadServerHistory() {
   try {
     const data = await api("/api/history?limit=20");
     const local = loadHistory();
-    const byQuery = new Map(local.map((item) => [item.query, item]));
+    // Local history is newest first; retain the latest occurrence of a query.
+    const byQuery = new Map(local.slice().reverse().map((item) => [item.query, item]));
     const merged = (data.history || []).map((item) => {
       const own = byQuery.get(item.query) || {};
       return {
         query: item.query,
-        time: (item.at || 0) * 1000 || own.time || Date.now(),
+        time: Math.max((item.at || 0) * 1000, own.time || 0) || Date.now(),
         count: own.count || 0,
         opened: own.opened || "",
         uses: item.uses || 0,
@@ -201,6 +202,9 @@ async function loadServerHistory() {
     for (const item of local) {
       if (!merged.some((entry) => entry.query === item.query)) merged.push(item);
     }
+    // A search recorded while this request was pending belongs above older
+    // server entries, not at the tail where truncation could discard it.
+    merged.sort((a, b) => b.time - a.time);
     state.queryLog = merged.slice(0, HISTORY_LIMIT);
     renderHistory();
   } catch (error) {
