@@ -810,7 +810,10 @@ def _listing_path_prefix(index, positions: np.ndarray, keep: int) -> list[int]:
     if keep <= 0 or not len(positions):
         return []
     paths = memoryview(index.path_blob_array)
-    offsets = memoryview(index.path_offsets)
+    # Packed sidecars put native int64 offsets after variable-length blobs.
+    # NumPy exposes unaligned native arrays as PEP 3118 "=q", which Python
+    # memoryview cannot index. Recast through bytes without copying them.
+    offsets = memoryview(index.path_offsets).cast("B").cast("q")
 
     # UTF-8 (including surrogatepass) preserves the original Unicode
     # codepoint order. Strip the same trailing NULs as index.path().
