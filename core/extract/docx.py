@@ -59,6 +59,22 @@ def _needs_bounded_path(path: str | Path) -> bool:
     return False
 
 
+def _row_texts(row) -> list[str]:
+    """Preserve every grid cell, including repeated horizontal spans."""
+    texts: list[str] = []
+    previous = None
+    text = ""
+    for cell in row.cells:
+        # python-docx represents a horizontal merge by repeating the same
+        # _Cell object for each occupied grid position. Its text is identical;
+        # keep the repetitions in output but read/assemble it only once.
+        if cell is not previous:
+            text = cell.text.strip()
+            previous = cell
+        texts.append(text)
+    return texts
+
+
 def extract_docx(path: str | Path) -> str:
     if _needs_bounded_path(path):
         return _extract_via_zip(path)
@@ -87,7 +103,7 @@ def extract_docx(path: str | Path) -> str:
         for row in table.rows:
             if len(parts) >= MAX_DOCX_LINES:
                 break
-            cells = [cell.text.strip() for cell in row.cells]
+            cells = _row_texts(row)
             if any(cells):
                 parts.append(" | ".join(cells))
     return "\n".join(parts)
