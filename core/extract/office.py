@@ -20,6 +20,8 @@ import codecs
 import os
 import re
 import zipfile
+from array import array
+from bisect import bisect_left
 from collections.abc import Callable
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -57,9 +59,9 @@ MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
 # the work.
 MAX_XML_EVENTS = 2_000_000
 
-# Shared strings kept while reading an XLSX: only the first MAX_SHARED_STRINGS
-# strings (up to MAX_SHARED_STRING_BYTES of text in total) are ever referenced
-# by cells we still have room to keep, so holding more is pure memory risk.
+# Shared strings kept while reading an XLSX: at most MAX_SHARED_STRINGS
+# retained strings and MAX_SHARED_STRING_BYTES of their text. Cells referring
+# to a string outside the retained set read empty.
 MAX_SHARED_STRINGS = 20_000
 MAX_SHARED_STRING_BYTES = 8 * 1024 * 1024
 _DETACH_XLSX_MIN_BYTES = 4 * 1024 * 1024
@@ -261,28 +263,32 @@ def extract_xlsx(path: str | Path) -> str:
     with zipfile.ZipFile(path) as archive:
         names = archive.namelist()
         shared: list[str] = []
+        shared_ids: array | None = None
         if "xl/sharedStrings.xml" in names:
             # The table cells we keep are capped, so capping the string table
             # to match is safe: past the caps the cells read empty anyway.
             kept_bytes = 0
-            prefix_full = False
+            source_index = -1
             try:
                 for _, item in xml_events(archive, "xl/sharedStrings.xml", budget, detach_cleared=S_SI):
                     if item.tag != S_SI:
                         continue
+                    source_index += 1
                     # Keep parsing and charging every XML event after the
                     # count cap, but no later item can enter the retained
                     # string table. Avoid assembling text we will discard.
-                    if not prefix_full and len(shared) < MAX_SHARED_STRINGS:
+                    if len(shared) < MAX_SHARED_STRINGS:
                         text = "".join(node.text or "" for node in item.iter(S_T))
                         if kept_bytes + len(text) <= MAX_SHARED_STRING_BYTES:
+                            # Ordinary tables remain a dense list. Only a
+                            # retained entry after a skipped one requires
+                            # recording the original (bounded) XML ordinals.
+                            if shared_ids is None and source_index != len(shared):
+                                shared_ids = array("I", range(len(shared)))
+                            if shared_ids is not None:
+                                shared_ids.append(source_index)
                             shared.append(text)
                             kept_bytes += len(text)
-                        else:
-                            # Shared-string cell references are positional.
-                            # Omitting one item and retaining a later one would
-                            # shift every following ID onto the wrong text.
-                            prefix_full = True
                     item.clear()
             except _DEATHS:
                 pass  # rows below read whatever strings made it through
@@ -308,7 +314,14 @@ def extract_xlsx(path: str | Path) -> str:
                         value = cell.find(S_V)
                         if kind == "s" and value is not None and value.text:
                             index = int(value.text)
-                            cells.append(shared[index] if 0 <= index < len(shared) else "")
+                            if shared_ids is None:
+                                cells.append(shared[index] if 0 <= index < len(shared) else "")
+                            else:
+                                position = bisect_left(shared_ids, index)
+                                cells.append(
+                                    shared[position]
+                                    if position < len(shared_ids) and shared_ids[position] == index else ""
+                                )
                         elif kind == "inlineStr":
                             cells.append("".join(node.text or "" for node in cell.iter(S_T)))
                         elif value is not None and value.text:

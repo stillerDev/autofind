@@ -187,9 +187,41 @@ class XlsxBudgetTests(unittest.TestCase):
                 )
             self.assertEqual(office.extract_xlsx(path).splitlines(),
                              ["first", "42 | too long for remaining budget", "43 | tiny"])
-            with mock.patch.object(office, "MAX_SHARED_STRING_BYTES", 9):
+            for detach in ("0", "1"):
+                with self.subTest(detach=detach), \
+                     mock.patch.dict("os.environ", {"AUTOFIND_DETACH_XLSX_XML": detach}), \
+                     mock.patch.object(office, "_DETACH_XLSX_MIN_BYTES", 0), \
+                     mock.patch.object(office, "MAX_SHARED_STRING_BYTES", 9):
+                    self.assertEqual(office.extract_xlsx(path).splitlines(),
+                                     ["first", "42 | ", "43 | tiny"])
+                    with mock.patch.object(office, "MAX_SHARED_STRINGS", 1):
+                        self.assertEqual(office.extract_xlsx(path).splitlines(),
+                                         ["first", "42 | ", "43 | "])
+                    with mock.patch.object(office, "MAX_SHARED_STRINGS", 2):
+                        self.assertEqual(office.extract_xlsx(path).splitlines(),
+                                         ["first", "42 | ", "43 | tiny"])
+
+    def test_sparse_shared_strings_keep_count_cap_and_missing_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "gapped.xlsx"
+            strings = ("exceeds", "a", "exceeds again", "b", "c")
+            indices = (-1, 0, 1, 2, 3, 4, 99)
+            with zipfile.ZipFile(path, "w") as archive:
+                archive.writestr(
+                    "xl/sharedStrings.xml",
+                    f'<sst xmlns="{S}">' +
+                    "".join(f"<si><t>{text}</t></si>" for text in strings) + "</sst>",
+                )
+                archive.writestr(
+                    "xl/worksheets/sheet1.xml",
+                    f'<worksheet xmlns="{S}"><sheetData>' +
+                    "".join(f'<row><c><v>{i}</v></c><c t="s"><v>{i}</v></c></row>'
+                            for i in indices) + '</sheetData></worksheet>',
+                )
+            with mock.patch.object(office, "MAX_SHARED_STRING_BYTES", 3), \
+                 mock.patch.object(office, "MAX_SHARED_STRINGS", 2):
                 self.assertEqual(office.extract_xlsx(path).splitlines(),
-                                 ["first", "42 | ", "43 | "])
+                                 ["-1 | ", "0 | ", "1 | a", "2 | ", "3 | b", "4 | ", "99 | "])
 
     def test_shared_string_count_cap(self):
         with tempfile.TemporaryDirectory() as tmp:
