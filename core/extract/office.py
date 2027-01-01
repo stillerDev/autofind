@@ -428,8 +428,9 @@ def extract_epub(path: str | Path) -> str:
             order = [name for name in names
                      if name.lower().endswith((".xhtml", ".html", ".htm"))]
         for name in order[:MAX_EPUB_PARTS]:
-            if name not in names:
-                continue
+            # ZipFile.open resolves the member through its existing name
+            # dictionary. Missing spine targets are already caught below;
+            # avoid a linear scan of every archive name per chapter.
             try:
                 # The window caps one chapter; a bomb chapter becomes a
                 # truncated one instead of a decompression stall.
