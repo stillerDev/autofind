@@ -130,5 +130,37 @@ def test_read_symbol_qualified_path_uses_same_unicode_matching_as_find_symbol(tm
         store_mod.clear_bm25_cache()
 
 
+def test_read_symbol_includes_brace_closer_without_next_definition(tmp_path):
+    root = tmp_path / "source"
+    root.mkdir()
+    path = root / "fixture.js"
+    body = (
+        "export function fixture() {\n"
+        "  if (true) {\n"
+        "    return 17;\n"
+        "  }\n"
+        "}\n"
+    )
+    path.write_text(body + "\nexport function unrelated() { return 49; }\n", encoding="utf-8")
+    config = IndexConfig(home=tmp_path / "home")
+    db = tmp_path / "index.db"
+    embedder = HashingEmbedder()
+    with Store(db, embedder.name, embedder.dim) as store:
+        run_index([root], config, store, embedder)
+    server = McpServer(db, config)
+    try:
+        result = server.handle({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "read_symbol", "arguments": {"name": "fixture", "path": str(path)}},
+        })["result"]
+        assert not result.get("isError"), result
+        data = json.loads(result["content"][0]["text"])
+        assert data["text"] == body
+        assert data["truncated"] is False
+    finally:
+        server.close()
+        store_mod.clear_bm25_cache()
+
+
 if __name__ == "__main__":
     unittest.main()

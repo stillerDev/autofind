@@ -109,6 +109,7 @@ def _symbol_body(text: str, line: int, budget: int) -> str:
     lines = chunk.splitlines(keepends=True)
     head = lines[0]
     indent = len(head) - len(head.lstrip())
+    brace_header = head.rstrip().endswith("{")
     kept = [head]
     size = len(head)
     for raw in lines[1:]:
@@ -116,6 +117,11 @@ def _symbol_body(text: str, line: int, budget: int) -> str:
         if stripped:
             level = len(raw) - len(raw.lstrip())
             if level <= indent and not stripped.startswith(("#", "//", "*", "/*", "*/")):
+                # A brace-delimited definition ends at its closing brace,
+                # not just before it. Keep the matching indentation closer
+                # without consuming the following definition.
+                if brace_header and level == indent and stripped in ("}", "};", "},"):
+                    kept.append(raw)
                 break
         kept.append(raw)
         size += len(raw)
