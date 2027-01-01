@@ -28,10 +28,11 @@ import struct
 import time
 import zlib
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from heapq import nsmallest
+from itertools import chain
 from typing import Any, cast
 
 from . import cjk, nameindex, search_plan
@@ -844,6 +845,23 @@ def _cold_scoped_order(index, positions: np.ndarray, sort: str, keep: int) -> li
     return None
 
 
+_LISTING_NUMERIC_TILE = 16_384
+_LISTING_NUMERIC_MIN_ROWS = 65_536
+
+
+def _listing_numeric_rows(index, positions: Sequence[int]) -> Iterator[tuple[int, int, float, int]]:
+    """Gather exact Python scalar metadata in bounded candidate-order tiles."""
+    def blocks():
+        for start in range(0, len(positions), _LISTING_NUMERIC_TILE):
+            selected = positions[start:start + _LISTING_NUMERIC_TILE]
+            block = (slice(selected.start, selected.stop) if isinstance(selected, range)
+                     and selected.step == 1 else np.asarray(selected, dtype=np.intp))
+            yield zip(selected, index.sizes[block].tolist(), index.mtimes[block].tolist(),
+                      index.ids[block].tolist())
+
+    return chain.from_iterable(blocks())
+
+
 def _listing(
     store: Store,
     parsed: ParsedQuery,
@@ -1054,17 +1072,15 @@ def _listing(
     hits: list[Hit] = []
     kinds: list[str] = []
     candidate_positions: Sequence[int]
-    sizes: Sequence[int] | dict[int, int]
-    mtimes: Sequence[float] | dict[int, float]
-    ids: Sequence[int] | dict[int, int]
+    numeric_rows: Iterator[tuple[int, int, float, int]]
     paths: Sequence[str] | dict[int, str]
     kinds_all: Sequence[str] | dict[int, str]
     names_all: Sequence[str] | dict[int, str]
     if narrow_positions is not None:
         usage = store.usage_for(index.ids[narrow_positions])
-        sizes = {int(i): int(index.sizes[i]) for i in narrow_positions}
-        mtimes = {int(i): float(index.mtimes[i]) for i in narrow_positions}
-        ids = {int(i): int(index.ids[i]) for i in narrow_positions}
+        narrow_sizes = {int(i): int(index.sizes[i]) for i in narrow_positions}
+        narrow_mtimes = {int(i): float(index.mtimes[i]) for i in narrow_positions}
+        narrow_ids = {int(i): int(index.ids[i]) for i in narrow_positions}
         paths = {int(i): index.path(i) for i in narrow_positions}
         kinds_all = {int(i): index.kind(i) for i in narrow_positions}
         names_all = {int(i): index.name(i) for i in narrow_positions}
@@ -1079,10 +1095,11 @@ def _listing(
             candidate_positions = local_order
         else:
             candidate_positions = narrow_positions.tolist()
+        numeric_rows = ((position, narrow_sizes[position], narrow_mtimes[position], narrow_ids[position])
+                        for position in candidate_positions)
     else:
         usage = store.usage_map()
         # Broad fallback retains its established fast warm decoded views.
-        sizes, mtimes, ids = index.sizes.tolist(), index.mtimes.tolist(), index.ids.tolist()
         paths, kinds_all, names_all = index.paths, index.kinds, index.names
         if sort == "name":
             candidate_positions = index.name_order
@@ -1090,12 +1107,15 @@ def _listing(
             candidate_positions = index.newest_order
         else:
             candidate_positions = range(len(index))
-    for position in candidate_positions:
+        if len(index) >= _LISTING_NUMERIC_MIN_ROWS:
+            numeric_rows = _listing_numeric_rows(index, candidate_positions)
+        else:
+            sizes, mtimes, ids = index.sizes.tolist(), index.mtimes.tolist(), index.ids.tolist()
+            numeric_rows = ((position, sizes[position], mtimes[position], ids[position])
+                            for position in candidate_positions)
+    for position, size, mtime, file_id in numeric_rows:
         path = paths[position]
         kind = kinds_all[position]
-        size = sizes[position]
-        mtime = mtimes[position]
-        file_id = ids[position]
         if path_scope is not None:
             if file_id not in path_scope:
                 continue
