@@ -28,8 +28,9 @@ def test_shared_tail_does_not_assemble_discarded_items_or_skip_events(tmp_path):
             yield SimpleNamespace(text=f"text{self.number}")
         def clear(self):
             cleared.append(self.number)
-    def xml_events(archive, name, budget):
+    def xml_events(archive, name, budget, *, detach_cleared=None):
         if name == "xl/sharedStrings.xml":
+            assert detach_cleared == office.S_SI
             for i in range(10):
                 events.append(i)
                 yield "end", Item(i)
