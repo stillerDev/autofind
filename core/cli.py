@@ -1132,6 +1132,10 @@ def _cmd_eval(args, config: IndexConfig, db_path: Path) -> int:
     from .evaluate import compare_channels, evaluate, format_report, load_labels
     from .store import Store
 
+    if args.limit <= 0 or args.candidates <= 0:
+        print("eval limit and candidates must be positive", file=sys.stderr)
+        return 2
+
     if not db_path.exists():
         print(f"no index at {db_path}; run: autofind index <folder>", file=sys.stderr)
         return 2

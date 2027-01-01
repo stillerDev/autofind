@@ -39,3 +39,21 @@ def test_eval_cli_reports_schema_error_before_opening_store(tmp_path, capsys):
     captured = capsys.readouterr()
     assert "cannot read labels:" in captured.err
     assert captured.out == ""
+
+@pytest.mark.parametrize("limit,candidates", [(0, 20), (-1, 20), (10, 0), (10, -1)])
+def test_eval_cli_rejects_nonpositive_page_or_candidate_limits(tmp_path, capsys, limit, candidates):
+    from core.embed import HashingEmbedder
+    from core.store import Store
+
+    db = tmp_path / "index.db"
+    embedder = HashingEmbedder()
+    with Store(db, embedder.name, embedder.dim) as store:
+        file_id = store.upsert_file(str(tmp_path / "report.txt"), 12, 1.0, "x" * 64, "text")
+        store.replace_chunks(file_id, ["report budget"], None)
+    labels = tmp_path / "labels.json"
+    labels.write_text(json.dumps({"queries": [{"q": "report", "expected": ["report.txt"]}]}), encoding="utf-8")
+    args = SimpleNamespace(labels=labels, limit=limit, candidates=candidates, ablate=False, json=True, verbose=False)
+    assert _cmd_eval(args, IndexConfig(home=tmp_path), db) == 2
+    captured = capsys.readouterr()
+    assert "positive" in captured.err
+    assert captured.out == ""
