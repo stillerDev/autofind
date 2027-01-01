@@ -176,12 +176,23 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
     # read/hashed and passes the normal content-skip/metadata policy above.
     # Only small text results already held by this batch are eligible, so the
     # packed IPC optimization does not keep a second uncompressed copy alive.
-    cacheable = (prepared_cache is not None and plain and entry.kind == "text"
+    cacheable = (prepared_cache is not None and plain and entry.kind in ("text", "code")
                  and type(encoder) is HashingEmbedder and len(text) < 32768)
+    # Separate code keys from the existing plain-text cache. Each code path
+    # still extracts its own language-dependent symbols from its own text.
+    cache_key = digest
+    if cacheable and entry.kind == "code":
+        if isinstance(digest, bytes) and len(digest) == 32:
+            cache_key = b"\x01" + digest
+        else:
+            cacheable = False
     if cacheable and prepared_cache is not None:
-        cached = prepared_cache.get(digest)
+        cached = prepared_cache.get(cache_key)
         if cached is not None:
-            return {**cached, "doc_date": find_doc_date(cached["text"]), "timing": timing}
+            result = {**cached, "doc_date": find_doc_date(cached["text"]), "timing": timing}
+            if entry.kind == "code":
+                result["symbols"] = [s.as_tuple() for s in extract_for(entry.path, cached["text"])]
+            return result
     mark = time.perf_counter()
     # chunk_spans() normalises internally; slice the same normalised copy so
     # CRLF/leading space cannot shift a span away from its text.
@@ -242,8 +253,15 @@ def _extract_text_job(entry, config: IndexConfig, *, embedder=None, allow_reuse=
         "doc_date": find_doc_date(norm),
         "timing": timing,
     }
-    if cacheable and prepared_cache is not None and len(prepared_cache) < 16:
-        prepared_cache[digest] = prepared
+    if cacheable and prepared_cache is not None:
+        if len(prepared_cache) >= 16 and entry.kind == "text":
+            # Keep all prior text-cache admission opportunities. Code entries
+            # may use spare slots, but never displace a plain-text result.
+            code_key = next((key for key in prepared_cache if len(key) == 33 and key[:1] == b"\x01"), None)
+            if code_key is not None:
+                del prepared_cache[code_key]
+        if len(prepared_cache) < 16:
+            prepared_cache[cache_key] = dict(prepared) if entry.kind == "code" else prepared
     if entry.kind == "code":
         prepared["symbols"] = [s.as_tuple() for s in extract_for(entry.path, norm)]
     return prepared
