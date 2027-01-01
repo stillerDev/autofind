@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -59,6 +60,31 @@ MATCH_DEFAULT_CHARS = 900
 # only by name has nothing to centre a snippet on, so it gets no snippet at all.
 CONTENT_CHANNELS = frozenset({"bm25", "vector", "fuzzy", "cjk", "tri"})
 _WHITESPACE = re.compile(r"\s+")
+# CRLF is one separator, as in str.splitlines(). Include the other Unicode
+# boundaries recognized by Python; ordinary vertical tabs are also lines.
+_LINE_BREAK = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
+_LINE_BATCH_CHARS = 64 * 1024
+
+
+def _document_lines(text: str) -> Iterator[str]:
+    """Split large documents by complete-line batches, not one huge list."""
+    if (len(text) < 1024 * 1024
+            or _LINE_BREAK.search(text, 0, _LINE_BATCH_CHARS) is None):
+        # A long unbroken prefix is not a dense line-list hotspot.
+        yield from text.splitlines()
+        return
+    start = 0
+    while start < len(text):
+        target = start + _LINE_BATCH_CHARS
+        if target >= len(text):
+            yield from text[start:].splitlines()
+            return
+        # Search forward to a real line boundary. Never divide CRLF or a
+        # long logical line; splitlines() still owns the line semantics.
+        boundary = _LINE_BREAK.search(text, target - 1)
+        end = boundary.end() if boundary else len(text)
+        yield from text[start:end].splitlines()
+        start = end
 
 
 def _snippet(text: str, budget: int = SNIPPET_CHARS) -> str:
@@ -1242,13 +1268,13 @@ class McpServer:
         body = store.file_text(int(hit.file_id))
         exact: list[tuple[int, str]] = []
         partial: list[tuple[int, str]] = []
-        for number, raw in enumerate(body.splitlines(), 1):
+        for number, raw in enumerate(_document_lines(body), 1):
             lowered = raw.lower()
             if not raw.strip():
                 continue
             if words and all(word in lowered for word in words):
                 exact.append((number, raw))
-            elif words and any(word in lowered for word in words):
+            elif len(partial) < 2 and words and any(word in lowered for word in words):
                 partial.append((number, raw))
             if len(exact) >= 2:
                 break
@@ -1412,7 +1438,7 @@ class McpServer:
         found: list[dict] = []
         seen: set[str] = set()
         more_matches = False
-        for number, raw in enumerate(body.splitlines(), 1):
+        for number, raw in enumerate(_document_lines(body), 1):
             lowered = raw.lower()
             if not all(word in lowered for word in words):
                 continue

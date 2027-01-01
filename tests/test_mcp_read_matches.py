@@ -19,7 +19,7 @@ from core import store as store_mod
 from core.config import IndexConfig
 from core.embed import HashingEmbedder
 from core.indexer import run_index
-from core.mcp import McpServer
+from core.mcp import McpServer, _document_lines
 from core.store import Store
 
 BOILERPLATE = "This page is part of the Acme handbook. " * 20
@@ -36,6 +36,25 @@ def document() -> str:
         if index == 71:
             lines.append("Q3 budget closed at 45100")
     return "\n".join(lines) + "\n"
+
+
+class DocumentLinesTests(unittest.TestCase):
+    def test_large_document_all_unicode_line_boundaries(self):
+        separators = ("\n", "\r", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e",
+                      "\x85", "\u2028", "\u2029")
+        text = "".join("text \u03a3 \U0001f600" + sep + sep for sep in separators) * 10000
+        for suffix in ("", "tail", "\r\n", "\n\n"):
+            with self.subTest(suffix=suffix):
+                document = text + suffix
+                self.assertEqual(list(_document_lines(document)), document.splitlines())
+
+    def test_crlf_straddles_batch_and_long_line_stays_whole(self):
+        for position in (65534, 65535, 65536, 65537):
+            with self.subTest(position=position):
+                document = "head\n" + "a" * (position - 5) + "\r\n" + "b" * 1024 * 1024 + "\nlast"
+                self.assertEqual(list(_document_lines(document)), document.splitlines())
+        for document in ("", "\r\n", "single", "x" * (1024 * 1024 + 1)):
+            self.assertEqual(list(_document_lines(document)), document.splitlines())
 
 
 class ReadMatchesTests(unittest.TestCase):
@@ -115,6 +134,18 @@ class ReadMatchesTests(unittest.TestCase):
             "path": str(self.root / "missing.txt"), "query": "budget",
         })["content"][0]["text"]
         self.assertIn("handbook.txt", text)
+
+    def test_answer_keeps_first_two_partial_lines_when_no_exact_match(self):
+        payload = self._call("answer", {"query": "budget nonexistent"})
+        self.assertIn("42000", payload["answer"])
+        self.assertIn("45500", payload["answer"])
+        self.assertNotIn("45100", payload["answer"])
+
+    def test_answer_exact_match_after_partial_lines_takes_precedence(self):
+        payload = self._call("answer", {"query": "budget closed"})
+        self.assertIn("45100", payload["answer"])
+        self.assertNotIn("42000", payload["answer"])
+        self.assertNotIn("45500", payload["answer"])
 
     def test_empty_query_is_rejected(self):
         result = self._result("read_matches", {"path": str(self.path), "query": "  "})
