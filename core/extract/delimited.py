@@ -13,6 +13,7 @@ multi-gigabyte export costs about as much as a small one.
 
 from __future__ import annotations
 
+import codecs
 import csv
 import hashlib
 import io
@@ -37,12 +38,18 @@ _STREAM_DELIMITED_MIN_CHARS = 1024 * 1024
 _CANDIDATES = (";", "\t", ",")
 
 
-def _decode(data: bytes) -> str:
+def _decode(data: bytes, *, truncated: bool = False) -> str:
     """UTF-16 by BOM when present, else UTF-8 with errors replaced; a NUL
     byte with no BOM rejects the file as binary, the same check plain text
     extraction applies."""
     if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
         try:
+            if truncated:
+                # The read window may bisect a code unit or surrogate pair.
+                # Decode the complete prefix without finalizing that fragment;
+                # interior malformed sequences still fail the strict decoder.
+                decoder = codecs.getincrementaldecoder("utf-16")()
+                return decoder.decode(data, final=False).lstrip("\ufeff")
             return data.decode("utf-16").lstrip("\ufeff")
         except (UnicodeDecodeError, ValueError):
             return ""
@@ -190,7 +197,7 @@ def extract_delimited_with_digest(
 def _extract_delimited_data(
     path: str | Path, data: bytes, truncated: bool, max_bytes: int, head_rows: int
 ) -> str:
-    text = _decode(data)
+    text = _decode(data, truncated=truncated)
     stream = (os.environ.get("AUTOFIND_STREAM_DELIMITED_LINES", "0") == "1"
               and len(text) >= _STREAM_DELIMITED_MIN_CHARS)
     if stream:

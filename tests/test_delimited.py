@@ -175,6 +175,34 @@ class RowShapeTests(unittest.TestCase):
             text = extract_delimited(path)
         self.assertIn('name = "анна"', text)
 
+    def test_utf16_truncated_prefix_keeps_complete_rows_and_hash(self):
+        for codec, bom in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")):
+            prefix = bom + "name,value\nalpha,42\n".encode(codec)
+            content = prefix + "\U0001f600,tail\n".encode(codec)
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "unicode.csv"
+                path.write_bytes(content)
+                for extra in (1, 2, 3):
+                    # Stop within a code unit or surrogate pair in the next row.
+                    with self.subTest(codec=codec, extra=extra):
+                        cap = len(prefix) + extra
+                        expected = 'columns: name (text), value (integer)\nname = "alpha", value = "42"'
+                        self.assertEqual(extract_delimited(path, max_bytes=cap), expected)
+                        self.assertEqual(extract_delimited_with_digest(path, max_bytes=cap),
+                                         (hashlib.sha256(content).digest(), expected))
+
+    def test_malformed_complete_utf16_still_returns_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "malformed.csv"
+            path.write_bytes("name,value\nalpha,42\n".encode("utf-16") + b"\x00")
+            self.assertEqual(extract_delimited(path), "")
+            valid_prefix = b"\xff\xfe" + "name,value\nalpha,42\n".encode("utf-16-le")
+            invalid = valid_prefix + b"\x00\xdc" + "next,row\n".encode("utf-16-le")
+            path.write_bytes(invalid + "later,row\n".encode("utf-16-le"))
+            # A malformed interior low surrogate is still rejected even
+            # when the overall file exceeds the read window.
+            self.assertEqual(extract_delimited(path, max_bytes=len(invalid)), "")
+
     def test_binary_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "noisy.csv"
