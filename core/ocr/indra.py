@@ -469,6 +469,7 @@ PAD_X = 0.3
 WIDTH_MULTIPLE = 8
 _TALL_CROP_MIN_LINES = 32
 _TALL_CROP_MIN_BYTES = 8 * 1024 * 1024
+_CJK_CROP_SUBBATCH_AREA = 8192
 
 
 @dataclass(slots=True)
@@ -515,10 +516,14 @@ def crop_line(
     return Crop(h=height, w=out_w, ink=np.ascontiguousarray(ink))
 
 
-def pad_batch(crops: list[Crop]) -> np.ndarray:
+def pad_batch(crops: list[Crop], *, padded_width: int | None = None) -> np.ndarray:
     """Right-pads crops of one height to a common width: [B, 1, H, W]."""
     h = crops[0].h
     wm = -(-max(c.w for c in crops) // WIDTH_MULTIPLE) * WIDTH_MULTIPLE
+    if padded_width is not None:
+        if padded_width < wm or padded_width % WIDTH_MULTIPLE:
+            raise ValueError("invalid padded crop width")
+        wm = padded_width
     out = np.zeros((len(crops), 1, h, wm), dtype=np.float32)
     for k, crop in enumerate(crops):
         out[k, 0, :, : crop.w] = crop.ink
@@ -1219,7 +1224,10 @@ class Engine:
                     if group is not None
                     else (self.rec, self.vocab)
                 )
-                for j, (ids, conf) in zip(idx, run_ctc(session, batch)):
+                readings = (_run_cjk_ctc(session, batch)
+                            if group is not None and self.groups[group].name == "cjk"
+                            else run_ctc(session, batch))
+                for j, (ids, conf) in zip(idx, readings):
                     if conf <= best[j][1]:
                         continue
                     text = (
@@ -1273,10 +1281,27 @@ class Engine:
         return names, sure
 
 
-def run_ctc(session, batch: list[Crop]):
+def _run_cjk_ctc(session, batch: list[Crop]):
+    """Opt-in bounded CJK inference, retaining each legacy row's padded width."""
+    if os.environ.get("AUTOFIND_BOUNDED_INDRA_CJK_BATCH", "0") != "1":
+        return run_ctc(session, batch)
+    width = -(-max(c.w for c in batch) // WIDTH_MULTIPLE) * WIDTH_MULTIPLE
+    rows = max(1, _CJK_CROP_SUBBATCH_AREA // width)
+    if len(batch) <= rows:
+        return run_ctc(session, batch)
+    # The CJK vocabulary makes the intermediate logits especially large.
+    # Split only the row dimension of each *existing* width batch: preserve
+    # its exact zero padding and input widths, and retain original row order.
+    results = []
+    for start in range(0, len(batch), rows):
+        results.extend(run_ctc(session, batch[start:start + rows], padded_width=width))
+    return results
+
+
+def run_ctc(session, batch: list[Crop], *, padded_width: int | None = None):
     """Runs a CTC recognizer on a batch and greedily decodes each line: repeats
     and blanks dropped, confidence = mean peak probability of what is kept."""
-    x = pad_batch(batch)
+    x = pad_batch(batch) if padded_width is None else pad_batch(batch, padded_width=padded_width)
     feed = {"x": x, "widths": np.asarray([crop.w for crop in batch], dtype=np.int64)}
     out = _run(session, feed)
     ids = out["ids"]
