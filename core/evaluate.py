@@ -220,7 +220,7 @@ def format_report(report: EvalReport, verbose: bool = False) -> str:
         f"channels    {'+'.join(report.channels)}",
         f"recall@{report.limit}   {report.recall:.3f}",
         f"mrr         {report.mrr:.3f}",
-        f"latency     p50 {report.latency['p50']:.0f} ms · p95 {report.latency['p95']:.0f} ms",
+        f"latency     p50 {report.latency['p50']:.1f} ms · p95 {report.latency['p95']:.1f} ms",
     ]
     if verbose:
         lines.append("")

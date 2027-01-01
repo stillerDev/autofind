@@ -1170,7 +1170,7 @@ def _cmd_eval(args, config: IndexConfig, db_path: Path) -> int:
         for name, value in ablation.items():
             print(
                 f"  {name:<7} recall@{args.limit} {value.recall:.3f}   mrr {value.mrr:.3f}   "
-                f"p95 {value.latency['p95']:.0f} ms"
+                f"p95 {value.latency['p95']:.1f} ms"
             )
     return 0
 
