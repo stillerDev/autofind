@@ -64,12 +64,72 @@ ALPHABET_FIRST = 0x20
 ALPHA_TILE_MIN_BYTES = 2 * 1024 * 1024
 ALPHA_TILE_BYTES = 512 * 1024
 NAME_AUTO_STREAM_MIN_FILES = 200_000
+_NAME_SORT_PREFIX_MIN = 131_072
+_NAME_SORT_TILE = 32_768
 # Query bytes outside the table (control chars, non-ASCII) take the Python
 # scorer, exactly like before.
 ALPHABET_CHARS = frozenset(chr(code) for code in range(0x20, 0x7F))
 # Bumped whenever the alpha table's byte range changes: a sidecar saved under
 # a different table must not be read by code whose column math assumes this one.
 SCOPE_ORDER_BUILD_BUDGET = 64 * 1024 * 1024
+
+def _name_order_bounded(lower_array, path_array, offsets, path_offsets) -> array:
+    """Stable exact name/path ordering with bounded temporary Python keys.
+
+    A 16-byte zero-padded prefix is monotone in byte-string order; keys with
+    an equal prefix (including embedded/trailing NULs) are never split. The
+    full original byte comparator still resolves every name/path tie.
+    """
+    lower, paths = memoryview(lower_array), memoryview(path_array)
+    count = len(offsets) - 1
+
+    def key(i: int) -> tuple[bytes, bytes]:
+        return (bytes(lower[offsets[i]:offsets[i + 1]]).rstrip(b"\x00"),
+                bytes(paths[path_offsets[i]:path_offsets[i + 1]]).rstrip(b"\x00"))
+
+    if count < _NAME_SORT_PREFIX_MIN:
+        return array("I", sorted(range(count), key=key))
+    # Avoid an extra O(n) prefix pass when names share one long prefix (or
+    # the same basename across many folders). A sample only selects a sort
+    # strategy; it never nominates, removes or ranks any row.
+    def prefix_at(i: int) -> bytes:
+        start = int(offsets[i])
+        return bytes(lower[start:min(int(offsets[i + 1]), start + 16)]).ljust(16, b"\x00")
+
+    first_prefix = prefix_at(0)
+    if all(prefix_at(i) == first_prefix for i in range(0, count, max(1, count // 1024))):
+        return array("I", sorted(range(count), key=key))
+    starts = offsets[:-1]
+    lengths = offsets[1:] - starts
+    prefixes = np.zeros((count, 16), dtype=np.uint8)
+    for i in range(16):
+        valid = lengths > i
+        if not valid.any():
+            break
+        if valid.all():
+            prefixes[:, i] = lower_array[starts + i]
+        else:
+            prefixes[valid, i] = lower_array[starts[valid] + i]
+    # Two big-endian integers are exactly the lexicographic 16-byte key.
+    packed = prefixes.view(">u8").reshape(count, 2)
+    ordered = np.lexsort((packed[:, 1], packed[:, 0]))
+    a, b = packed[ordered].T
+    edges = np.r_[np.flatnonzero((a[1:] != a[:-1]) | (b[1:] != b[:-1])) + 1, count]
+    del prefixes, packed, a, b, lengths, valid
+    result = array("I")
+    start = 0
+    while start < count:
+        # Join adjacent complete prefix groups into a single bounded sort.
+        # An unusually large identical-prefix group goes through one legacy
+        # sort; its members cannot be divided without comparing full keys.
+        edge = int(np.searchsorted(edges, start + _NAME_SORT_TILE, side="right")) - 1
+        if edge < 0 or int(edges[edge]) <= start:
+            edge += 1
+        end = int(edges[edge])
+        result.extend(sorted(map(int, ordered[start:end]), key=key))
+        start = end
+    return result
+
 
 def scope_index_enabled() -> bool:
     return os.environ.get("AUTOFIND_SCOPE_INDEX", "0").strip().lower() in {"1", "true", "yes", "on"}
@@ -540,13 +600,8 @@ class NameIndex:
                 # UTF-8 (including surrogatepass) preserves Unicode
                 # code-point order. Compare transient byte keys directly:
                 # no ndarray slice object or permanently decoded copies.
-                lower, paths = memoryview(self.blob_array), memoryview(self.path_blob_array)
-                offsets, path_offsets = self.offsets, self.path_offsets
-                self._name_order = array(
-                    "I", sorted(range(len(self)), key=lambda i: (
-                        bytes(lower[offsets[i]:offsets[i + 1]]).rstrip(b"\x00"),
-                        bytes(paths[path_offsets[i]:path_offsets[i + 1]]).rstrip(b"\x00"),
-                    ))
+                self._name_order = _name_order_bounded(
+                    self.blob_array, self.path_blob_array, self.offsets, self.path_offsets
                 )
             else:
                 names, paths = self.names, self.paths

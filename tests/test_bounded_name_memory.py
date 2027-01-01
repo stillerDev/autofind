@@ -112,3 +112,34 @@ def test_actual_listing_page_parity(tmp_path, monkeypatch):
             del index
     finally:
         nameindex.NAME_CACHE.clear()
+
+
+def test_packed_prefix_sort_exact_with_long_ties_and_all_bytes(monkeypatch):
+    rng = np.random.default_rng(2027)
+    names = [b"", b"a", b"a\x00", b"a\x00b", b"\x00", b"\xff", bytes(range(256))]
+    names.extend(b"same-long-prefix!" + rng.bytes(i % 23) for i in range(1200))
+    names.extend(rng.bytes(i % 41) for i in range(800))
+    names.extend([b"same-long-prefix!", b"a\x00b", b""] * 40)
+    paths = [rng.bytes(i % 37) if i % 4 else b"same-path" for i in range(len(names))]
+
+    def pack(values):
+        offsets = np.asarray([0, *np.cumsum([len(x) + 1 for x in values])], dtype=np.int64)
+        return np.frombuffer(b"".join(x + b"\x00" for x in values), dtype=np.uint8), offsets
+
+    lower_blob, offsets = pack(names)
+    path_blob, path_offsets = pack(paths)
+    expected = sorted(range(len(names)), key=lambda i: (names[i].rstrip(b"\x00"),
+                                                        paths[i].rstrip(b"\x00")))
+    # Force many tiny tiles, a huge equal-prefix group, and exact ties crossing
+    # tile cutoffs. The original comparator resolves both padded-prefix ties
+    # and identical name/path pairs in stable source order.
+    monkeypatch.setattr(nameindex, "_NAME_SORT_PREFIX_MIN", 1)
+    monkeypatch.setattr(nameindex, "_NAME_SORT_TILE", 37)
+    assert list(nameindex._name_order_bounded(lower_blob, path_blob, offsets, path_offsets)) == expected
+
+    same = [b"same-long-prefix!" + rng.bytes(i % 17) for i in range(2000)]
+    lower_blob, offsets = pack(same)
+    path_blob, path_offsets = pack(paths[:len(same)])
+    expected = sorted(range(len(same)), key=lambda i: (same[i].rstrip(b"\x00"),
+                                                       paths[i].rstrip(b"\x00")))
+    assert list(nameindex._name_order_bounded(lower_blob, path_blob, offsets, path_offsets)) == expected
