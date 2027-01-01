@@ -264,23 +264,18 @@ def extract_xlsx(path: str | Path) -> str:
             # The table cells we keep are capped, so capping the string table
             # to match is safe: past the caps the cells read empty anyway.
             kept_bytes = 0
-            skip_full_table = os.environ.get("AUTOFIND_DETACH_XLSX_XML", "0") == "1"
             try:
                 for _, item in xml_events(archive, "xl/sharedStrings.xml", budget, detach_cleared=S_SI):
                     if item.tag != S_SI:
                         continue
-                    if skip_full_table and len(shared) >= MAX_SHARED_STRINGS:
-                        # Keep parsing/counting every event and byte, but the
-                        # count cap cannot admit any subsequent string.
-                        item.clear()
-                        continue
-                    text = "".join(node.text or "" for node in item.iter(S_T))
-                    if (
-                        len(shared) < MAX_SHARED_STRINGS
-                        and kept_bytes + len(text) <= MAX_SHARED_STRING_BYTES
-                    ):
-                        shared.append(text)
-                        kept_bytes += len(text)
+                    # Keep parsing and charging every XML event after the
+                    # count cap, but no later item can enter the retained
+                    # string table. Avoid assembling text we will discard.
+                    if len(shared) < MAX_SHARED_STRINGS:
+                        text = "".join(node.text or "" for node in item.iter(S_T))
+                        if kept_bytes + len(text) <= MAX_SHARED_STRING_BYTES:
+                            shared.append(text)
+                            kept_bytes += len(text)
                     item.clear()
             except _DEATHS:
                 pass  # rows below read whatever strings made it through
