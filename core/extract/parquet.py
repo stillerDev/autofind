@@ -54,8 +54,57 @@ def _prefix_string_array(pa, column):
     return prefix
 
 
+def _binary_quote_suffix(data: memoryview) -> bytes:
+    """One discarded byte that preserves CPython's full bytes repr quote."""
+    single = False
+    for start in range(0, len(data), 64 * 1024):
+        tile = bytes(data[start:start + 64 * 1024])
+        # Any double quote makes repr choose single quotes, regardless of
+        # where a single quote occurs. Otherwise a single quote chooses double.
+        if b'"' in tile:
+            return b'"'
+        single = single or b"'" in tile
+    return b"'" if single else b'"'
+
+
+def _prefix_binary_array(pa, column):
+    """Copy the exact display prefix without materializing full Python bytes."""
+    column.validate(full=True)
+    bitmap, offsets_buffer, values_buffer = column.buffers()
+    offset_code = "q" if pa.types.is_large_binary(column.type) else "i"
+    offsets = memoryview(offsets_buffer).cast(offset_code)
+    values = memoryview(values_buffer).cast("B")
+    valid = memoryview(bitmap).cast("B") if bitmap is not None else None
+    new_offsets = array(offset_code, [0])
+    new_values = bytearray()
+    new_valid = bytearray((len(column) + 7) // 8) if valid is not None else None
+    for i in range(len(column)):
+        row = column.offset + i
+        if valid is None or valid[row // 8] & (1 << (row % 8)):
+            if new_valid is not None:
+                new_valid[i // 8] |= 1 << (i % 8)
+            start, end = offsets[row], offsets[row + 1]
+            if end - start > MAX_CELL:
+                # Every byte contributes at least one repr character. The
+                # final synthetic quote lies beyond the existing display cap,
+                # but ensures the prefix uses the full original value's quote.
+                new_values.extend(values[start:start + MAX_CELL])
+                new_values.extend(_binary_quote_suffix(values[start:end]))
+            else:
+                new_values.extend(values[start:end])
+        new_offsets.append(len(new_values))
+    prefix = pa.Array.from_buffers(
+        column.type, len(column),
+        [pa.py_buffer(new_valid) if new_valid is not None else None,
+         pa.py_buffer(new_offsets), pa.py_buffer(new_values)],
+        null_count=column.null_count,
+    )
+    prefix.validate(full=True)
+    return prefix
+
+
 def _prefix_large_strings(batch):
-    """Avoid materializing huge strings that display only MAX_CELL chars.
+    """Avoid materializing huge cells that display only MAX_CELL chars.
 
     Keep normal batches and unsupported Arrow types/builds on the old path.
     Validate the full arrays before cropping: invalid UTF8 outside the
@@ -71,8 +120,14 @@ def _prefix_large_strings(batch):
             return batch  # duplicate-name Python dict conversion stays unchanged
         arrays = list(batch.columns)
         changed = False
+        binary_prefix = (os.environ.get("AUTOFIND_PARQUET_BINARY_PREFIX") == "1"
+                         and sys.implementation.name == "cpython")
         for index, column in enumerate(arrays):
-            if column.nbytes >= 256 * 1024 and (
+            if (binary_prefix and column.nbytes >= 256 * 1024
+                    and (pa.types.is_binary(column.type) or pa.types.is_large_binary(column.type))):
+                arrays[index] = _prefix_binary_array(pa, column)
+                changed = True
+            elif column.nbytes >= 256 * 1024 and (
                     pa.types.is_string(column.type) or pa.types.is_large_string(column.type)):
                 # Large ASCII-only cells already decode cheaply; avoid an
                 # extra Arrow array and allocator churn in that common case.
