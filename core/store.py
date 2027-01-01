@@ -1939,6 +1939,8 @@ class Store:
             yield from (fid for fid, text in self.iter_file_texts(ids) if predicate(text))
             return
         wanted = list(ids)
+        admit_blocks = os.environ.get("AUTOFIND_SCAN_LOCAL_BLOCK_CACHE", "0") != "1"
+        scan_cache: OrderedDict[bytes, str] | None = None if admit_blocks else OrderedDict()
         try:
             batch_size = max(1, min(2000, self.conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)))
         except (AttributeError, sqlite3.Error):
@@ -1964,11 +1966,11 @@ class Store:
                     accepted = empty_matches
                 elif not reuse_verdicts or vault_mod.Vault.is_sealed(row["data"]):
                     # Never memoize evidence derived from encrypted data.
-                    accepted = predicate(_row_text(row))
+                    accepted = predicate(_row_text(row, admit_blocks=admit_blocks, scan_cache=scan_cache))
                 elif digest in verdicts:
                     accepted = verdicts[digest]
                 else:
-                    accepted = predicate(_row_text(row))
+                    accepted = predicate(_row_text(row, admit_blocks=admit_blocks, scan_cache=scan_cache))
                     verdicts[digest] = accepted
                 if accepted:
                     yield int(row["file_id"])

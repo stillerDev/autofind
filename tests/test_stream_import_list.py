@@ -66,8 +66,8 @@ def test_streamed_cli_rolls_back_late_input_failure_and_closes_file(tmp_path, mo
         return original(self, *args, **kwargs)
     monkeypatch.setattr(Store, "upsert_file", counted)
     args = argparse.Namespace(path=str(source), write=True, json=True)
-    with pytest.raises(UnicodeDecodeError):
-        cli._import_file_list(args, config, config.db_path)
+    assert cli._import_file_list(args, config, config.db_path) == 2
+    assert "cannot read file list" in capsys.readouterr().err
     assert len(writes) > 0, "failure must occur after writes have begun"
     with Store(config.db_path, readonly=True, ram_bm25=False) as store:
         rows = store.conn.execute("SELECT path,size,sha256 FROM files").fetchall()
