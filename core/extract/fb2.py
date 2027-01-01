@@ -24,6 +24,31 @@ _FB2_PARTS = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 _FB2_MARKUP = re.compile(r"<[^>]+>")
+_XML_CHARACTER_REF = re.compile(r"&(?:amp|lt|gt|quot|apos|#[0-9]+|#x[0-9A-Fa-f]+);")
+_XML_PREDEFINED = {"amp": "&", "lt": "<", "gt": ">", "quot": '"', "apos": "'"}
+
+
+def _xml_character_ref(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    token = raw[1:-1]
+    if token in _XML_PREDEFINED:
+        return _XML_PREDEFINED[token]
+    hexadecimal = token.startswith("#x")
+    digits = token[2 if hexadecimal else 1:].lstrip("0") or "0"
+    # Bound integer conversion and retain invalid references verbatim.
+    if len(digits) > (6 if hexadecimal else 7):
+        return raw
+    code = int(digits, 16 if hexadecimal else 10)
+    if code in (9, 10, 13) or 0x20 <= code <= 0xD7FF or 0xE000 <= code <= 0xFFFD or 0x10000 <= code <= 0x10FFFF:
+        return chr(code)
+    return raw
+
+
+def _fb2_part_text(part: str) -> str:
+    text = _FB2_MARKUP.sub("", part)
+    # This is one-pass character decoding, not entity resolution or XML
+    # parsing. Decode after removing tags so escaped literal "<...>" survives.
+    return (_XML_CHARACTER_REF.sub(_xml_character_ref, text) if "&" in text else text).strip()
 
 
 def _fb2_stream_parts(text: str, max_chars: int) -> str | None:
@@ -34,7 +59,7 @@ def _fb2_stream_parts(text: str, max_chars: int) -> str | None:
     chars = 0
     for match in _FB2_PARTS.finditer(text):
         matched = True
-        part = _FB2_MARKUP.sub("", match.group(1)).strip()
+        part = _fb2_part_text(match.group(1))
         if not part:
             continue
         if chars >= max_chars:
@@ -74,7 +99,7 @@ def extract_fb2(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
                 return result
         else:
             parts = _FB2_PARTS.findall(text)
-            cleaned = [_FB2_MARKUP.sub("", part).strip() for part in parts]
+            cleaned = [_fb2_part_text(part) for part in parts]
             if cleaned:
                 return "\n".join(part for part in cleaned if part)[:max_bytes]
     return _FB2_MARKUP.sub(" ", text)[:max_bytes]
