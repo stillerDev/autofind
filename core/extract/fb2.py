@@ -24,6 +24,14 @@ _FB2_PARTS = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 _FB2_MARKUP = re.compile(r"<[^>]+>")
+_FB2_XML_ENCODING = re.compile(rb"\bencoding\s*=\s*(['\"])([A-Za-z][A-Za-z0-9._-]{0,40})\1")
+# Common ASCII-compatible Cyrillic XML encodings. Do not interpret arbitrary
+# codec names or body text as an encoding declaration.
+_FB2_LEGACY_ENCODINGS = {
+    b"windows-1251": "cp1251", b"cp1251": "cp1251",
+    b"koi8-r": "koi8-r", b"koi8-u": "koi8-u",
+    b"iso-8859-5": "iso8859-5", b"cp866": "cp866",
+}
 _XML_CHARACTER_REF = re.compile(r"&(?:amp|lt|gt|quot|apos|#[0-9]+|#x[0-9A-Fa-f]+);")
 _XML_PREDEFINED = {"amp": "&", "lt": "<", "gt": ">", "quot": '"', "apos": "'"}
 
@@ -81,13 +89,27 @@ def _fb2_stream_parts(text: str, max_chars: int) -> str | None:
     return "\n".join(groups) if matched else None
 
 
+def _decode_fb2(data: bytes) -> str:
+    # FictionBook documents may explicitly declare a legacy Cyrillic
+    # encoding. Inspect only the bounded initial XML declaration.
+    if data.startswith((b"<?xml ", b"<?xml\t", b"<?xml\r", b"<?xml\n")):
+        end = data.find(b"?>", 5, 512)
+        if end != -1:
+            match = _FB2_XML_ENCODING.search(data, 5, end)
+            if match:
+                codec = _FB2_LEGACY_ENCODINGS.get(match.group(2).lower())
+                if codec is not None:
+                    return data.decode(codec, errors="replace")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("utf-8", "replace")
+
+
 def extract_fb2(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
     """FictionBook 2: readable text from <p> elements plus metadata."""
     data = _read_prefix(path, max_bytes)
-    try:
-        text = data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        text = data.decode("utf-8", "replace")
+    text = _decode_fb2(data)
     stream = (os.environ.get("AUTOFIND_STREAM_FB2_PARTS", "0") == "1"
               and max_bytes >= 0 and len(data) >= _FB2_STREAM_MIN_BYTES)
     if stream:

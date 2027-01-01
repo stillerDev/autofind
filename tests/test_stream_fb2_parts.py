@@ -111,3 +111,56 @@ def test_fb2_numeric_character_references_become_searchable_text(tmp_path):
         assert store.file_text(fid) == target
         page = search_page(store, embedder, "content:" + target)
         assert [hit.file_id for hit in page.hits] == [fid]
+
+
+@pytest.mark.parametrize("encoding,codec", [
+    ("windows-1251", "cp1251"), ("cp1251", "cp1251"), ("KOI8-R", "koi8-r"),
+    ("koi8-u", "koi8-u"), ("ISO-8859-5", "iso8859-5"), ("cp866", "cp866"),
+])
+@pytest.mark.parametrize("stream", ["0", "1"])
+def test_fb2_uses_declared_legacy_xml_encoding(tmp_path, monkeypatch, encoding, codec, stream):
+    path = tmp_path / "russian.fb2"
+    title = "\u0420\u0443\u0441\u0441\u043a\u0430\u044f \u043a\u043d\u0438\u0433\u0430"
+    body = "\u041f\u0440\u0438\u0432\u0435\u0442 \u043c\u0438\u0440"
+    path.write_bytes((f'<?xml version="1.0" encoding="{encoding}"?>'
+                      f'<FictionBook><body><title>{title}</title><p>{body}</p>'
+                      '</body></FictionBook>').encode(codec))
+    monkeypatch.setattr(fb2, "_FB2_STREAM_MIN_BYTES", 0)
+    monkeypatch.setenv("AUTOFIND_STREAM_FB2_PARTS", stream)
+    assert fb2.extract_fb2(path) == title + "\n" + body
+
+
+def test_fb2_unknown_xml_encoding_keeps_utf8_fallback(tmp_path):
+    path = tmp_path / "unknown.fb2"
+    path.write_bytes(b'<?xml version="1.0" encoding="unknown-codec"?>'
+                     b'<FictionBook><body><p>ordinary text \xff</p></body></FictionBook>')
+    assert fb2.extract_fb2(path) == "ordinary text \ufffd"
+
+
+def test_fb2_processing_instruction_is_not_an_encoding_declaration(tmp_path):
+    path = tmp_path / "utf8.fb2"
+    title = "\u0420\u0443\u0441\u0441\u043a\u0430\u044f \u043a\u043d\u0438\u0433\u0430"
+    path.write_text('<?xml-stylesheet type="text/xsl" encoding="windows-1251"?>'
+                    f'<FictionBook><body><p>{title}</p></body></FictionBook>', encoding="utf-8")
+    assert fb2.extract_fb2(path) == title
+
+
+def test_fb2_declared_cp1251_becomes_searchable_content(tmp_path):
+    from core.config import IndexConfig
+    from core.embed import HashingEmbedder
+    from core.indexer import run_index
+    from core.search import search_page
+    from core.store import Store
+
+    root = tmp_path / "corpus"
+    root.mkdir()
+    target = "\u0434\u043e\u043a\u0443\u043c\u0435\u043d\u0442"
+    path = root / "book.fb2"
+    path.write_bytes(("<?xml version='1.0' encoding='windows-1251'?>"
+                      f"<FictionBook><body><p>{target}</p></body></FictionBook>").encode("cp1251"))
+    embedder = HashingEmbedder()
+    with Store(tmp_path / "index.db", embedder.name, embedder.dim) as store:
+        run_index([root], IndexConfig(home=tmp_path / "profile"), store, embedder)
+        fid = int(store.get_file(str(path))["id"])
+        assert store.file_text(fid) == target
+        assert [hit.file_id for hit in search_page(store, embedder, "content:" + target).hits] == [fid]
