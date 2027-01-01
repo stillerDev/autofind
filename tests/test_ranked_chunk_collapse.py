@@ -82,7 +82,9 @@ def test_rank_collapse_crosses_batches_and_preserves_page(store_and_ids):
                 expected = search.search_page(store, e, q, limit=12, offset=offset)
             assert search.search_page(store, e, q, limit=12, offset=offset) == expected
 
-def test_cross_batch_files_are_not_rehydrated_after_first_rank(store_and_ids):
+@pytest.mark.parametrize("stream", ["0", "1"])
+def test_cross_batch_files_are_not_rehydrated_after_first_rank(store_and_ids, monkeypatch, stream):
+    monkeypatch.setenv("AUTOFIND_STREAM_CHUNK_SNIPPETS", stream)
     store, _e, ids = store_and_ids
     results = [(cid, 1.0 / (i + 1)) for i, cid in enumerate(ids)]
     expected = expected_rows(store, ids, True)
@@ -96,7 +98,14 @@ def test_cross_batch_files_are_not_rehydrated_after_first_rank(store_and_ids):
         calls.append(hashes)
         return real_text_rows(hashes)
 
-    with patch.object(store, "text_rows", side_effect=tracked):
+    real_stream = store._stream_chunk_snippets
+
+    def tracked_stream(rows, out):
+        calls.append({row["text_hash"] for row in rows})
+        return real_stream(rows, out)
+
+    target, tracker = ("_stream_chunk_snippets", tracked_stream) if stream == "1" else ("text_rows", tracked)
+    with patch.object(store, target, side_effect=tracker):
         assert search._files_from_chunks(store, results) == (expected_order, expected_best)
     assert len(calls) >= 2
     # This fixture has distinct content per file and the first randomized
