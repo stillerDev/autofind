@@ -595,7 +595,8 @@ def _exclude_path_substrings(index, matched: np.ndarray, positions: np.ndarray,
             or sum(map(len, needles)) > 4096):
         # Narrow scopes should not scan the whole corpus. Read only their
         # lowercased records, without decoding or caching the entire column.
-        bounds = memoryview(offsets)
+        # Packed sidecar int64 offsets can be unaligned (PEP 3118 "=q").
+        bounds = memoryview(offsets).cast("B").cast("q")
         for position in positions.tolist():
             path = bytes(blob[bounds[position]:bounds[position + 1]])
             if any(needle in path for needle in needles):
