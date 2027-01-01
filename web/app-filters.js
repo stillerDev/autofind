@@ -57,7 +57,10 @@ function renderQueryChips() {
   updateUndoButtons();
   updateWithinCount();
   const reindex = $("reindex-folder-btn");
-  if (reindex) reindex.hidden = !folderFromQuery();
+  if (reindex) {
+    reindex.hidden = !folderFromQuery();
+    reindex.disabled = Boolean($("index-btn")?.disabled);
+  }
 }
 
 function applyWithin(value) {
@@ -208,8 +211,10 @@ async function loadServerHistory() {
 /* ------------------------------------------- 14: reindex current folder */
 
 async function reindexFolder() {
+  if ($("index-btn").disabled) return;
   const folder = folderFromQuery();
   if (!folder) { toast(ui("reindex.noFolder")); return; }
+  setClassicIndexBusy(true);
   try {
     await api("/api/index", {
       method: "POST",
@@ -217,9 +222,11 @@ async function reindexFolder() {
       body: JSON.stringify({ roots: [folder], prune: false }),
     });
     toast(ui("reindex.started"));
-    pollJob();
   } catch (error) {
     toast(error.message);
+  } finally {
+    // The start response can be lost after the server accepted the job.
+    pollJob();
   }
 }
 

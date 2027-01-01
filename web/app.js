@@ -736,7 +736,7 @@ function pollJob() {
     if (job.error) $("bar").style.background = "var(--red)";
     if (job.running) setTimeout(pollJob, JOB_POLL_MS);
     else {
-      $("index-btn").disabled = false;
+      setClassicIndexBusy(false);
       loadStats();
       loadRecent();
       // A completed index can change both existing search results and
@@ -752,6 +752,12 @@ function pollJob() {
     $("job-stage").textContent = t("status.down");
     setTimeout(pollJob, JOB_POLL_MS * 3);
   });
+}
+
+function setClassicIndexBusy(busy) {
+  $("index-btn").disabled = busy;
+  const folder = $("reindex-folder-btn");
+  if (folder) folder.disabled = busy;
 }
 
 function paintJob(job) {
@@ -778,8 +784,9 @@ function paintJob(job) {
 }
 
 function indexNow() {
+  if ($("index-btn").disabled) return;
   const roots = $("roots").value.split("\n").map((line) => line.trim()).filter(Boolean);
-  $("index-btn").disabled = true;
+  setClassicIndexBusy(true);
   api("/api/index", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -2953,7 +2960,7 @@ wireFeatures();
 api("/api/progress").then((job) => {
   // A run that died on this boot must not greet the user with a green bar.
   if (job.error) $("bar").style.background = "var(--red)";
-  if (job.running) { $("index-btn").disabled = true; pollJob(); }
+  if (job.running && !$("index-btn").disabled) { setClassicIndexBusy(true); pollJob(); }
 });
 
 wire();

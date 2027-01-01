@@ -30,6 +30,7 @@ test("classic progress keeps polling after a transient outage and restores the t
   f.timers.shift()();
   await flush();
   assert.equal(f.nodes["index-btn"].disabled,false);
+  assert.equal(f.nodes["reindex-folder-btn"].disabled,false);
   assert.equal(f.calls[0].result.indexed,2);
   assert.equal(f.refreshed(),1);
 });
