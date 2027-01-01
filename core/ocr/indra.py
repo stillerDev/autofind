@@ -801,6 +801,8 @@ def reading_order(boxes: list[LineBox]) -> list[int]:
 DESKEW_MAX = 45.0
 # Smaller tilts are left alone (the search step is 0.1).
 DESKEW_MIN = 0.3
+_ROTATE_TILE_SIDE = 512
+_ROTATE_TILE_MIN_PIXELS = 1024 * 1024
 
 
 def rotate(gray: np.ndarray, degrees: float, replicate: bool) -> np.ndarray:
@@ -811,7 +813,28 @@ def rotate(gray: np.ndarray, degrees: float, replicate: bool) -> np.ndarray:
     sin, cos = math.sin(radians), math.cos(radians)
     h, w = gray.shape
     cx, cy = w / 2.0, h / 2.0
-    ys, xs = np.mgrid[0:h, 0:w]
+    if h * w >= _ROTATE_TILE_MIN_PIXELS:
+        # Every output pixel samples the original full page, with the same
+        # center and float32 arithmetic. Bound coordinate grids and bilinear
+        # scratch arrays rather than allocating dozens of whole-page arrays.
+        out = np.empty((h, w), dtype=np.uint8)
+        for top in range(0, h, _ROTATE_TILE_SIDE):
+            bottom = min(top + _ROTATE_TILE_SIDE, h)
+            for left in range(0, w, _ROTATE_TILE_SIDE):
+                right = min(left + _ROTATE_TILE_SIDE, w)
+                out[top:bottom, left:right] = _rotate_region(
+                    gray, sin, cos, cx, cy, replicate, top, bottom, left, right,
+                )
+        return out
+    return _rotate_region(gray, sin, cos, cx, cy, replicate, 0, h, 0, w)
+
+
+def _rotate_region(
+    gray: np.ndarray, sin: float, cos: float, cx: float, cy: float,
+    replicate: bool, top: int, bottom: int, left: int, right: int,
+) -> np.ndarray:
+    h, w = gray.shape
+    ys, xs = np.mgrid[top:bottom, left:right]
     dx = xs.astype(np.float32) - cx
     dy = ys.astype(np.float32) - cy
     sx = cos * dx - sin * dy + cx
