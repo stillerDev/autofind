@@ -677,6 +677,7 @@ function paintDynamicLabels() {
   if (sort) sort.textContent = t(`sort.${state.sort}`);
   const title = $("drawer-title");
   if (title) title.textContent = t(DRAWER_TITLES[state.drawerTab] || "rail.indexShort");
+  populateFilterMenus();
 }
 
 function updateActionButtons() {

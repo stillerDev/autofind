@@ -70,3 +70,26 @@ test("actual tag API objects become selectable names in filter datalist and quer
   assert.deepEqual(Array.from(vm.runInContext('tokenCompletions("tag:wo")',ctx),item=>item.value),['tag:"Work project"']);
   assert.equal(ctx.state.metaCollections[0].name,"Archive");
 });
+
+test("language repaint restores actual selected filter and size unit labels",()=>{
+  // applyStaticText has just reset the data-i18n labels to generic defaults.
+  const unit={value:"gb"},unitLabel={textContent:"MB"};
+  const select={value:"pdf",options:[{value:"",textContent:"Any"},{value:"pdf",textContent:"PDF"}]};
+  const typeLabel={textContent:"Any"},menu={innerHTML:""};
+  const fields={
+    "[data-picker]":[{querySelector:s=>({"select":select,".filter-menu":menu,".filter-picker-value":typeLabel})[s]}],
+    ".unit-picker":[{querySelector:s=>({"input[type=hidden]":unit,".unit-value":unitLabel})[s]}],
+  };
+  const ctx=vm.createContext({
+    $:id=>id==="filter-builder"?{querySelectorAll:s=>fields[s]||[]}:null,
+    state:{sort:"best"},esc:String,t:key=>key==="unit.gb"?"GB":key,
+  });
+  const app=fs.readFileSync(path.join(web,"app.js"),"utf8");
+  vm.runInContext(filters.slice(filters.indexOf("function populateFilterMenus("),filters.indexOf("function syncFilterMetadata(")),ctx);
+  vm.runInContext(app.slice(app.indexOf("function paintDynamicLabels("),app.indexOf("function updateActionButtons(")),ctx);
+  ctx.paintDynamicLabels();
+  assert.equal(unitLabel.textContent,"GB");
+  assert.equal(typeLabel.textContent,"PDF");
+  assert.equal(unit.value,"gb");
+  assert.equal(select.value,"pdf");
+});

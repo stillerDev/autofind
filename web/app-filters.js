@@ -285,6 +285,13 @@ function populateFilterMenus() {
     const selected = options.find((option) => option.value === select.value);
     if (label && selected) label.textContent = selected.textContent;
   });
+  // Static translation resets data-i18n labels to their default units.
+  // Read the actual hidden picker value rather than displaying a false MB.
+  builder.querySelectorAll(".unit-picker").forEach((field) => {
+    const input = field.querySelector("input[type=hidden]");
+    const label = field.querySelector(".unit-value");
+    if (input && label) label.textContent = t("unit." + input.value);
+  });
 }
 
 function syncFilterMetadata() {
