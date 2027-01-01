@@ -1400,8 +1400,22 @@ class McpServer:
         body = store.file_text(int(row["id"]))
         start = 0
         if query:
-            position = body.lower().find(query.lower())
+            lowered = body.lower()
+            position = lowered.find(query.lower())
+            expanded = len(lowered) != len(body)
+            del lowered
             if position != -1:
+                if expanded and position:
+                    # Unicode lowercase can expand a code point into several
+                    # (e.g. capital dotted I). A match offset in the lowered
+                    # string is not necessarily an offset into the source.
+                    # Map just the selected position without an offset table.
+                    remaining = position
+                    for index, character in enumerate(body):
+                        remaining -= len(character.lower())
+                        if remaining < 0:
+                            position = index
+                            break
                 start = max(position - budget // 3, 0)
         end = start + budget
         truncated = start > 0 or end < len(body)

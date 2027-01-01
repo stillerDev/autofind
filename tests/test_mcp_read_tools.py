@@ -283,5 +283,35 @@ def test_read_snippet_truncated_flag_tracks_omitted_indexed_text(tmp_path):
         store_mod.clear_bm25_cache()
 
 
+def test_read_snippet_maps_lowercase_match_offset_to_original_text(tmp_path):
+    db = tmp_path / "index.db"
+    config = IndexConfig(home=tmp_path / "home")
+    embedder = HashingEmbedder()
+    text = "\u0130" * 300 + "\nNeedle crucial context\n" + "tail " * 100
+    plain = "prefix " * 50 + "\nNeedle ordinary context\n" + "tail " * 100
+    with Store(db, embedder.name, embedder.dim) as store:
+        for index, (name, body) in enumerate((("expanded.txt", text), ("ordinary.txt", plain)), start=1):
+            fid = store.upsert_file(str(tmp_path / name), len(body), index, str(index), "text")
+            store.replace_chunks(fid, [body], None)
+        store.commit()
+    server = McpServer(db, config)
+    try:
+        for name, body in (("expanded.txt", text), ("ordinary.txt", plain)):
+            result = server.handle({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "read_snippet", "arguments": {
+                    "path": str(tmp_path / name), "query": "needle", "max_chars": 200}},
+            })["result"]
+            assert not result.get("isError"), result
+            data = json.loads(result["content"][0]["text"])
+            start = body.index("Needle") - 200 // 3
+            assert data["text"] == body[start:start + 200]
+            assert "Needle" in data["text"]
+            assert data["truncated"] is True
+    finally:
+        server.close()
+        store_mod.clear_bm25_cache()
+
+
 if __name__ == "__main__":
     unittest.main()
