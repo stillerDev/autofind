@@ -935,7 +935,7 @@ class NameIndex:
             probes.append((
                 chain((first_name,), name_matches) if first_name is not None else (),
                 chain((first_path,), path_matches) if first_path is not None else (),
-                encoded,
+                encoded, token,
             ))
 
         # A query has at most six tokens in search(). Pack the two counts in
@@ -947,8 +947,26 @@ class NameIndex:
             return []
         counts = np.zeros(len(self), dtype=np.uint8)
         matched: set[int] | None = None
-        for name_matches, path_matches, encoded in probes:
-            in_name = self._token_positions(name_matches, self.blob_array, self.offsets, encoded)
+        indexed_names = len(self) >= 32768 and os.environ.get("AUTOFIND_NATIVE_FUZZY") != "1"
+        for name_matches, path_matches, encoded, token in probes:
+            starts = None
+            if indexed_names and 3 <= len(encoded) <= 16 and token.isascii():
+                # Dense name tokens benefit from the existing ASCII position
+                # table; retain the regex iterator for sparse or unsupported
+                # names, and the optional native scanner unchanged.
+                first = list(islice(name_matches, 1024))
+                if len(first) == 1024:
+                    starts = self._ascii_literal_starts(token, encoded)
+                if starts is None:
+                    name_matches = chain(first, name_matches)
+                del first
+            if starts is None:
+                in_name = self._token_positions(name_matches, self.blob_array, self.offsets, encoded)
+            else:
+                # Non-overlapping regex and overlapping indexed nominations
+                # yield the same ordered set of NUL-delimited name positions.
+                in_name = set((np.searchsorted(self.offsets, starts, side="right") - 1).tolist())
+            del starts
             in_path = self._token_positions(path_matches, self.path_lower_array, self.path_lower_offsets, encoded)
             union = in_name | in_path
             matched = union if matched is None else matched & union

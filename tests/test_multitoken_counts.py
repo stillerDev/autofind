@@ -62,3 +62,32 @@ def test_compact_multitoken_order_including_directory_only_and_repeated_tokens()
             with patch.object(nameindex.NameIndex, "_all_tokens", reference):
                 expected_search = idx.search(q, limit)
             assert idx.search(q, limit) == expected_search
+
+
+
+def test_dense_ascii_name_tokens_preserve_overlap_and_set_order(monkeypatch):
+    monkeypatch.setenv("AUTOFIND_NATIVE_FUZZY", "0")
+    names = ("invoice_project", "invoice_invoice", "ababa-report", "ababa",
+             "x\x00invoice", "\ud800invoice", "\u043e\u0442\u0447\u0435\u0442", "catalog", "report")
+    rows = []
+    for i in range(33000):
+        name = f"{names[i % len(names)]}-{i % 7}.txt"
+        base = "other.txt" if i % 11 == 0 else name
+        directory = "project/catalog/aba" if i % 7 else "archive/invoice"
+        rows.append({"id": i * 7 + 1, "path": f"C:/synthetic/{directory}/{base}",
+                     "name": name, "char_mask": 1, "kind": "text", "size": 1, "mtime": i})
+    idx = nameindex.NameIndex.from_rows(rows)
+    queries = (
+        "invoice project", "invoice invoice", "aba report", "aba aba", "invoice catalog report",
+        "project catalog", "\u043e\u0442\u0447\u0435\u0442 invoice", "invoice 0000",
+        "invoice missing", "x\x00invoice project", "invoice \ud800invoice",
+    )
+    assert idx._ascii_literal_starts("invoice", b"invoice") is not None
+    for q in queries:
+        for limit in (1, 200, 40000):
+            expected = reference(idx, q.split(), limit)
+            with patch.object(nameindex.NameIndex, "_ascii_literal_starts", wraps=idx._ascii_literal_starts) as pivot:
+                actual = idx._all_tokens(q.split(), limit)
+            assert actual == expected
+            if q == "invoice project":
+                assert pivot.called
