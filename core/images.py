@@ -35,6 +35,8 @@ SMALL_TEXT_WIDTH = 1100
 MAX_PIXELS = 20_000_000
 _VISUAL_RGB_BORROW_MIN_PIXELS = 1_000_000
 _PUBLIC_THUMBNAIL_MIN_PIXELS = 1_000_000
+_HSV_TILE_MIN_PIXELS = 4_000_000
+_HSV_TILE_PIXELS = 1_000_000
 
 
 @dataclass(slots=True)
@@ -219,6 +221,35 @@ def _color_histogram(hsv: np.ndarray) -> np.ndarray:
     return np.concatenate([hue, sat, val]).astype(np.float32)
 
 
+def _hsv_grid(image: Image.Image) -> np.ndarray:
+    """Bound the full-resolution HSV core for large decoded RGB images.
+
+    Pillow 12.0.0 LANCZOS resamples separably, horizontal then vertical, with
+    an 8-bit intermediate. HSV conversion is pixel-local: resize horizontal
+    strips independently to width 64, concatenate them, and perform the same
+    vertical pass. Neither conversion nor convolution rounding changes.
+    The optional memory profile trades a little CPU for the bounded core;
+    other versions/modes and smaller images keep the established operation.
+    """
+    if (getattr(Image, "__version__", None) != "12.0.0"
+            or type(image) is not Image.Image or image.mode != "RGB"
+            or "transparency" in image.info or image.width < 256 or image.height <= 64
+            or image.width * image.height < _HSV_TILE_MIN_PIXELS
+            or os.environ.get("AUTOFIND_TILED_HSV", "0") != "1"):
+        return np.asarray(image.convert("HSV").resize((64, 64), RESAMPLE), dtype=np.uint8)
+    tile_rows = max(1, min(512, _HSV_TILE_PIXELS // image.width))
+    if tile_rows * 2 >= image.height:
+        return np.asarray(image.convert("HSV").resize((64, 64), RESAMPLE), dtype=np.uint8)
+    with Image.new("HSV", (64, image.height)) as intermediate:
+        for top in range(0, image.height, tile_rows):
+            bottom = min(top + tile_rows, image.height)
+            with image.crop((0, top, image.width, bottom)) as crop:
+                with crop.convert("HSV") as hsv:
+                    with hsv.resize((64, bottom - top), RESAMPLE) as horizontal:
+                        intermediate.paste(horizontal, (0, top))
+        return np.asarray(intermediate.resize((64, 64), RESAMPLE), dtype=np.uint8)
+
+
 def visual_features(image: Image.Image) -> np.ndarray:
     """Layout-and-colour descriptor: coarse RGB grid, HSV histogram, edge density.
 
@@ -238,7 +269,7 @@ def visual_features(image: Image.Image) -> np.ndarray:
     grid = working.resize((8, 8), RESAMPLE)
     grid_vector = (np.asarray(grid, dtype=np.float32) / 255.0).reshape(-1)
 
-    hsv = np.asarray(working.convert("HSV").resize((64, 64), RESAMPLE), dtype=np.uint8)
+    hsv = _hsv_grid(working)
     histogram = _color_histogram(hsv)
     histogram /= max(histogram.sum(), 1.0)
 
