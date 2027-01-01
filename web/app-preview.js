@@ -16,6 +16,7 @@ function paintBoxesInto(holder, data, hotWord) {
 
 async function openPreview(fileId) {
   hideHoverPreview();
+  const query = state.query || "";
   const seq = state.previewSeq = (state.previewSeq || 0) + 1;
   state.previewId = Number(fileId) || 0;
   state.noteText = "";
@@ -23,7 +24,7 @@ async function openPreview(fileId) {
   const body = $("preview-body");
   body.innerHTML = `<p class="settings-note">${esc(t("status.checking"))}</p>`;
   try {
-    const data = await api(`/api/preview?id=${fileId}&chars=${QUICKLOOK_PREVIEW_CHARS}&q=${encodeURIComponent(state.query || "")}`);
+    const data = await api(`/api/preview?id=${fileId}&chars=${QUICKLOOK_PREVIEW_CHARS}&q=${encodeURIComponent(query)}`);
     if (seq !== state.previewSeq) return;  // a newer preview already won
     const meta = `<p class="pv-meta"><b>${esc(data.name)}</b><br>${esc(data.path)}<br>
       ${fmtSize(data.size)} · ${fmtDate(data.mtime)} · ${esc(t("preview.opened", { n: data.opens }))}</p>`;
@@ -35,7 +36,7 @@ async function openPreview(fileId) {
           <img src="${data.image.thumb}" alt="">
           <div class="ocr-boxes" data-pv-id="${fileId}"></div>
         </div>
-        ${ocrText ? `<div class="pv-text ocr-text">${ocrWords(ocrText, state.query)}</div>` : ""}
+        ${ocrText ? `<div class="pv-text ocr-text">${ocrWords(ocrText, query)}</div>` : ""}
         ${missing}
         <div class="pv-actions">
           <button class="btn primary" data-open="${fileId}">${esc(t("card.open"))}</button>
@@ -45,7 +46,7 @@ async function openPreview(fileId) {
         </div>
         ${notesEditor(fileId)}`;
       const boxesSeq = state.ocrBoxesSeq = (state.ocrBoxesSeq || 0) + 1;
-      api(`/api/ocr-boxes?id=${fileId}&q=${encodeURIComponent(state.query || "")}&mode=search`)
+      api(`/api/ocr-boxes?id=${fileId}&q=${encodeURIComponent(query)}&mode=search`)
         .then((boxes) => {
           if (seq === state.previewSeq && boxesSeq === state.ocrBoxesSeq) {
             paintBoxesInto(body.querySelector(".ocr-boxes"), boxes);
@@ -56,8 +57,8 @@ async function openPreview(fileId) {
       const isCode = data.kind === "code";
       body.innerHTML = `${meta}
         <div class="pv-text${isCode ? " is-code" : ""}">${isCode
-          ? numberedCode(data.text || "", state.query, 1, 1)
-          : highlight(data.text || "", state.query, 1)}</div>
+          ? numberedCode(data.text || "", query, 1, 1)
+          : highlight(data.text || "", query, 1)}</div>
         ${missing}
         <div class="pv-actions">
           <button class="btn primary" data-open="${fileId}">${esc(t("card.open"))}</button>
