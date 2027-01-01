@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from itertools import chain
 
 from . import vectors as vecstore
 from .lazynp import np
 
 _BATCH_ROWS = 512
+_AUTO_STREAM_ROWS = 4096
 
 
 def _decode_image_block(rows):
@@ -38,15 +40,45 @@ def image_index(
     conn: sqlite3.Connection,
     dim: int | None = None,
 ):
-    """Load image vectors of one optional width from their SQLite source rows."""
-    if os.environ.get("AUTOFIND_STREAM_IMAGE_SEARCH", "0") == "1":
+    """Load image vectors of one optional width from their SQLite source rows.
+
+    Mode 0 retains the eager default, 1 uses the low-memory stream (batching
+    modern homogeneous prefixes), and explicit auto can trade a little read
+    time for lower peak memory on large modern corpora.
+    """
+    mode = os.environ.get("AUTOFIND_STREAM_IMAGE_SEARCH", "0")
+    if mode == "1":
         return _stream_image_index(conn, dim)
-    sql = "SELECT owner_id AS id, dim, vec FROM vectors WHERE owner_type='image'"
+    where = "WHERE owner_type='image'"
     params: tuple = ()
     if dim is not None:
-        sql += " AND dim = ?"
+        where += " AND dim = ?"
         params = (dim,)
-    rows = conn.execute(sql + " ORDER BY owner_id", params).fetchall()
+    cursor = conn.execute(f"SELECT owner_id AS id, dim, vec FROM vectors {where} ORDER BY owner_id", params)
+    try:
+        if mode == "auto":
+            rows = cursor.fetchmany(_BATCH_ROWS)
+            if len(rows) >= _BATCH_ROWS:
+                # Older mixed float/quantized corpora decode faster on the
+                # legacy row-list path. Newly indexed homogeneous i8 blocks
+                # benefit from bounded reads without that throughput penalty.
+                if _batchable_prefix(rows):
+                    try:
+                        count_cursor = conn.execute(f"SELECT COUNT(*) FROM vectors {where}", params)
+                        try:
+                            expected = int(count_cursor.fetchone()[0])
+                        finally:
+                            count_cursor.close()
+                    except sqlite3.Error:
+                        pass  # the allocation hint is optional
+                    else:
+                        if expected >= _AUTO_STREAM_ROWS:
+                            return _batch_stream_image_index(cursor, rows, expected)
+                rows.extend(cursor.fetchall())
+        else:
+            rows = cursor.fetchall()
+    finally:
+        cursor.close()
     if not rows:
         return np.zeros(0, dtype=np.int64), np.zeros((0, dim or 1), dtype=np.float32)
     ids = np.array([row["id"] for row in rows], dtype=np.int64)
@@ -62,6 +94,48 @@ def image_index(
                 raise ValueError("inconsistent image vector widths")
             matrix[start:start + len(block)] = block
     return ids, matrix
+
+
+def _batchable_prefix(rows) -> bool:
+    width = int(rows[0]["dim"])
+    return (0 < width <= 4096 and width + 4 != width * 4
+            and all(int(row["dim"]) == width and len(row["vec"]) == width + 4 for row in rows))
+
+
+def _batch_stream_image_index(cursor, prefix, expected: int):
+    """Existing exact block decoding into a single contiguous output matrix.
+
+    The count is only a capacity hint; the already-open cursor's rows and
+    ordering are canonical even if a concurrent writer changes the count.
+    """
+    first = _decode_image_block(prefix)
+    width = first.shape[1]
+    capacity = max(expected, len(prefix))
+    matrix = np.empty((capacity, width), dtype=np.float32)
+    ids = np.empty(capacity, dtype=np.int64)
+    count = 0
+
+    def append(rows, block):
+        nonlocal capacity, count, matrix, ids
+        if block.shape[1] != width:
+            raise ValueError("inconsistent image vector widths")
+        end = count + len(rows)
+        if end > capacity:
+            capacity = max(capacity * 2, end)
+            new_ids = np.empty(capacity, dtype=np.int64)
+            new_matrix = np.empty((capacity, width), dtype=np.float32)
+            new_ids[:count] = ids[:count]
+            new_matrix[:count] = matrix[:count]
+            ids, matrix = new_ids, new_matrix
+        ids[count:end] = [row["id"] for row in rows]
+        matrix[count:end] = block
+        count = end
+
+    append(prefix, first)
+    prefix.clear()
+    while rows := cursor.fetchmany(_BATCH_ROWS):
+        append(rows, _decode_image_block(rows))
+    return ids[:count], matrix[:count]
 
 
 def top_k(ids, matrix, query, limit: int) -> list[tuple[int, float]]:
@@ -101,9 +175,12 @@ def _stream_image_index(conn: sqlite3.Connection, dim: int | None):
     expected = int(conn.execute(f"SELECT COUNT(*) FROM vectors {where}", params).fetchone()[0])
     cursor = conn.execute(f"SELECT owner_id AS id, dim, vec FROM vectors {where} ORDER BY owner_id", params)
     try:
-        first = cursor.fetchone()
-        if first is None:
+        prefix = cursor.fetchmany(_BATCH_ROWS)
+        if not prefix:
             return np.zeros(0, dtype=np.int64), np.zeros((0, dim or 1), dtype=np.float32)
+        if expected >= _AUTO_STREAM_ROWS and _batchable_prefix(prefix):
+            return _batch_stream_image_index(cursor, prefix, expected)
+        first = prefix[0]
         first_vector = vecstore.dequantize_vector(first["vec"], int(first["dim"]))
         width = int(first_vector.shape[0])
         capacity = max(1, expected)
@@ -112,7 +189,9 @@ def _stream_image_index(conn: sqlite3.Connection, dim: int | None):
         ids[0] = int(first["id"])
         matrix[0] = first_vector
         count = 1
-        for row in cursor:
+        rows = chain(prefix[1:], cursor)
+        del prefix
+        for row in rows:
             vector = vecstore.dequantize_vector(row["vec"], int(row["dim"]))
             if vector.shape != (width,):
                 # The legacy vstack rejects mixed dimensions as well.

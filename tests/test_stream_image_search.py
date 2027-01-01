@@ -119,3 +119,93 @@ def test_batched_image_decode_matches_scalar_bytes(tmp_path, monkeypatch, dim):
                                           [score for i, score in expected_hits])
     finally:
         conn.close()
+
+@pytest.mark.parametrize("early_legacy", [False, True])
+def test_large_batch_stream_guard_and_late_mixed_rows(tmp_path, monkeypatch, early_legacy):
+    conn = sqlite3.connect(tmp_path / "vectors.db")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE vectors(owner_id INTEGER, owner_type TEXT, dim INTEGER, vec BLOB)")
+    dim, count = 8, 4609
+    rng = np.random.default_rng(2027)
+    raw = rng.standard_normal((count, dim), dtype=np.float32)
+    raw[-8:] = raw[0]
+    blobs = [vectors.quantize_vector(row) for row in raw]
+    # First block stays current-format unless explicitly testing scalar fallback.
+    legacy_at = 17 if early_legacy else 4300
+    blobs[legacy_at] = raw[legacy_at].tobytes()
+    blobs[4099] = struct.pack("<f", float("nan")) + b"\x01" * dim
+    blobs[4100] = struct.pack("<f", -0.0) + b"\xff" * dim
+    conn.executemany("INSERT INTO vectors VALUES (?, 'image', ?, ?)",
+                     [(i // 2, dim, blob) for i, blob in enumerate(blobs)])
+    conn.execute("INSERT INTO vectors VALUES (?, 'chunk', ?, ?)", (0, dim, blobs[0]))
+    conn.commit()
+    original = store_image_vectors._batch_stream_image_index
+    calls = []
+
+    def tracked(*args):
+        calls.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(store_image_vectors, "_batch_stream_image_index", tracked)
+    try:
+        monkeypatch.setenv("AUTOFIND_STREAM_IMAGE_SEARCH", "0")
+        expected_ids, expected_matrix = store_image_vectors.image_index(conn, dim)
+        for mode in (None, "auto", "1"):
+            calls.clear()
+            if mode is None:
+                monkeypatch.delenv("AUTOFIND_STREAM_IMAGE_SEARCH", raising=False)
+            else:
+                monkeypatch.setenv("AUTOFIND_STREAM_IMAGE_SEARCH", mode)
+            ids, matrix = store_image_vectors.image_index(conn, dim)
+            assert bool(calls) == (mode is not None and not early_legacy)
+            np.testing.assert_array_equal(ids, expected_ids)
+            assert matrix.flags.c_contiguous
+            assert matrix.tobytes() == expected_matrix.tobytes()
+            for q in (raw[0], raw[1], np.zeros(dim, np.float32)):
+                scores = store_image_vectors.top_k(ids, matrix, q, 30)
+                reference = store_image_vectors.top_k(expected_ids, expected_matrix, q, 30)
+                assert repr(scores) == repr(reference)
+        # A late malformed width must still fail instead of truncating rows.
+        conn.execute("INSERT INTO vectors VALUES (?, 'image', ?, ?)", (9999, dim, b"\0" * 11))
+        for mode in ("0", "auto", "1"):
+            monkeypatch.setenv("AUTOFIND_STREAM_IMAGE_SEARCH", mode)
+            with pytest.raises(ValueError):
+                store_image_vectors.image_index(conn, dim)
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("hint", [4096, 10000, None])
+def test_auto_batch_count_is_only_a_hint(tmp_path, monkeypatch, hint):
+    conn = sqlite3.connect(tmp_path / "vectors.db")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE vectors(owner_id INTEGER, owner_type TEXT, dim INTEGER, vec BLOB)")
+    q = np.arange(8, dtype=np.float32)
+    conn.executemany("INSERT INTO vectors VALUES (?, 'image', 8, ?)",
+                     [(i, vectors.quantize_vector(q+i)) for i in range(5000)])
+
+    class HintCursor:
+        def fetchone(self):
+            return (hint,)
+
+        def close(self):
+            pass
+
+    class HintConnection:
+        def execute(self, sql, params=()):
+            if sql.startswith("SELECT COUNT(*)"):
+                if hint is None:
+                    raise sqlite3.OperationalError("optional count unavailable")
+                return HintCursor()
+            return conn.execute(sql, params)
+
+    try:
+        monkeypatch.setenv("AUTOFIND_STREAM_IMAGE_SEARCH", "0")
+        expected_ids, expected_matrix = store_image_vectors.image_index(conn, 8)
+        monkeypatch.setenv("AUTOFIND_STREAM_IMAGE_SEARCH", "auto")
+        ids, matrix = store_image_vectors.image_index(HintConnection(), 8)
+        np.testing.assert_array_equal(ids, expected_ids)
+        assert matrix.flags.c_contiguous
+        assert matrix.tobytes() == expected_matrix.tobytes()
+    finally:
+        conn.close()
