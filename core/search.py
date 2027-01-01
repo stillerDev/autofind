@@ -1733,8 +1733,11 @@ def _rank(
     phrases = [term.text for term in parsed.terms if term.phrase and term.text]
     # Quoted phrases and typo verification need candidate text. For large
     # ordinary result pools, decode only visible snippets and image OCR.
+    # Opt-in: extend that deferral to small pools too, where the fixed
+    # grouping window can still discard most candidates before display.
     eager = (deferred_snippets is None or bool(phrases) or bool(parsed.content_text)
-             or len(lexical) + len(semantic) < 100)
+             or (len(lexical) + len(semantic) < 100
+                 and os.environ.get("AUTOFIND_DEFER_SMALL_SNIPPETS", "0") != "1"))
     lexical_files, chunk_rows = _files_from_chunks(store, lexical, include_text=eager)
     tri_files, tri_chunk_rows = _files_from_chunks(store, tri)
     tri_files = _verify_tri(tri_files, tri_chunk_rows, bm25_text)
