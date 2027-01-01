@@ -1538,15 +1538,20 @@ class Store:
     def file_by_id(self, file_id: int) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM files WHERE id = ?", (file_id,)).fetchone()
 
-    def file_stats_batch(self, paths: Sequence[str]) -> list[sqlite3.Row]:
-        """Return file size and mtime in input order for scanner entries."""
+    def file_stats_batch(self, paths: Sequence[str], *, include_image_payload: bool = False) -> list[sqlite3.Row]:
+        """Return scanner metadata, optionally with same-snapshot own-image evidence."""
         if not paths:
             return []
         wanted = [(position, *_split_path(path)) for position, path in enumerate(paths)]
         values = ",".join(["(?,?,?)"] * len(wanted))
+        image_payload = (
+            ", CASE WHEN r.kind='image' THEN (SELECT i.sha256=r.sha256 FROM images i "
+            "WHERE i.file_id=r.id LIMIT 1) ELSE 0 END AS own_image_payload"
+            if include_image_payload else ""
+        )
         return self.conn.execute(
             f"WITH wanted(position, directory, name) AS (VALUES {values}) "
-            "SELECT r.size, r.mtime, r.sha256 FROM wanted "
+            f"SELECT r.size, r.mtime, r.sha256{image_payload} FROM wanted "
             "LEFT JOIN dirs d ON d.path = wanted.directory "
             "LEFT JOIN file_rows r ON r.dir_id = d.dir_id AND r.name = wanted.name "
             "ORDER BY wanted.position",

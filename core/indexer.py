@@ -204,8 +204,11 @@ def run_index(
             if progress and position % 250 < len(batch):
                 progress(position, 0, "scan", batch[-1].path)
             decide_mark = time.perf_counter()
+            image_batch = any(entry.kind == "image" for entry in batch)
             try:
-                metadata = store.file_stats_batch([entry.path for entry in batch])
+                paths = [entry.path for entry in batch]
+                metadata = (store.file_stats_batch(paths, include_image_payload=True)
+                            if image_batch else store.file_stats_batch(paths))
             except sqlite3.Error:
                 metadata = None
             ready = []
@@ -218,7 +221,12 @@ def run_index(
                     existing = metadata[offset] if metadata is not None else store.get_file(entry.path)
                     was_new = existing is None or existing["size"] is None
                     if metadata_is_unchanged(entry, existing):
-                        if entry.kind != "image" or store.image_payload_available(entry.path):
+                        # A canonical image digest can be verified in the same
+                        # metadata snapshot. Aliases/missing payloads still
+                        # require the existing live-twin fallback.
+                        if (entry.kind != "image"
+                                or (image_batch and metadata is not None and existing["own_image_payload"])
+                                or store.image_payload_available(entry.path)):
                             stats.skipped += 1
                             continue
                     # Unknown in-bounds files can only be text or other. If
