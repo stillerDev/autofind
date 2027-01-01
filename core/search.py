@@ -569,9 +569,17 @@ def _exclude_path_substrings(index, matched: np.ndarray, positions: np.ndarray,
     from itertools import islice
 
     lowered = tuple(fragment.lower() for fragment in fragments)
+    if len(lowered) > 1:
+        lowered = tuple(dict.fromkeys(lowered))
     if any(not fragment for fragment in lowered):
         matched[positions] = False
         return
+    if (1 < len(lowered) <= 8 and sum(map(len, lowered)) <= 4096
+            and not any("\0" in value for value in lowered)):
+        # Excluding a shorter literal also excludes any containing literal.
+        lowered = tuple(value for value in lowered if not any(
+            len(other) < len(value) and other in value for other in lowered
+        ))
     narrow = len(positions) < max(64, len(index) // 8)
     # A previous operation may already have materialized the decoded column.
     # Reuse it for small scopes rather than copying packed slices, but never
@@ -605,7 +613,7 @@ def _exclude_path_substrings(index, matched: np.ndarray, positions: np.ndarray,
             if any(needle in path for needle in needles):
                 matched[position] = False
         return
-    for needle in needles:
+    for i, needle in enumerate(needles):
         needle = re.escape(needle)
         # Separate literal patterns preserve the regex engine's fast prefix
         # scan (an alternation can inspect every byte). Consume the rest of
@@ -617,6 +625,17 @@ def _exclude_path_substrings(index, matched: np.ndarray, positions: np.ndarray,
             if not len(starts):
                 break
             matched[np.searchsorted(offsets, starts, side="right") - 1] = False
+        if i + 1 < len(needles):
+            remaining = int(np.count_nonzero(matched))
+            if not remaining:
+                return
+            if remaining < max(64, len(index) // 64):
+                rest = lowered[i + 1:]
+                for position in np.flatnonzero(matched).tolist():
+                    path = (cached_paths[position] if cached_paths is not None else index.path(position)).lower()
+                    if any(fragment in path for fragment in rest):
+                        matched[position] = False
+                return
 
 
 def _exclude_directory_scopes(index, matched: np.ndarray, prefixes: Sequence[str]) -> None:
@@ -627,6 +646,14 @@ def _exclude_directory_scopes(index, matched: np.ndarray, prefixes: Sequence[str
     normalized = tuple(prefix for prefix in normalized if prefix)
     if not normalized:
         return
+    if (1 < len(normalized) <= 8 and sum(map(len, normalized)) <= 4096
+            and not any("\0" in value for value in normalized)):
+        # A parent directory exclusion subsumes every explicitly excluded
+        # descendant; retaining it cannot change the admitted result set.
+        normalized = tuple(value for value in normalized if not any(
+            len(other) < len(value) and value.startswith(other) and value[len(other)] in "\\/"
+            for other in normalized
+        ))
     if (int(matched.sum()) < max(64, len(index) // 32)
             or len(normalized) > 8 or sum(map(len, normalized)) > 4096
             or any("\0" in prefix for prefix in normalized)):
@@ -641,7 +668,7 @@ def _exclude_directory_scopes(index, matched: np.ndarray, prefixes: Sequence[str
         return
     blob = memoryview(index.path_lower_array)
     offsets = index.path_lower_offsets
-    for prefix in normalized:
+    for i, prefix in enumerate(normalized):
         encoded = prefix.encode("utf-8", "surrogatepass")
         matches = re.compile(re.escape(encoded) + rb"[^\x00]*\x00").finditer(blob)
         while True:
@@ -661,6 +688,15 @@ def _exclude_directory_scopes(index, matched: np.ndarray, prefixes: Sequence[str
             for row in rows[(~normal) & (next_bytes == 0)].tolist():
                 if index.path(row).lower() == prefix:
                     matched[row] = False
+        if i + 1 < len(normalized):
+            remaining = int(np.count_nonzero(matched))
+            if not remaining:
+                return
+            if remaining < max(64, len(index) // 64):
+                # Earlier broad exclusions may leave only a small folder.
+                # Reuse the canonical narrow predicate for remaining prefixes.
+                _exclude_directory_scopes(index, matched, normalized[i + 1:])
+                return
 
 
 def _bounded_glob_masks(masks: Sequence[str]) -> bool:

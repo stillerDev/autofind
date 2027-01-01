@@ -268,3 +268,41 @@ def test_narrow_name_filters_use_exact_canonical_basename_once():
         assert scan.call_count == 1
     assert np.flatnonzero(eligible).tolist() == [11]
     assert index._paths_view is None
+
+
+
+def test_multi_exclusions_subsume_redundant_prefixes_and_narrow_remaining_records():
+    paths = [f"C:/Common/long-{i}.txt" for i in range(10000)]
+    paths.extend([
+        "C:/Commonality/keep.txt", "C:/Other/report.txt", "C:/Other/sub/report.txt",
+        "C:/Other/keep.txt", "C:/Other\x00/keep.txt", "C:/Other\x00",
+        "C:/Unicode/\u0130stanbul.txt", "C:/Unicode/\u03a3.txt", "C:/last/\ud800test.txt",
+    ])
+    names = [path.rsplit("/", 1)[-1] for path in paths]
+    ni = nameindex.NameIndex(
+        np.arange(len(paths)), np.zeros(len(paths), dtype=np.int64), names,
+        [name.lower() for name in names], paths, ["text"] * len(paths),
+        np.ones(len(paths), dtype=np.int64), np.ones(len(paths)),
+    )
+    # The first broad exclusion leaves a tiny residual; later predicates
+    # must still handle Unicode, embedded NULs, and boundary distinctions.
+    for fragments in (("Common/", "report", "report.txt", "missing"),
+                      ("missingzz", "missingzz-long"), ("Other\x00", "Other"),
+                      ("common/", "i\u0307st", "\ud800test", "\u03c3")):
+        matched = np.ones(len(paths), dtype=bool)
+        search._exclude_path_substrings(ni, matched, np.arange(len(paths)), fragments)
+        expected = [not any(value.lower() in ni.path(i).lower() for value in fragments)
+                    for i in range(len(paths))]
+        assert matched.tolist() == expected
+    for prefixes in (("C:/Common", "C:/Other/sub", "C:/Other"),
+                     ("C:/Common", "C:/Commonality", "C:/Common/sub"),
+                     ("C:/Other\x00", "C:/Other"), ("C:/Common", "C:/Unicode/\u0130stanbul.txt")):
+        matched = np.ones(len(paths), dtype=bool)
+        search._exclude_directory_scopes(ni, matched, prefixes)
+        normal = [value.lower().rstrip("\\/") for value in prefixes]
+        expected = []
+        for i in range(len(paths)):
+            path = ni.path(i).lower()
+            expected.append(not any(path == value or (path.startswith(value) and path[len(value)] in "\\/")
+                                    for value in normal if value))
+        assert matched.tolist() == expected
