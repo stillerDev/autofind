@@ -82,6 +82,7 @@ def extract_docx(path: str | Path) -> str:
         return _extract_via_zip(path)
     try:
         import docx  # type: ignore
+        from docx.text.paragraph import Paragraph  # type: ignore
     except ImportError:
         return _extract_via_zip(path)
 
@@ -93,7 +94,10 @@ def extract_docx(path: str | Path) -> str:
         return _extract_via_zip(path)
 
     try:
-        return _document_text(document)
+        # Match the bounded XML reader on old libraries without body iteration.
+        if not hasattr(document, "iter_inner_content"):
+            return _extract_via_zip(path)
+        return _document_text(document, Paragraph)
     finally:
         # python-docx's package/part relationships form reference cycles.
         # Drop document and all helper-local row/paragraph wrappers before
@@ -104,23 +108,22 @@ def extract_docx(path: str | Path) -> str:
                 gc.collect(0)
 
 
-def _document_text(document) -> str:
+def _document_text(document, paragraph_type) -> str:
     parts: list[str] = []
-    for paragraph in document.paragraphs:
+    for block in document.iter_inner_content():
         if len(parts) >= MAX_DOCX_LINES:
             break
-        text = paragraph.text.strip()
-        if text:
-            parts.append(text)
-    for table in document.tables:
-        if len(parts) >= MAX_DOCX_LINES:
-            break
-        for row in table.rows:
-            if len(parts) >= MAX_DOCX_LINES:
-                break
-            cells = _row_texts(row)
-            if any(cells):
-                parts.append(" | ".join(cells))
+        if isinstance(block, paragraph_type):
+            text = block.text.strip()
+            if text:
+                parts.append(text)
+        else:
+            for row in block.rows:
+                if len(parts) >= MAX_DOCX_LINES:
+                    break
+                cells = _row_texts(row)
+                if any(cells):
+                    parts.append(" | ".join(cells))
     return "\n".join(parts)
 
 

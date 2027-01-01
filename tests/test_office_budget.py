@@ -295,15 +295,17 @@ class DocxBudgetTests(unittest.TestCase):
                 self.text = text
 
         fake = mock.MagicMock()
-        fake.Document.return_value.paragraphs = [
+        fake.Document.return_value.iter_inner_content.return_value = iter(
             FakeParagraph(f"line {i:06d}") for i in range(500)
-        ]
-        fake.Document.return_value.tables = []
+        )
+        fake_paragraph_module = mock.MagicMock()
+        fake_paragraph_module.Paragraph = FakeParagraph
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "real.docx"
             path.write_bytes(b"stub")
-            with mock.patch.dict("sys.modules", {"docx": fake}), \
-                 mock.patch.object(docx_module, "MAX_DOCX_LINES", 100):
+            with mock.patch.dict("sys.modules", {
+                "docx": fake, "docx.text.paragraph": fake_paragraph_module
+            }), mock.patch.object(docx_module, "MAX_DOCX_LINES", 100):
                 text = extract_text(path, "docx")
         self.assertEqual(len(text.splitlines()), 100)
         self.assertIn("line 000000", text)
