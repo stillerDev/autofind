@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import re
 import zipfile
+from collections.abc import Iterator
 from pathlib import Path
 
 from .prefix import read_prefix as _read_prefix
@@ -79,6 +80,26 @@ def extract_fb2(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
     return _FB2_MARKUP.sub(" ", text)[:max_bytes]
 
 
+_OFD_TEXT = re.compile(r"<(?:TextCode|Content)[^>]*>(.*?)</(?:TextCode|Content)>", re.DOTALL | re.IGNORECASE)
+_OFD_TAG = re.compile(r"<[^>]+>")
+
+
+def _ofd_parts(body: str) -> Iterator[str]:
+    # Large pages may contain a very high node count. Yield bounded groups
+    # without materializing either all matches or all cleaned node strings.
+    pending: list[str] = []
+    for match in _OFD_TEXT.finditer(body):
+        chunk = match.group(1)
+        cleaned = (_OFD_TAG.sub("", chunk) if "<" in chunk else chunk).strip()
+        if cleaned:
+            pending.append(cleaned)
+        if len(pending) >= 512:
+            yield " ".join(pending)
+            pending.clear()
+    if pending:
+        yield " ".join(pending)
+
+
 def extract_oofd(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
     """OFD (Chinese open document format): a ZIP of XML pages."""
     out: list[str] = []
@@ -114,12 +135,12 @@ def extract_oofd(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
                     break
                 body = data.decode("utf-8", "replace")
                 # OFD text sits in <Text><TextCode>..</TextCode></Text> nodes.
-                chunks = re.findall(r"<(?:TextCode|Content)[^>]*>(.*?)</(?:TextCode|Content)>",
-                                    body, re.DOTALL | re.IGNORECASE)
-                out.extend(re.sub(r"<[^>]+>", "", chunk).strip() for chunk in chunks)
+                del data
+                out.extend(_ofd_parts(body))
+                del body
     except (OSError, EOFError, RuntimeError, zipfile.BadZipFile):
         pass
-    return " ".join(chunk for chunk in out if chunk)[:max_bytes]
+    return " ".join(out)[:max_bytes]
 
 
 def extract_wps(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
