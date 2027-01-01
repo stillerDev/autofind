@@ -65,3 +65,19 @@ def test_native_filevec_rejects_unsupported_layout_indices_and_nonfinite(monkeyp
     expected = filevec.lut_scores(bits, q)
     monkeypatch.setenv("AUTOFIND_NATIVE_FILEVEC", "1")
     assert filevec.lut_scores(bits, q).tobytes() == expected.tobytes()
+
+
+def test_native_filevec_matches_integrated_tiled_default(monkeypatch):
+    rng = np.random.default_rng(2027)
+    bits = rng.integers(0, 256, size=(131_073, 48), dtype=np.uint8)
+    bits[-8:] = bits[0]
+    query = rng.standard_normal(384, dtype=np.float32)
+    query[::7] = 0
+    monkeypatch.setenv("AUTOFIND_NATIVE_FILEVEC", "0")
+    expected = filevec.lut_scores(bits, query)
+    if native_filevec._load_scores() is None:
+        pytest.skip("optional checked Windows x64 DLL unavailable")
+    monkeypatch.setenv("AUTOFIND_NATIVE_FILEVEC", "1")
+    actual = filevec.lut_scores(bits, query)
+    assert actual.tobytes() == expected.tobytes()
+    assert np.argpartition(-actual, 49)[:50].tolist() == np.argpartition(-expected, 49)[:50].tolist()

@@ -12,3 +12,4 @@ python -m pytest -q tests/test_native_filevec_optin.py
 ```
 
 Two consecutive builds produced identical SHA256. The checksum detects accidental mismatch or corruption, not authenticity from an untrusted source. Unset the variable to disable. The optional DLL is separate from the fuzzy and indexing native modules and is not included in the existing PyInstaller manifest.
+For this R&D checkout, `AutoFind-RND-Filevec.cmd` enables the optional kernel and otherwise uses the standard R&D profile. Close the ordinary launcher first, because both share the same R&D home and port.
