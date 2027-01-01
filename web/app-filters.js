@@ -278,7 +278,8 @@ function populateFilterMenus() {
     if (!select || !menu) return;
     const options = [...select.options];
     const markup = options.map((option) =>
-      '<button type="button" role="option" data-value="' + esc(option.value) + '">'
+      '<button type="button" role="option" data-value="' + esc(option.value)
+        + '" aria-selected="' + String(option.value === select.value) + '">'
         + esc(option.textContent) + '</button>').join("");
     if (menu.innerHTML !== markup) menu.innerHTML = markup;
     const label = field.querySelector(".filter-picker-value");
@@ -290,7 +291,12 @@ function populateFilterMenus() {
   builder.querySelectorAll(".unit-picker").forEach((field) => {
     const input = field.querySelector("input[type=hidden]");
     const label = field.querySelector(".unit-value");
-    if (input && label) label.textContent = t("unit." + input.value);
+    if (input && label) {
+      label.textContent = t("unit." + input.value);
+      for (const option of field.querySelector(".unit-menu")?.querySelectorAll("[data-unit]") || []) {
+        option.setAttribute("aria-selected", String(option.dataset.unit === input.value));
+      }
+    }
   });
 }
 

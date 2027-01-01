@@ -1682,13 +1682,22 @@ function wire() {
       select.value = option.dataset.value ?? "";
       field.querySelector(".filter-picker-value").textContent = option.textContent;
     }
+    for (const choice of menu.querySelectorAll("button")) {
+      choice.setAttribute("aria-selected", String(choice === option));
+    }
+    const trigger = field?.querySelector(".filter-picker-btn, .unit-trigger");
+    trigger?.setAttribute("aria-expanded", "false");
+    trigger?.focus();
     paintFilterPreview();
   });
   $("filter-builder").addEventListener("click", (event) => {
     const trigger = event.target.closest(".filter-picker-btn, .unit-trigger");
     if (trigger) {
       const menu = trigger.parentElement.querySelector(".filter-menu, .unit-menu");
-      if (menu) menu.hidden = !menu.hidden;
+      if (menu) {
+        menu.hidden = !menu.hidden;
+        trigger.setAttribute("aria-expanded", String(!menu.hidden));
+      }
     }
   });
   $("filter-apply").addEventListener("click", applyFilters);
@@ -1698,12 +1707,7 @@ function wire() {
       else input.value = "";
     });
     $("filter-builder").querySelectorAll("select").forEach((select) => { select.value = ""; });
-    $("filter-builder").querySelectorAll(".filter-picker-value").forEach((node) => {
-      node.textContent = t("filters.any");
-    });
-    $("filter-builder").querySelectorAll(".unit-value").forEach((node) => {
-      node.textContent = t("unit.mb");
-    });
+    populateFilterMenus();
     paintFilterPreview();
   });
   $("export-btn").addEventListener("click", (event) => {
