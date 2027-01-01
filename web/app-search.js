@@ -308,6 +308,22 @@ async function hydrateDocThumbs() {
   const hosts = document.querySelectorAll("[data-text-id]:not([data-hydrated])");
   if (!hosts.length) return;
   const query = state.query || "";
+  const terms = String(query).toLowerCase().split(/\s+/)
+    .filter((word) => word.length >= 2);
+  const pattern = terms.length ? new RegExp(
+    terms.map((word) => word.replace(/[.*+?^$()|[\]\\{}]/g, "\\$&")).join("|"), "i"
+  ) : null;
+  const cropLine = (line) => {
+    if (line.length <= 60) return line;
+    const match = pattern?.exec(line);
+    if (!match || match.index + match[0].length <= 60) return line.slice(0, 60) + "…";
+    // A long matching line must show its match, not only the unrelated prefix.
+    const width = 58;
+    const start = Math.min(line.length - width,
+      Math.max(0, match.index - Math.max(0, Math.floor((width - match[0].length) / 2))));
+    const end = start + width;
+    return (start > 0 ? "…" : "") + line.slice(start, end) + (end < line.length ? "…" : "");
+  };
   for (const host of hosts) {
     // The grid may have been replaced, or another hydration pass may have
     // taken this card while a prior preview request was in flight.
@@ -328,8 +344,6 @@ async function hydrateDocThumbs() {
         while (TEXT_CACHE.size > TEXT_CACHE_LIMIT) TEXT_CACHE.delete(TEXT_CACHE.keys().next().value);
       }
       if (!text) continue;
-      const terms = String(query).toLowerCase().split(/\s+/)
-        .filter((word) => word.length >= 2);
       const matches = (value) => terms.some((word) => value.toLowerCase().includes(word));
       let all = text.split(/\s*\n\s*/).map((line) => line.trim()).filter(Boolean);
       if (!all.some(matches) && host.parentElement?.dataset.snippet) {
@@ -340,7 +354,7 @@ async function hydrateDocThumbs() {
       }
       const first = Math.max(0, all.findIndex(matches));
       const lines = all.slice(first, first + 12)
-        .map((line) => (line.length > 60 ? `${line.slice(0, 60)}…` : line));
+        .map(cropLine);
       // The code tile is a tiny preview of the real file. Number the lines
       // and mark the query there too — the user is looking at the tile.
       host.innerHTML = host.classList.contains("is-code")

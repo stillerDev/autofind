@@ -53,3 +53,33 @@ test("overlapping hydration passes do not fetch an already owned card twice",asy
   requests[1].resolve({text:"alpha"});
   await Promise.all([a,b]);
 });
+
+
+test("document tile keeps the matching text when the matching line is long", async () => {
+  const f = fixture();
+  const pending = f.hydrate();
+  f.release({text: "intro\n" + "unrelated ".repeat(20) + "ALPHA verdict 42 " + "tail ".repeat(20)});
+  await pending;
+  const rendered = f.hosts[0].innerHTML;
+  assert.match(rendered, /ALPHA verdict 42/);
+  assert.match(rendered, /…/);
+  assert.ok(rendered.split("|")[1].length <= 61);
+  assert.equal(f.hosts[1].innerHTML, "alpha|alpha beta");
+});
+
+
+test("document tile crops around literal punctuation and leaves unmatched prefix unchanged", async () => {
+  const f = fixture();
+  f.ctx.state.query = "a+b";
+  const pending = f.hydrate();
+  f.release({text: "aaaab " + "unrelated ".repeat(20) + "a+b result"});
+  await pending;
+  assert.match(f.hosts[0].innerHTML, /a\+b result/);
+  const control = fixture();
+  control.ctx.state.query = "absent";
+  const p = control.hydrate();
+  const line = "x".repeat(90);
+  control.release({text: line});
+  await p;
+  assert.equal(control.hosts[0].innerHTML, "absent|" + line.slice(0, 60) + "…");
+});
