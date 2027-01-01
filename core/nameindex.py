@@ -969,8 +969,8 @@ class NameIndex:
     def _literal(self, needle: str, limit: int) -> list[tuple[int, float]]:
         """Every name containing `needle`, ranked by the scorer's literal branch.
 
-        The scan is C (one regex over the blob) and the ranking is numpy, so the
-        cost is proportional to the number of hits, not to the corpus. The
+        Find starts with bounded indexed bytes or one C regex over the blob.
+        Ranking stays in NumPy over the actual matches. The
         Python loop that used to score each hit by hand was the whole reason
         this tier was slower than the SQL scan it replaced.
         """
@@ -978,43 +978,45 @@ class NameIndex:
             encoded = needle.encode("utf-8", "surrogatepass")
         except UnicodeEncodeError:
             return []
-        matches = re.finditer(re.escape(encoded), memoryview(self.blob))
-        if (len(self) >= 32768 and len(encoded) == 2 and b"\x00" not in encoded
-                and encoded[0] != encoded[1]):
-            # Regex non-overlap is automatic for needles with no proper
-            # prefix/suffix overlap. Probe density before using bounded
-            # vectorized byte comparisons; rare terms keep the regex path.
-            from itertools import islice
-            first_matches = np.fromiter(
-                (match.start() for match in islice(matches, 1024)), dtype=np.int64,
-            )
-            if len(first_matches) == 1024 and first_matches[-1] < 1024 * 128:
-                raw = self.blob_array
-                parts = []
-                end = len(raw) - len(encoded) + 1
-                for start in range(0, end, 131072):
-                    stop = min(start + 131072, end)
-                    # Unaligned byte pairs at even and odd starts cover
-                    # every possible start without a second full mask.
-                    width = stop - start
-                    mask = np.empty(width, dtype=bool)
-                    key = int.from_bytes(encoded, "little")
-                    even = (width + 1) // 2
-                    odd = width // 2
-                    mask[::2] = raw[start:start+2*even].view("<u2") == key
-                    mask[1::2] = raw[start+1:start+1+2*odd].view("<u2") == key
-                    parts.append(np.flatnonzero(mask) + start)
-                starts = np.concatenate(parts).astype(np.int64, copy=False)
-                del parts, mask, first_matches
-            elif len(first_matches) == 1024:
-                starts = np.concatenate((
-                    first_matches,
-                    np.fromiter((match.start() for match in matches), dtype=np.int64),
-                ))
+        starts = self._ascii_literal_starts(needle, encoded)
+        if starts is None:
+            matches = re.finditer(re.escape(encoded), memoryview(self.blob))
+            if (len(self) >= 32768 and len(encoded) == 2 and b"\x00" not in encoded
+                    and encoded[0] != encoded[1]):
+                # Regex non-overlap is automatic for needles with no proper
+                # prefix/suffix overlap. Probe density before using bounded
+                # vectorized byte comparisons; rare terms keep the regex path.
+                from itertools import islice
+                first_matches = np.fromiter(
+                    (match.start() for match in islice(matches, 1024)), dtype=np.int64,
+                )
+                if len(first_matches) == 1024 and first_matches[-1] < 1024 * 128:
+                    raw = self.blob_array
+                    parts = []
+                    end = len(raw) - len(encoded) + 1
+                    for start in range(0, end, 131072):
+                        stop = min(start + 131072, end)
+                        # Unaligned byte pairs at even and odd starts cover
+                        # every possible start without a second full mask.
+                        width = stop - start
+                        mask = np.empty(width, dtype=bool)
+                        key = int.from_bytes(encoded, "little")
+                        even = (width + 1) // 2
+                        odd = width // 2
+                        mask[::2] = raw[start:start+2*even].view("<u2") == key
+                        mask[1::2] = raw[start+1:start+1+2*odd].view("<u2") == key
+                        parts.append(np.flatnonzero(mask) + start)
+                    starts = np.concatenate(parts).astype(np.int64, copy=False)
+                    del parts, mask, first_matches
+                elif len(first_matches) == 1024:
+                    starts = np.concatenate((
+                        first_matches,
+                        np.fromiter((match.start() for match in matches), dtype=np.int64),
+                    ))
+                else:
+                    starts = first_matches
             else:
-                starts = first_matches
-        else:
-            starts = np.fromiter((match.start() for match in matches), dtype=np.int64)
+                starts = np.fromiter((match.start() for match in matches), dtype=np.int64)
         if not len(starts):
             return []
 
@@ -1049,6 +1051,40 @@ class NameIndex:
             shortlist = np.arange(len(score))
         order = shortlist[np.argsort(-score[shortlist])]
         return [(int(positions[i]), float(score[i])) for i in order]
+
+    def _ascii_literal_starts(self, needle: str, encoded: bytes) -> np.ndarray | None:
+        """Nominate ASCII literals from their least frequent indexed byte."""
+        if (len(self) < 32768 or not 3 <= len(encoded) <= 16
+                or not needle.isascii() or not ALPHABET_CHARS.issuperset(needle)
+                or " " in needle or not any(97 <= byte <= 122 for byte in encoded)
+                or len(set(encoded)) < 2
+                or len(self.blob_array) >= (1 << 31) - len(encoded)):
+            return None
+        # The existing sorted byte-position tables already cover the whole
+        # name blob. Every literal match must contain its rarest byte at the
+        # corresponding offset, so this is an exact (not fuzzy) nomination.
+        pivot = min(
+            range(len(encoded)),
+            key=lambda i: self.alpha_starts[encoded[i] - ALPHABET_FIRST + 1]
+            - self.alpha_starts[encoded[i] - ALPHABET_FIRST],
+        )
+        column = encoded[pivot] - ALPHABET_FIRST
+        table = self.alpha_positions[self.alpha_starts[column]:self.alpha_starts[column + 1]]
+        if not len(table):
+            return np.empty(0, dtype=np.int64)
+        if len(table) > min(200000, len(self.blob_array) // 8):
+            return None
+        raw = self.blob_array
+        starts = table - pivot
+        starts = starts[(starts >= 0) & (starts <= len(raw) - len(encoded))]
+        for i, byte in enumerate(encoded):
+            if i != pivot:
+                starts = starts[raw[starts + i] == byte]
+                if not len(starts):
+                    break
+        # Overlaps cannot change a record's first occurrence: the literal
+        # scorer discards later starts in that same NUL-delimited name.
+        return starts.astype(np.int64, copy=False)
 
     def _subsequence(
         self, needle: str, limit: int, skip: set[int] | None = None
