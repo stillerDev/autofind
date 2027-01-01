@@ -1353,6 +1353,7 @@ class Store:
         # the old-chunks cleanup for them — ~5 SQL round-trips per file on a
         # fresh index, which measured as the largest single wall cost.
         self._new_paths: set[str] = set()
+        self._raw_new_path = os.environ.get("AUTOFIND_RAW_NEW_PATH", "0") == "1"
         self._pending_fts_rows: list[tuple[int, str | tuple[str, int, int]]] = []
         self._file_key: tuple[int, int] | None = None
         self._response_cache_nonce: str | None = None
@@ -1582,13 +1583,13 @@ class Store:
     def mark_new(self, path: str) -> None:
         """Remember a path the caller proved absent, enabling the insert fast
         path used by a first-time index run."""
-        self._new_paths.add(os.path.normcase(str(path)))
+        self._new_paths.add(str(path) if self._raw_new_path else os.path.normcase(str(path)))
 
     def is_new(self, path: str) -> bool:
-        return os.path.normcase(str(path)) in self._new_paths
+        return (str(path) if self._raw_new_path else os.path.normcase(str(path))) in self._new_paths
 
     def end_new(self, path: str) -> None:
-        self._new_paths.discard(os.path.normcase(str(path)))
+        self._new_paths.discard(str(path) if self._raw_new_path else os.path.normcase(str(path)))
 
     def _begin_write(self) -> None:
         if not self.conn.in_transaction:
