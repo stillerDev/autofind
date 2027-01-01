@@ -34,6 +34,14 @@ TEXTUAL = {
 
 
 def _textual(name: str) -> bool:
+    # Most archive entries are ordinary POSIX member names. Avoid building a
+    # pathlib object per member; keep platform Path semantics for unusual
+    # anchors, Windows separators, hidden names and trailing path components.
+    if type(name) is str and "\\" not in name and ":" not in name and not name.startswith("//"):
+        base = name.rsplit("/", 1)[-1]
+        if base and not base.startswith("."):
+            dot = base.rfind(".")
+            return dot > 0 and base[dot:].lower() in TEXTUAL
     return Path(name).suffix.lower() in TEXTUAL
 
 
