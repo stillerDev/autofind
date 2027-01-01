@@ -99,12 +99,21 @@ class EvalReport:
 
 def load_labels(path: str | Path) -> dict:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
-    queries = data.get("queries") or []
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: labels must be an object")
+    queries = data.get("queries")
     if not isinstance(queries, list) or not queries:
         raise ValueError(f"{path}: no queries")
-    for item in queries:
-        if not item.get("q") or not item.get("expected"):
-            raise ValueError(f"{path}: every query needs 'q' and 'expected'")
+    for position, item in enumerate(queries, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"{path}: query {position} must be an object")
+        query = item.get("q")
+        expected = item.get("expected")
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError(f"{path}: query {position} needs nonempty text 'q'")
+        if (not isinstance(expected, list) or not expected
+                or any(not isinstance(value, str) or not value.strip() for value in expected)):
+            raise ValueError(f"{path}: query {position} needs nonempty list 'expected' of file paths")
     return data
 
 
