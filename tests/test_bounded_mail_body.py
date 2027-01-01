@@ -82,3 +82,44 @@ def test_plain_prefix_actual_large_eml_and_short_control(tmp_path, monkeypatch):
     small = _plain_part(b" a small message \t")
     monkeypatch.setattr(extract, "_decode_plain_prefix", lambda *_: pytest.fail("small body took bounded path"))
     assert extract._body(small, extract.MAX_BODY_BYTES) == "a small message"
+
+
+
+@pytest.mark.parametrize("charset", ["windows-1251", "utf-16"])
+def test_declared_text_attachment_charset_is_preserved_in_eml(tmp_path, charset):
+    attachment = "\u0421\u0447\u0435\u0442 \u0438 \u043e\u0442\u0447\u0435\u0442 42"
+    root = EmailMessage(policy=policy.default)
+    root["Subject"] = "Synthetic message"
+    root.set_content("fixture body")
+    # Explicit base64 avoids a serializer's newline normalization of an
+    # already encoded UTF-16 byte stream.
+    part = _plain_part(attachment.encode(charset), charset)
+    part.add_header("Content-Disposition", "attachment", filename="notes.txt")
+    root.make_mixed()
+    root.attach(part)
+    path = tmp_path / "synthetic.eml"
+    path.write_bytes(root.as_bytes(policy=policy.SMTP))
+    extracted = extract.extract_eml(path)
+    assert attachment in extracted
+    assert "\ufffd" not in extracted
+
+
+def test_undeclared_attachment_retains_legacy_utf8_replacement_on_byte_cap():
+    root = EmailMessage(policy=policy.default)
+    root.make_mixed()
+    root.add_attachment("a\u00e9".encode("utf-8"), maintype="text", subtype="plain", filename="notes.txt")
+    assert extract._body(root, 2) == "a\ufffd"
+
+
+
+@pytest.mark.parametrize("charset,raw,budget,expected", [
+    ("windows-1251", "\u0421\u0447\u0435\u0442 ".encode("cp1251") * 500000, 40,
+     "\u0421\u0447\u0435\u0442 " * 8),
+    ("utf-16", "abc".encode("utf-16"), 3, "\ufffd"),
+    ("utf-8", "a\u00e9".encode("utf-8"), 2, "a\ufffd"),
+    ("unknown-charset", "a\u00e9".encode("utf-8"), 2, "a\ufffd"),
+], ids=["large-cp1251", "utf16-cut", "utf8-cut", "unknown"])
+def test_text_attachment_decoding_preserves_existing_byte_prefix(charset, raw, budget, expected):
+    part = _plain_part(raw, charset)
+    part.add_header("Content-Disposition", "attachment", filename="notes.txt")
+    assert extract._body(part, budget) == expected

@@ -170,7 +170,15 @@ def _body(message: Message, budget: int) -> str:
                 if payload is None:
                     payload = cast(bytes, part.get_payload(decode=True) or b"")
                 try:
-                    parts.append(payload[:budget].decode("utf-8", "replace"))
+                    prefix = payload[:budget]
+                    # Attachment byte cap stays the same. Honor its declared
+                    # text encoding without letting a truncated final character
+                    # switch the whole prefix to a guessed encoding.
+                    try:
+                        content = prefix.decode(part.get_content_charset() or "utf-8", "replace")
+                    except (LookupError, UnicodeError):
+                        content = prefix.decode("utf-8", "replace")
+                    parts.append(content)
                 except Exception:
                     pass
             continue
