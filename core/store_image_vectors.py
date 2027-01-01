@@ -39,21 +39,31 @@ def _decode_image_block(rows):
 def image_index(
     conn: sqlite3.Connection,
     dim: int | None = None,
+    *, required_image_id: int | None = None,
 ):
     """Load image vectors of one optional width from their SQLite source rows.
 
     Mode 0 retains the eager default, 1 uses the low-memory stream (batching
     modern homogeneous prefixes), and explicit auto can trade a little read
     time for lower peak memory on large modern corpora.
+    Similarity requires an embedded source. The optional source predicate is
+    evaluated within the matrix SELECT; a present source retains full validation.
     """
     mode = os.environ.get("AUTOFIND_STREAM_IMAGE_SEARCH", "0")
     if mode == "1":
-        return _stream_image_index(conn, dim)
+        return _stream_image_index(conn, dim, required_image_id=required_image_id)
     where = "WHERE owner_type='image'"
     params: tuple = ()
     if dim is not None:
         where += " AND dim = ?"
         params = (dim,)
+    if required_image_id is not None:
+        where += " AND EXISTS (SELECT 1 FROM vectors WHERE owner_type='image' AND owner_id=?"
+        params += (required_image_id,)
+        if dim is not None:
+            where += " AND dim=?"
+            params += (dim,)
+        where += ")"
     cursor = conn.execute(f"SELECT owner_id AS id, dim, vec FROM vectors {where} ORDER BY owner_id", params)
     try:
         if mode == "auto":
@@ -159,7 +169,8 @@ def search_blob_vectors(
     return top_k(ids, matrix, query, limit)
 
 
-def _stream_image_index(conn: sqlite3.Connection, dim: int | None):
+def _stream_image_index(conn: sqlite3.Connection, dim: int | None, *,
+                        required_image_id: int | None = None):
     """Fill one contiguous matrix, avoiding row lists and vstack/astype copies.
 
     Final matrix shape and dtype are exactly legacy's. It is important to run
@@ -172,6 +183,13 @@ def _stream_image_index(conn: sqlite3.Connection, dim: int | None):
     if dim is not None:
         where += " AND dim = ?"
         params = (dim,)
+    if required_image_id is not None:
+        where += " AND EXISTS (SELECT 1 FROM vectors WHERE owner_type='image' AND owner_id=?"
+        params += (required_image_id,)
+        if dim is not None:
+            where += " AND dim=?"
+            params += (dim,)
+        where += ")"
     expected = int(conn.execute(f"SELECT COUNT(*) FROM vectors {where}", params).fetchone()[0])
     cursor = conn.execute(f"SELECT owner_id AS id, dim, vec FROM vectors {where} ORDER BY owner_id", params)
     try:

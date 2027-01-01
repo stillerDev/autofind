@@ -209,3 +209,35 @@ def test_auto_batch_count_is_only_a_hint(tmp_path, monkeypatch, hint):
         assert matrix.tobytes() == expected_matrix.tobytes()
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize("stream", ["0", "1", "auto"])
+def test_required_source_preserves_matrix_and_skips_unrelated_invalid_rows(tmp_path, monkeypatch, stream):
+    monkeypatch.setenv("AUTOFIND_STREAM_IMAGE_SEARCH", stream)
+    conn = sqlite3.connect(tmp_path / "vectors.db")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE vectors(owner_id INTEGER, owner_type TEXT, dim INTEGER, vec BLOB)")
+    q = np.arange(8, dtype=np.float32)
+    try:
+        conn.executemany("INSERT INTO vectors VALUES (?, 'image', 8, ?)",
+                         [(i, vectors.quantize_vector(q+i)) for i in range(1, 2001)])
+        conn.execute("INSERT INTO vectors VALUES (9000, 'chunk', 8, ?)", (q.tobytes(),))
+        expected_ids, expected_matrix = store_image_vectors.image_index(conn)
+        ids, matrix = store_image_vectors.image_index(conn, required_image_id=1700)
+        np.testing.assert_array_equal(ids, expected_ids)
+        assert matrix.tobytes() == expected_matrix.tobytes()
+        for source in (0, 9000, 9001):
+            ids, matrix = store_image_vectors.image_index(conn, required_image_id=source)
+            assert not len(ids) and matrix.size == 0
+        # Width restriction is applied to source eligibility as well.
+        conn.execute("INSERT INTO vectors VALUES (9001, 'image', 4, ?)", (q[:4].tobytes(),))
+        ids, matrix = store_image_vectors.image_index(conn, dim=8, required_image_id=9001)
+        assert not len(ids) and matrix.size == 0
+        # The unavailable source has no meaningful related results. A
+        # present source still raises the original mixed-width validation.
+        ids, matrix = store_image_vectors.image_index(conn, required_image_id=9002)
+        assert not len(ids) and matrix.size == 0
+        with pytest.raises(ValueError):
+            store_image_vectors.image_index(conn, required_image_id=1)
+    finally:
+        conn.close()

@@ -2206,14 +2206,17 @@ def similar_images(store: Store, visual, file_id: int, limit: int = 12) -> list[
     source = store.image_by_file_id(file_id)
     if source is None:
         return []
-    ids, matrix = store.image_index(dim=None)
+    # An image can be indexed before its visual vector is available. The
+    # matrix query proves source eligibility in the same SQLite snapshot,
+    # rather than decoding every unrelated vector before rejecting it.
+    source_id = int(source["id"])
+    ids, matrix = store.image_index(dim=None, required_image_id=source_id)
     if not len(ids):
         return []
-    id_list = ids.tolist()
-    try:
-        position = id_list.index(int(source["id"]))
-    except ValueError:
+    positions = np.flatnonzero(ids == source_id)
+    if not len(positions):
         return []
+    position = int(positions[0])
 
     scores = matrix @ matrix[position]
     similar = scores >= SIMILAR_MIN_COSINE

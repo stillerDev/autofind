@@ -4080,8 +4080,9 @@ class Store:
         vecstore.PACKS.refresh(self.path, self.conn, self.dim)
         return self.pack()
 
-    def image_index(self, dim: int | None = None) -> tuple[np.ndarray, np.ndarray]:
-        return image_vector_ops.image_index(self.conn, dim)
+    def image_index(self, dim: int | None = None, *,
+                    required_image_id: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+        return image_vector_ops.image_index(self.conn, dim, required_image_id=required_image_id)
 
     def knn_images(self, query_vector: np.ndarray, limit: int) -> list[tuple[int, float]]:
         if self._image_vec_backend == "sqlite-vec":
