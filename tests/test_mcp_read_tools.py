@@ -162,5 +162,49 @@ def test_read_symbol_includes_brace_closer_without_next_definition(tmp_path):
         store_mod.clear_bm25_cache()
 
 
+def test_read_symbol_multiline_python_signature_keeps_body(tmp_path):
+    root = tmp_path / "source"
+    root.mkdir()
+    path = root / "fixture.py"
+    body = (
+        "def fixture(\n"
+        "    config: dict = {'key': 'value'},  # colon: belongs to a comment\n"
+        "    limit: int = 17,\n"
+        ") -> int:\n"
+        "    return limit\n"
+    )
+    path.write_text(body + "\n\ndef unrelated():\n    return 49\n", encoding="utf-8")
+    config = IndexConfig(home=tmp_path / "home")
+    db = tmp_path / "index.db"
+    embedder = HashingEmbedder()
+    with Store(db, embedder.name, embedder.dim) as store:
+        run_index([root], config, store, embedder)
+    server = McpServer(db, config)
+    try:
+        # Both path-qualified and name-only readers use the same body extractor.
+        for arguments in ({"name": "fixture", "path": str(path)}, {"name": "fixture"}):
+            result = server.handle({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "read_symbol", "arguments": arguments},
+            })["result"]
+            assert not result.get("isError"), result
+            data = json.loads(result["content"][0]["text"])
+            assert data["text"].rstrip() == body.rstrip()
+            assert data["truncated"] is False
+    finally:
+        server.close()
+        store_mod.clear_bm25_cache()
+
+
+def test_multiline_symbol_reader_keeps_character_budget():
+    from core.mcp import _symbol_body
+
+    text = "def fixture(\n    value: int,\n):\n    return " + "x" * 250
+    result = _symbol_body(text, 1, 200, "fixture.py")
+    assert len(result) == 200
+    assert result.endswith("\u2026")
+    assert "):" in result
+
+
 if __name__ == "__main__":
     unittest.main()

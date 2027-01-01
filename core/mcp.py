@@ -93,14 +93,40 @@ _ENTRY_NAMES = frozenset({
 })
 
 
-def _symbol_body(text: str, line: int, budget: int) -> str:
+def _python_header_end(chunk: str) -> int:
+    """Find the colon ending a Python declaration, ignoring nested tokens."""
+    from io import StringIO
+    from tokenize import NEWLINE, OP, TokenError, generate_tokens
+
+    depth = 0
+    try:
+        # The chunk is already bounded by the symbol budget; stop at the
+        # first declaration's colon instead of parsing the rest of the file.
+        for token in generate_tokens(StringIO(chunk).readline):
+            if token.type == NEWLINE:
+                break
+            if token.type != OP:
+                continue
+            if token.string in ("(", "[", "{"):
+                depth += 1
+            elif token.string in (")", "]", "}"):
+                depth = max(0, depth - 1)
+            elif token.string == ":" and depth == 0:
+                return token.end[0]
+    except (TokenError, SyntaxError):
+        pass  # malformed or budget-truncated header: retain the old fallback
+    return 1
+
+
+def _symbol_body(text: str, line: int, budget: int, path: str = "") -> str:
     """The definition and its body, stopping where the block ends.
 
     A fixed window is wrong in both directions: five lines of function padded
     to 1200 characters bills the model for the next function, and a long one
     gets cut mid-statement. The block ends at the first line that dedents back
     to the definition's own level — which is exactly how Python, C, Go and the
-    rest are laid out.
+    rest are laid out. A multiline Python header is part of the declaration,
+    so only apply the indentation boundary after its terminating colon.
     """
     start = _line_offset(text, line)
     chunk = text[start:start + budget * 3]
@@ -109,12 +135,15 @@ def _symbol_body(text: str, line: int, budget: int) -> str:
     lines = chunk.splitlines(keepends=True)
     head = lines[0]
     indent = len(head) - len(head.lstrip())
-    brace_header = head.rstrip().endswith("{")
+    python_declaration = (Path(path).suffix.lower() in (".py", ".pyi")
+                          and re.match(r"\s*(?:async\s+)?(?:def|class)\b", head) is not None)
+    header_end = _python_header_end(chunk) if python_declaration else 1
+    brace_header = not python_declaration and head.rstrip().endswith("{")
     kept = [head]
     size = len(head)
-    for raw in lines[1:]:
+    for number, raw in enumerate(lines[1:], start=2):
         stripped = raw.strip()
-        if stripped:
+        if stripped and number > header_end:
             level = len(raw) - len(raw.lstrip())
             if level <= indent and not stripped.startswith(("#", "//", "*", "/*", "*/")):
                 # A brace-delimited definition ends at its closing brace,
@@ -1485,7 +1514,7 @@ class McpServer:
                 symbol = str(found["name"])
             else:
                 kind, symbol = "definition", name or f"line {target}"
-            text = _symbol_body(body, target, budget)
+            text = _symbol_body(body, target, budget, path)
             return _text({
                 "symbol": symbol, "kind": kind, "line": target, "path": path,
                 "text": text, "truncated": text.endswith("…"),
@@ -1499,7 +1528,7 @@ class McpServer:
             )
         row = rows[0]
         body = store.file_text(int(row["file_id"]))
-        text = _symbol_body(body, int(row["line"]), budget)
+        text = _symbol_body(body, int(row["line"]), budget, str(row["path"]))
         payload = {
             "symbol": row["name"],
             "kind": row["kind"],
