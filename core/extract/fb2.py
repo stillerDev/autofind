@@ -8,6 +8,7 @@ moves on, matching the other extractors' contract.
 
 from __future__ import annotations
 
+import os
 import re
 import zipfile
 from pathlib import Path
