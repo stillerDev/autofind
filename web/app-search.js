@@ -515,12 +515,21 @@ async function paintOcrBoxes() {
   const holders = document.querySelectorAll(".ocr-boxes[data-q]");
   if (!holders.length) return;
   for (const holder of holders) {
+    if (!holder.isConnected || holder.dataset.ocrState) continue;
     const imageId = Number(holder.closest("[data-file]")?.dataset.file || 0);
     const query = holder.dataset.q;
     if (!imageId || !query) continue;
+    // Existing cards keep their overlay on append; a pending pass owns its
+    // node, and a completed empty result is also a valid result.
+    holder.dataset.ocrState = "pending";
     try {
       const data = await api(`/api/ocr-boxes?id=${imageId}&q=${encodeURIComponent(query)}&mode=search`);
-      if (!data.boxes?.length || !data.width || !data.height) continue;
+      if (!holder.isConnected) continue;
+      if (!data.boxes?.length || !data.width || !data.height) {
+        holder.innerHTML = "";
+        holder.dataset.ocrState = "ready";
+        continue;
+      }
       holder.innerHTML = data.boxes.map((box) => {
         const left = (box.x / data.width) * 100;
         const top = (box.y / data.height) * 100;
@@ -528,8 +537,11 @@ async function paintOcrBoxes() {
         const height = (box.h / data.height) * 100;
         return `<span class="ocr-box" style="left:${left}%;top:${top}%;width:${width}%;height:${height}%"></span>`;
       }).join("");
+      holder.dataset.ocrState = "ready";
     } catch (error) {
       /* a failed overlay must never break the card */
+    } finally {
+      if (holder.dataset.ocrState !== "ready") delete holder.dataset.ocrState;
     }
   }
 }
