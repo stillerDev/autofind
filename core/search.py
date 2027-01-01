@@ -28,7 +28,7 @@ import struct
 import time
 import zlib
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from heapq import nsmallest
@@ -1040,8 +1040,9 @@ def _listing(
                 )
                 if content_mask is None:
                     if parsed.not_regexes:
-                        allowed_ids = [fid for fid, text in store.iter_file_texts(matched_ids.tolist())
-                                       if text_filter(text, "")]
+                        allowed_ids = list(_verify_path_texts(
+                            store, matched_ids.tolist(), lambda _fid, text: text_filter(text, ""),
+                        ))
                     else:
                         allowed_ids = list(store.iter_matching_file_ids(
                             matched_ids.tolist(), lambda text: text_filter(text, ""),
@@ -1188,8 +1189,9 @@ def _listing(
         if _text_only_verification(parsed):
             text_matches = set(store.iter_matching_file_ids(hit_paths, lambda text: text_filter(text, "")))
         else:
-            text_matches = {fid for fid, text in store.iter_file_texts(hit_paths)
-                            if text_filter(text, hit_paths[fid])}
+            text_matches = set(_verify_path_texts(
+                store, hit_paths, lambda fid, text: text_filter(text, hit_paths[fid]),
+            ))
         hits = [hit for hit in hits if hit.file_id in text_matches]
         kinds = [hit.kind for hit in hits]
     image_hits = [hit for hit in hits if hit.is_image]
@@ -1292,6 +1294,17 @@ def _contains_lower_literal(text: str, needles: Sequence[str]) -> bool:
     return False
 
 
+def _verify_path_texts(
+    store: Store, ids: Iterable[int], predicate: Callable[[int, str], bool],
+) -> Iterator[int]:
+    """Keep exact per-file verification without retaining two joined texts."""
+    for fid, text in store.iter_file_texts(ids):
+        accepted = predicate(fid, text)
+        del text
+        if accepted:
+            yield fid
+
+
 def _text_filter(parsed: ParsedQuery):
     """Compile explicit text constraints, then verify every admitted file.
 
@@ -1321,6 +1334,14 @@ def _text_filter(parsed: ParsedQuery):
             return not _contains_lower_literal(text, negative)
 
         return literal_matches
+    if regexes and not (negative or negative_phrases or contents or phrases):
+        # Regexes intentionally inspect original case and code points. A
+        # complete lowercase copy (possibly four bytes per character) has no
+        # bearing on a regex-only verdict.
+        def regex_matches(text: str, path: str) -> bool:
+            return not any(pattern.search(text) for pattern in regexes)
+
+        return regex_matches
 
     def matches(text: str, path: str) -> bool:
         lowered = text.lower()
@@ -1795,8 +1816,9 @@ def _rank(
         if _text_only_verification(parsed):
             allowed_ids.update(store.iter_matching_file_ids(verify_ids, lambda text: text_filter(text, "")))
         else:
-            allowed_ids.update(fid for fid, text in store.iter_file_texts(verify_ids)
-                               if text_filter(text, file_rows[fid]["path"]))
+            allowed_ids.update(_verify_path_texts(
+                store, verify_ids, lambda fid, text: text_filter(text, file_rows[fid]["path"]),
+            ))
     if plan is not None and not plan.fresh(store):
         return retry_legacy()
     kind_facets: dict[str, int] = {}
