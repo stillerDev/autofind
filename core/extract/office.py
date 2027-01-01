@@ -493,6 +493,10 @@ def extract_opendocument(path: str | Path) -> str:
 _RTF_SKIP = re.compile(r"\{\\\*.*?\}", re.S)
 _RTF_CONTROL = re.compile(r"\\[a-zA-Z]+-?\d* ?")
 _RTF_HEX = re.compile(r"\\'([0-9a-fA-F]{2})")
+# No following pattern to backtrack into: possessive repetition avoids
+# retaining a regex stack entry per byte on a long one-line escape run.
+_RTF_HEX_RUN = re.compile(r"(?:\\'[0-9a-fA-F]{2})++")
+_RTF_MULTIBYTE_CODEPAGES = frozenset({932, 936, 949, 950, 1361, 65001})
 
 
 _RTF_SUB_MIN_CHARS = 2 * 1024 * 1024
@@ -510,7 +514,7 @@ def _rtf_sub(pattern: re.Pattern[str], replacement: str | Callable[[re.Match[str
     A long single-line document also keeps its original whole-stream path.
     """
     if (len(text) < _RTF_SUB_MIN_CHARS
-            or pattern not in (_RTF_HEX, _RTF_CONTROL, _RTF_SPACE)):
+            or pattern not in (_RTF_HEX, _RTF_HEX_RUN, _RTF_CONTROL, _RTF_SPACE)):
         return pattern.sub(replacement, text)
     chunks: list[str] = []
     start = 0
@@ -543,9 +547,23 @@ def extract_rtf(path: str | Path) -> str:
             pass
     codec = f"cp{codepage}"
     raw = _rtf_sub(_RTF_SKIP, " ", raw)
-    raw = _rtf_sub(
-        _RTF_HEX, lambda m: bytes([int(m.group(1), 16)]).decode(codec, errors="replace"), raw
-    )
+    if codepage in _RTF_MULTIBYTE_CODEPAGES:
+        def decode_run(match: re.Match[str]) -> str:
+            # Adjacent escaped bytes may form one character in the declared
+            # codepage. Decode them together, not as isolated bytes.
+            data = bytes.fromhex(match.group().replace("\\'", ""))
+            try:
+                return data.decode(codec)
+            except UnicodeDecodeError:
+                # A malformed sequence keeps the historical byte-by-byte
+                # replacement rather than losing the rest of the document.
+                return "".join(bytes([byte]).decode(codec, errors="replace") for byte in data)
+
+        raw = _rtf_sub(_RTF_HEX_RUN, decode_run, raw)
+    else:
+        raw = _rtf_sub(
+            _RTF_HEX, lambda m: bytes([int(m.group(1), 16)]).decode(codec, errors="replace"), raw
+        )
     raw = _rtf_sub(_RTF_CONTROL, " ", raw)
     raw = raw.replace("\\{", "{").replace("\\}", "}").replace("\\\\", "\\")
     raw = raw.replace("{", " ").replace("}", " ")
