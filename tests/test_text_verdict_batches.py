@@ -62,3 +62,43 @@ def test_broad_text_verdicts_share_canonical_copy_rows_and_preserve_fallback(tmp
             with patch.object(reader, "iter_matching_file_ids", side_effect=AssertionError("path predicate")):
                 page = search.search_page(reader, e, '"invoice project" mode:exhaustive', fuzzy_fast=False)
                 assert page.total == 2400
+
+
+
+def test_positive_text_verdict_skips_missing_reference_without_excluding_blank_matches(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOFIND_RAM_FILTER", "0")
+    e = HashingEmbedder()
+    db = tmp_path / "positive.db"
+    with Store(db, e.name, e.dim, ram_bm25=False) as w:
+        ids = []
+        for i in range(600):
+            fid = w.upsert_file(str(tmp_path / f"name-{i}.txt"), 100, i, str(i), "text")
+            ids.append(fid)
+            if i % 6 == 0:
+                w.replace_chunks(fid, "invoice payment")
+            elif i % 6 == 1:
+                w.replace_chunks(fid, "report only")
+            elif i % 6 == 2:
+                # A legacy dangling reference has canonical blank text.
+                w.conn.execute("UPDATE file_rows SET text_hash=? WHERE id=?", (b"missing", fid))
+        w.commit()
+    with Store(db, e.name, e.dim, readonly=True, ram_bm25=False) as r:
+        queries = (lambda text: "invoice" in text.lower(), lambda text: "invoice" not in text.lower())
+        for i, predicate in enumerate(queries):
+            expected = {fid for fid, text in r.iter_file_texts(ids) if predicate(text)}
+            trace = []
+            r.conn.set_trace_callback(trace.append)
+            try:
+                actual = set(r.iter_matching_file_ids(ids, predicate))
+            finally:
+                r.conn.set_trace_callback(None)
+            assert actual == expected
+            statements = [sql for sql in trace if "SELECT f.id AS file_id" in sql]
+            assert statements
+            if i == 0:
+                assert all("JOIN file_texts" in sql and "LEFT JOIN file_texts" not in sql
+                           and "f.text_hash IS NOT NULL" in sql for sql in statements)
+                assert actual == set(ids[::6])
+            else:
+                assert all("LEFT JOIN file_texts" in sql for sql in statements)
+                assert set(ids[2::6]) <= actual

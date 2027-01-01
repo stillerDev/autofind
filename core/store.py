@@ -1995,12 +1995,17 @@ class Store:
         reuse_verdicts = self.conn.execute(
             "SELECT 1 FROM file_texts LIMIT 1 OFFSET ?", (len(wanted) - 1,),
         ).fetchone() is None
+        # If the canonical empty document cannot satisfy this predicate, an
+        # absent text reference cannot contribute. Keep the same snapshot join
+        # and validation for present text, but avoid transferring null rows.
+        join = "LEFT JOIN" if empty_matches else "JOIN"
+        restriction = "" if empty_matches else " AND f.text_hash IS NOT NULL"
         for start in range(0, len(wanted), batch_size):
             batch = wanted[start:start + batch_size]
             rows = self.conn.execute(
                 "SELECT f.id AS file_id, t.hash, t.raw_len, t.block_size, t.offsets, t.data "
-                "FROM files f LEFT JOIN file_texts t ON t.hash = f.text_hash "
-                f"WHERE f.id IN ({','.join('?' * len(batch))})", batch,
+                f"FROM files f {join} file_texts t ON t.hash = f.text_hash "
+                f"WHERE f.id IN ({','.join('?' * len(batch))})" + restriction, batch,
             )
             verdicts: dict[str, bool] = {}
             for row in rows:
