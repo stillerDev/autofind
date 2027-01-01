@@ -33,6 +33,7 @@ S_C = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}c"
 TEXT_P = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}p"
 TEXT_H = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}h"
 TEXT_SPAN = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}span"
+TEXT_A = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}a"
 
 MAX_SHEET_ROWS = 20_000
 MAX_SLIDES = 500
@@ -391,6 +392,11 @@ def extract_opendocument(path: str | Path) -> str:
                         if batch_lines and len(lines) >= _TEXT_BATCH_RUNS:
                             batches.append("\n".join(lines))
                             lines.clear()
+                elif node.tag in (TEXT_SPAN, TEXT_A):
+                    # These inline runs belong to the enclosing paragraph or
+                    # heading, including their following plain-text tail.
+                    # Clearing them now would erase both before itertext().
+                    continue
                 node.clear()  # paragraphs and headings are what we keep
         except _DEATHS:
             pass  # truncated content: the paragraphs read so far stand

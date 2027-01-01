@@ -120,6 +120,7 @@ class BatchedOfficeTextTests(unittest.TestCase):
                          mock.patch.object(office, "_TEXT_BATCH_RUNS", 2):
                         self.assertEqual(office.extract_opendocument(path), expected)
             self.assertTrue(expected.startswith("first\ntwo & three\nnext\n中\ntail"))
+            self.assertTrue(expected.endswith("beforenestedafter"))
             self.assertNotIn("incomplete", expected)
 
 

@@ -156,6 +156,20 @@ class ExtractorTests(unittest.TestCase):
             text = extract_text(path, "odt")
             self.assertEqual(text.splitlines(), ["Первый абзац", "Второй абзац"])
 
+    def test_odt_preserves_styled_text_links_and_following_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "styled.odt"
+            make_odt(path, [
+                'before <text:span text:style-name="Bold">important <text:span>nested</text:span></text:span> after',
+                '<text:a>linked words</text:a> and plain tail',
+                'ordinary paragraph',
+            ])
+            self.assertEqual(extract_text(path, "odt").splitlines(), [
+                "before important nested after",
+                "linked words and plain tail",
+                "ordinary paragraph",
+            ])
+
     def test_rtf_strips_control_words(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "note.rtf"
