@@ -119,3 +119,49 @@ def test_cross_batch_files_are_not_rehydrated_after_first_rank(store_and_ids, mo
     skipped = set(expected_order[:10])
     filtered = {cid: row for cid, row in expected.items() if row["file_id"] not in skipped}
     assert store.chunk_rows(ids, first_per_file=True, skip_file_ids=skipped) == filtered
+
+def test_guarded_sql_exclusion_matches_ranked_rows_and_fallback(tmp_path):
+    e = HashingEmbedder()
+    with Store(tmp_path / "exclude.db", e.name, e.dim, ram_bm25=False) as store:
+        files = []
+        for i in range(80):
+            fid = store.upsert_file(str(tmp_path / f"report{i}.txt"), 100, i, str(i), "text")
+            files.append(fid)
+            store.replace_chunks(fid, [f"invoice project {i} part {j}" for j in range(5)], None)
+        store.commit()
+        ids = [row[0] for row in store.conn.execute("SELECT id FROM chunks")]
+        random.Random(127).shuffle(ids)
+        ids = [ids[4], *ids, ids[4], 999999]
+        excluded = set(files[:64]) | {-(1 << 64), 1 << 64}
+        expected = {
+            cid: row for cid, row in expected_rows(store, ids, True).items()
+            if row["file_id"] not in excluded
+        }
+        original = store.conn
+        statements = []
+
+        class SpyConnection:
+            def execute(self, sql, args=()):
+                statements.append(sql)
+                return original.execute(sql, args)
+
+        with patch.object(store, "conn", SpyConnection()):
+            assert store.chunk_rows(ids, first_per_file=True, skip_file_ids=excluded) == expected
+        assert any("NOT IN (SELECT value FROM json_each(?))" in sql for sql in statements)
+
+        class NoJSON:
+            def execute(self, sql, args=()):
+                if "json_each" in sql:
+                    raise sqlite3.OperationalError("no such table: json_each")
+                return original.execute(sql, args)
+
+        with patch.object(store, "conn", NoJSON()):
+            assert store.chunk_rows(ids, first_per_file=True, skip_file_ids=excluded) == expected
+
+        # A large seen set relative to this batch may be entirely disjoint.
+        # It keeps the old SQL path and the exact Python exclusion.
+        statements.clear()
+        excluded = set(range(10000, 11000))
+        with patch.object(store, "conn", SpyConnection()):
+            assert store.chunk_rows(ids, first_per_file=True, skip_file_ids=excluded) == expected_rows(store, ids, True)
+        assert not any("NOT IN (SELECT value FROM json_each(?))" in sql for sql in statements)

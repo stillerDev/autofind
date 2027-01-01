@@ -4079,14 +4079,30 @@ class Store:
             # SQLite's documented bare-column MIN rule selects c.id from
             # the unique minimum rank of each file.
             try:
+                params: tuple[str, ...] = (json.dumps([int(chunk_id) for chunk_id in ids], separators=(",", ":")),)
+                excluded = ""
+                # A relatively small previously represented file set is
+                # typical of repeated chunks from a few long documents.
+                # Filter it before the GROUP BY and metadata join, rather
+                # than transferring rows just to discard them. Unique-file
+                # corpora (one new file per chunk) keep the old SQL path.
+                if skip_file_ids and 64 <= len(skip_file_ids) < min(len(ids), 8192):
+                    skipped = [
+                        fid for fid in skip_file_ids
+                        if type(fid) is int and -(1 << 63) <= fid < (1 << 63)
+                    ]
+                    if skipped:
+                        excluded = "WHERE c.file_id NOT IN (SELECT value FROM json_each(?)) "
+                        params += (json.dumps(skipped, separators=(",", ":")),)
                 rows = self.conn.execute(
                     "WITH chosen AS ("
                     "SELECT c.id, min(CAST(j.key AS INTEGER)) AS rank "
                     "FROM json_each(?) j JOIN chunks c ON c.id=j.value "
-                    "GROUP BY c.file_id) "
+                    + excluded
+                    + "GROUP BY c.file_id) "
                     "SELECT c.id,c.ord,c.start,c.len,f.id AS file_id,f.path,f.kind,f.size,f.mtime,f.text_hash "
                     "FROM chosen JOIN chunks c ON c.id=chosen.id JOIN files f ON f.id=c.file_id",
-                    (json.dumps([int(chunk_id) for chunk_id in ids], separators=(",", ":")),),
+                    params,
                 ).fetchall()
             except sqlite3.OperationalError:
                 rows = None
