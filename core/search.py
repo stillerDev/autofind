@@ -201,7 +201,7 @@ class SearchPage:
 
 
 class _ListingHits(list[Hit]):
-    """Filter-only hits with grouping anchors, visible range and exact total."""
+    """Page prefix with grouping anchors, visible range and exact total."""
 
     def __init__(self, hits=(), matched_total: int | None = None, skipped: int = 0):
         super().__init__(hits)
@@ -1657,13 +1657,59 @@ def _rank(
         ranked, allowed_ids, channel_weights, k
     )
 
-    pinned = store.pinned_ids(fused.keys()) if len(fused) <= 4096 else store.pinned_ids()
+    matched_total = len(fused)
+    keep = listing_keep
+    bounded_page = (
+        keep is not None and keep >= 0 and matched_total > max(4096, keep * 8)
+        and listing_skip is not None and listing_skip[1] >= 0
+        and keep >= listing_skip[0] + listing_skip[1]
+        and deferred_snippets is not None and plan is None and not parsed.content_text
+    )
+    selected = fused
+    if bounded_page and keep is not None and order != "best":
+        # Explicit non-relevance order depends only on canonical metadata.
+        # Rank the entire set logically, but score/hydrate just the fixed
+        # grouping anchors and enough raw rows for the requested page.
+        # Keep these keys identical to search_ranking.order_key for Hit.
+        def metadata_key(fid: int):
+            row = file_rows[fid]
+            path = row["path"]
+            if order == "name":
+                return basename(path).lower(), path
+            if order == "largest":
+                return -int(row["size"]), path
+            mtime = float(row["mtime"])
+            return (-mtime if order == "newest" else mtime), path
+
+        selected = {fid: fused[fid] for fid in nsmallest(keep, fused, key=metadata_key)}
+
+    pinned = store.pinned_ids(selected.keys()) if len(selected) <= 4096 else store.pinned_ids()
     now = time.time()
-    usage = usage if usage is not None else (store.usage_for(fused) if load_usage else {})
+    usage = usage if usage is not None else (store.usage_for(selected) if load_usage else {})
     hits: list[Hit] = []
     snippet_terms = _snippet_terms(bm25_text or parsed.text)
     prepared_name = prepare_name_bonus(fuzzy_text)
-    for file_id, score in fused.items():
+    prepared_scores: dict[int, float] = {}
+    if bounded_page and keep is not None and order == "best":
+        # Relevance uses every candidate including its personal bonuses.
+        # Keep the exact rounded score and stable path tie order while
+        # avoiding Hit/snippet construction for invisible tail candidates.
+        def scored_candidates():
+            for fid, contribution in fused.items():
+                row = file_rows[fid]
+                path = row["path"]
+                yield fid, round(finalize_score(
+                    contribution / max_rrf, basename(path), path, float(row["mtime"]),
+                    now, usage.get(fid, (0, 0.0)), fuzzy_text,
+                    pinned=fid in pinned, prepared_name=prepared_name,
+                ), 6)
+
+        prepared_scores = dict(nsmallest(
+            keep, scored_candidates(), key=lambda item: (-item[1], file_rows[item[0]]["path"]),
+        ))
+        selected = {fid: fused[fid] for fid in prepared_scores}
+
+    for file_id, score in selected.items():
         row = file_rows[file_id]
         chunk = chunk_rows.get(file_id)
         symbol = symbol_best.get(file_id)
@@ -1680,16 +1726,18 @@ def _rank(
         mtime = float(row["mtime"])
         used = usage.get(file_id, (0, 0.0))
         is_pinned = file_id in pinned
-        base = score / max_rrf
+        final_score = prepared_scores.get(file_id)
+        if final_score is None:
+            final_score = round(finalize_score(
+                score / max_rrf, name, path, mtime, now, used, fuzzy_text,
+                pinned=is_pinned, prepared_name=prepared_name,
+            ), 6)
         hits.append(
             Hit(
                 file_id=file_id,
                 path=path,
                 kind=row["kind"],
-                score=round(finalize_score(
-                    base, name, path, mtime, now, used, fuzzy_text,
-                    pinned=is_pinned, prepared_name=prepared_name,
-                ), 6),
+                score=final_score,
                 snippet=snippet,
                 name=name,
                 ord=int(chunk["ord"]) if chunk is not None else 0,
@@ -1714,6 +1762,8 @@ def _rank(
         _fill_image_meta(store, images)
 
     hits.sort(key=_order_key(order))
+    if bounded_page:
+        return _ListingHits(hits, matched_total), kind_facets
     return (_BoundedRankHits(hits) if plan is not None else hits), kind_facets
 
 
