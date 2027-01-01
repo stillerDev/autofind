@@ -80,3 +80,37 @@ def test_bounded_ranked_pages_match_unbounded_grouped_deep_and_personal_order(tm
             assert search.search_page(
                 store, e, "report mode:exhaustive", sort="best", usage=custom, fuzzy_fast=False,
             ) == expected
+
+
+def test_bounded_content_pages_preserve_matches_and_numeric_supplement(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOFIND_QUERY_PLAN", "0")
+    monkeypatch.setenv("AUTOFIND_CONTENT_RECALL", "1")
+    e = HashingEmbedder()
+    with Store(tmp_path / "content.db", e.name, e.dim, ram_bm25=False) as store:
+        for i in range(4600):
+            fid = store.upsert_file(str(tmp_path / f"report-{i}.txt"), 50 + i % 17, 100000 + i, str(i), "text")
+            store.replace_chunks(fid, ["invoice project report"])
+        store.commit()
+        original = search._rank
+        def unbounded(*args, **kwargs):
+            kwargs["listing_keep"] = None
+            return original(*args, **kwargs)
+
+        with patch.object(search.time, "time", return_value=1800000000.0):
+            for sort, group, offset, numeric in (
+                ("name", True, 0, False), ("best", True, 0, False),
+                ("newest", False, 120, False), ("name", False, 120, True),
+            ):
+                query = "content:invoice mode:exhaustive" + (" size:>40b" if numeric else "")
+                kwargs = {"sort": sort, "group": group, "offset": offset, "limit": 20, "fuzzy_fast": False}
+                with patch.object(search, "_rank", side_effect=unbounded):
+                    expected = search.search_page(store, e, query, **kwargs)
+                with patch.object(search, "finalize_score", wraps=search.finalize_score) as score:
+                    actual = search.search_page(store, e, query, **kwargs)
+                assert actual == expected
+                assert actual.total == 4600
+                assert all(hit.snippet for hit in actual.hits)
+                if numeric or sort == "best":
+                    assert score.call_count == 4600
+                else:
+                    assert score.call_count <= (search.GROUP_WINDOW if group else 0) + offset + 20

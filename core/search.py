@@ -1909,7 +1909,10 @@ def _rank(
         keep is not None and keep >= 0 and matched_total > max(4096, keep * 8)
         and listing_skip is not None and listing_skip[1] >= 0
         and keep >= listing_skip[0] + listing_skip[1]
-        and deferred_snippets is not None and plan is None and not parsed.content_text
+        and deferred_snippets is not None and plan is None
+        # Numeric content scopes may add exact supplemental hits after ranking.
+        # Unscoped content has already passed the same full-document predicate.
+        and (not parsed.content_text or (order != "best" and not (parsed.size or parsed.modified)))
     )
     selected = fused
     if bounded_page and keep is not None and order != "best":
