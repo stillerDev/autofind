@@ -305,8 +305,17 @@ function paintCustomChips() {
 function setDups(open) {
   const drawer = $("dups-drawer");
   const wasOpen = drawer.classList.contains("open");
+  const restore = !open && drawer.contains?.(document.activeElement);
+  if (open && !wasOpen) drawer._returnFocus = document.activeElement;
+  drawer.inert = !open;
   drawer.classList.toggle("open", Boolean(open));
   drawer.setAttribute("aria-hidden", String(!open));
+  if (open && !wasOpen) $("dups-close")?.focus?.();
+  if (!open) {
+    const previous = drawer._returnFocus;
+    drawer._returnFocus = null;
+    if (restore && previous?.isConnected) previous.focus();
+  }
   $("scrim").classList.toggle("show", Boolean(open) && !$("panel").classList.contains("open"));
   updateActionButtons();
   if (!open) {

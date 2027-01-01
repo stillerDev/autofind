@@ -643,8 +643,18 @@ const DRAWER_TITLES = {
 
 function setPanel(open, tab) {
   const drawer = $("panel");
+  const wasOpen = drawer.classList.contains("open");
+  const restore = !open && drawer.contains?.(document.activeElement);
+  if (open && !wasOpen) drawer._returnFocus = document.activeElement;
+  drawer.inert = !open;
   drawer.classList.toggle("open", Boolean(open));
   drawer.setAttribute("aria-hidden", String(!open));
+  if (open && !wasOpen) $("panel-close")?.focus?.();
+  if (!open) {
+    const previous = drawer._returnFocus;
+    drawer._returnFocus = null;
+    if (restore && previous?.isConnected) previous.focus();
+  }
   $("scrim").classList.toggle("show", Boolean(open) && !$("dups-drawer").classList.contains("open"));
   $("panel-btn").classList.toggle("on", Boolean(open));
   if (open && tab) setDrawerTab(tab);
