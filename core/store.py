@@ -1957,7 +1957,14 @@ class Store:
         text row have the same verdict; retain only a boolean, never a blob.
         """
         if len(ids) < 512 or not self.readonly or self.sealed:
-            yield from (fid for fid, text in self.iter_file_texts(ids) if predicate(text))
+            for fid, text in self.iter_file_texts(ids):
+                accepted = predicate(text)
+                # Drop the full decoded document before requesting the next
+                # one; the generator-expression loop otherwise keeps its text
+                # local alive during the next decompression.
+                del text
+                if accepted:
+                    yield fid
             return
         wanted = list(ids)
         admit_blocks = os.environ.get("AUTOFIND_SCAN_LOCAL_BLOCK_CACHE", "0") != "1"

@@ -33,7 +33,9 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from heapq import nsmallest
 from itertools import chain
+from sys import implementation
 from typing import Any, cast
+from unicodedata import unidata_version
 
 from . import cjk, nameindex, search_plan
 from .cjk import cjk_query_phrase
@@ -1208,6 +1210,88 @@ def _listing(
     return hits, _facets(kinds)
 
 
+_LOWER_LITERAL_MIN_CHARS = 1024 * 1024
+_LOWER_LITERAL_CHECKS = 1024
+
+
+def _ascii_case_positions(text: str, char: str) -> Iterator[int]:
+    """Merge two C-level literal searches without making a lowered document."""
+    upper = char.upper()
+    first = text.find(char)
+    second = text.find(upper) if upper != char else -1
+    while first >= 0 or second >= 0:
+        if second < 0 or (first >= 0 and first < second):
+            yield first
+            first = text.find(char, first + 1)
+        else:
+            yield second
+            second = text.find(upper, second + 1)
+
+
+def _contains_lower_literal(text: str, needles: Sequence[str]) -> bool:
+    """Exact rare-character nomination with bounded short-slice verification."""
+    if not needles:
+        return False
+    if "" in needles:
+        return True
+
+    def canonical() -> bool:
+        lowered = text.lower()
+        return any(needle in lowered for needle in needles)
+
+    if (type(text) is not str or len(text) < _LOWER_LITERAL_MIN_CHARS
+            or len(needles) > 8 or max(map(len, needles)) > 256):
+        return canonical()
+    ascii_source = text.isascii()
+    if not ascii_source and (implementation.name != "cpython" or unidata_version != "15.1.0"):
+        return canonical()
+    active = [needle for needle in needles if not ascii_source or needle.isascii()]
+    if not active:
+        return False
+    prefix = text[:8192]
+    if "\u03a3" in prefix:
+        return canonical()
+    sample = prefix.lower()
+    # With no contextual sigma in the prefix, its lowercase is exactly a
+    # prefix of the full lowercase, including any code-point expansions.
+    if any(needle in sample for needle in active):
+        return True
+    counts = Counter(sample)
+    anchors = [min(dict.fromkeys(needle), key=lambda value: counts[value]) for needle in active]
+    # Avoid spending the verification budget on a predictably dense scan.
+    # This heuristic affects only cost; canonical fallback remains exact.
+    if any(counts[char] * len(text) > _LOWER_LITERAL_CHECKS * len(prefix) for char in anchors):
+        return canonical()
+    if not ascii_source:
+        # Unicode 15.1's 1,432 nonidentity simple lowercase mappings are
+        # all nominated by Python's single-character IGNORECASE matcher.
+        # Dotted capital I expands; capital sigma lowercasing is contextual.
+        # Keep the canonical operation for those cases rather than assume
+        # a source span is 1:1 with its full lowercase.
+        if "\u0130" in text or "\u03a3" in text:
+            return canonical()
+    kelvin = not ascii_source and "k" in anchors and "\u212a" in text
+    remaining = _LOWER_LITERAL_CHECKS
+    for needle, char in zip(active, anchors):
+        offset = needle.index(char)
+        if char.isascii() and not (char == "k" and kelvin):
+            positions = _ascii_case_positions(text, char)
+        else:
+            # This is an escaped single-character superset, not the user's
+            # regex. Verify the complete short slice with exact lower().
+            pattern = re.compile(re.escape(char), re.IGNORECASE)
+            positions = (match.start() for match in pattern.finditer(text))
+        for position in positions:
+            remaining -= 1
+            if remaining < 0:
+                return canonical()  # cap dense/false nominations, no omissions
+            start = position - offset
+            end = start + len(needle)
+            if start >= 0 and end <= len(text) and text[start:end].lower() == needle:
+                return True
+    return False
+
+
 def _text_filter(parsed: ParsedQuery):
     """Compile explicit text constraints, then verify every admitted file.
 
@@ -1229,6 +1313,14 @@ def _text_filter(parsed: ParsedQuery):
                if term.field == "any" and term.phrase and term.text]
     if not (negative or negative_phrases or regexes or contents or phrases):
         return None
+    if negative and not (negative_phrases or regexes or contents or phrases):
+        def literal_matches(text: str, path: str) -> bool:
+            if type(text) is not str or len(text) < _LOWER_LITERAL_MIN_CHARS:
+                lowered = text.lower()
+                return not any(needle in lowered for needle in negative)
+            return not _contains_lower_literal(text, negative)
+
+        return literal_matches
 
     def matches(text: str, path: str) -> bool:
         lowered = text.lower()
