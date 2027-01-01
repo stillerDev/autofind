@@ -1310,6 +1310,7 @@ def _rank(
     deferred_snippets: dict[int, int] | None = None,
     _disable_bounded_plan: bool = False,
     load_usage: bool = False,
+    deferred_image_ids: set[int] | None = None,
 ) -> tuple[list[Hit], dict[str, int]]:
     """Rank every matching file. Callers slice; `search_page` needs the total."""
     parsed = parsed or (query if isinstance(query, ParsedQuery) else understand(query))
@@ -1400,6 +1401,7 @@ def _rank(
             usage=usage, doc_dates=doc_dates, fuzzy_fast=fuzzy_fast,
             listing_keep=listing_keep, listing_skip=listing_skip, deferred_snippets=deferred_snippets,
             _disable_bounded_plan=True, load_usage=load_usage,
+            deferred_image_ids=deferred_image_ids,
         )
 
     def _lexical_channel():
@@ -1702,13 +1704,14 @@ def _rank(
         )
 
     images = [hit for hit in hits if hit.is_image]
-    if images:
+    if deferred_image_ids is not None and len(images) > GROUP_WINDOW:
+        # Page ranking never uses dimensions, dHash or snippets as sort keys.
+        # Hydrate the grouping window and visible page after sorting instead.
+        deferred_image_ids.update(hit.file_id for hit in images)
+    elif images:
         if deferred_snippets:
             _fill_snippets(store, images, deferred_snippets, snippet_terms)
-        image_meta = store.image_meta(hit.file_id for hit in images)
-        for hit in images:
-            if hit.file_id in image_meta:
-                hit.width, hit.height, hit.phash = image_meta[hit.file_id]
+        _fill_image_meta(store, images)
 
     hits.sort(key=_order_key(order))
     return (_BoundedRankHits(hits) if plan is not None else hits), kind_facets
@@ -1756,6 +1759,24 @@ def hybrid_search(
 # (the vector pack and name index key themselves on the file stamps), and the
 # expensive sub-results — the vector matrix, the name index, the BM25
 # postings — are already shared caches at the store layer.
+def _fill_image_meta(store: Store, hits: Sequence[Hit]) -> None:
+    meta = store.image_meta(hit.file_id for hit in hits)
+    for hit in hits:
+        if hit.file_id in meta:
+            hit.width, hit.height, hit.phash = meta[hit.file_id]
+
+
+def _fill_pending_images(
+    store: Store, hits: Sequence[Hit], pending: set[int],
+    snippets: dict[int, int], terms: Sequence[str],
+) -> None:
+    selected = [hit for hit in hits if hit.file_id in pending]
+    if selected:
+        _fill_snippets(store, selected, snippets, terms)
+        _fill_image_meta(store, selected)
+        pending.difference_update(hit.file_id for hit in selected)
+
+
 def _fill_snippets(store, hits: Sequence[Hit], pending: dict[int, int], terms: Sequence[str]) -> None:
     selected = [(hit, pending.pop(hit.file_id)) for hit in hits if hit.file_id in pending]
     if not selected:
@@ -1972,10 +1993,12 @@ def search_page(
     )
     resolved = _resolve_sort(sort, parsed, listing=listing)
     deferred_snippets: dict[int, int] = {}
+    deferred_image_ids: set[int] = set()
     hits, facets = _rank(
         store, embedder, parsed, sort=resolved, parsed=parsed, usage=usage,
         doc_dates=doc_dates, fuzzy_fast=fuzzy_fast, load_usage=load_usage,
         deferred_snippets=deferred_snippets,
+        deferred_image_ids=deferred_image_ids,
         listing_keep=(
             # A fixed grouped prefix can collapse completely to one hit;
             # keep enough raw tail for every requested grouped page.
@@ -1994,6 +2017,9 @@ def search_page(
     if group and hits:
         window = len(hits) if bounded_universe else _grouping_window(offset, limit, total)
         prefix, tail = hits[:window], hits[window:]
+        if deferred_image_ids:
+            text = " ".join(part for part in (parsed.text, parsed.content_text) if part)
+            _fill_pending_images(store, prefix, deferred_image_ids, deferred_snippets, _snippet_terms(text))
         # Copies can only collapse when their names also match. Avoid a DB
         # lookup for the common case where every visible result has a unique
         # name; when names repeat, hash just those candidates.
@@ -2020,6 +2046,9 @@ def search_page(
         total -= collapsed
 
     visible = hits[page_offset:page_offset + limit]
+    if deferred_image_ids:
+        text = " ".join(part for part in (parsed.text, parsed.content_text) if part)
+        _fill_pending_images(store, visible, deferred_image_ids, deferred_snippets, _snippet_terms(text))
     if deferred_snippets:
         text = " ".join(part for part in (parsed.text, parsed.content_text) if part)
         _fill_snippets(store, visible, deferred_snippets, _snippet_terms(text))
