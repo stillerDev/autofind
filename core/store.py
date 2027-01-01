@@ -1797,12 +1797,27 @@ class Store:
         ids = [int(fid) for fid in file_ids]
         if not ids:
             return {}
-        marks = ",".join("?" * len(ids))
-        rows = self.conn.execute(
-            f"SELECT id, doc_date FROM files WHERE id IN ({marks}) AND doc_date IS NOT NULL",
-            ids,
-        ).fetchall()
-        return {int(row["id"]): str(row["doc_date"]) for row in rows}
+        try:
+            variable_limit = self.conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+        except (AttributeError, sqlite3.Error):
+            variable_limit = 999
+        out: dict[int, str] = {}
+        # The previous one-shot IN exceeded SQLite's variable budget on a
+        # broad enough valid candidate pool. Keep the single statement when
+        # it fits, otherwise use exact bounded canonical lookups.
+        batch_size = max(1, variable_limit)
+        if len(ids) > batch_size:
+            ids = sorted(set(ids))
+        for start in range(0, len(ids), batch_size):
+            batch = ids[start:start + batch_size]
+            marks = ",".join("?" * len(batch))
+            cursor = self.conn.cursor()
+            cursor.row_factory = None
+            out.update((int(fid), str(value)) for fid, value in cursor.execute(
+                f"SELECT id, doc_date FROM files WHERE id IN ({marks}) AND doc_date IS NOT NULL",
+                batch,
+            ))
+        return out
 
     def pending_doc_date_rows(self, limit: int = 3000, after_id: int = 0):
         """Only rows whose content/year has not been successfully examined."""
@@ -4269,7 +4284,8 @@ class Store:
                 index[key] = int(row["id"])
         return {path: index[key] for path, key in wanted.items() if key in index}
 
-    def file_rows_by_ids(self, ids: Iterable[int], *, include_name: bool = True) -> list[sqlite3.Row]:
+    def file_rows_by_ids(self, ids: Iterable[int], *, include_name: bool = True,
+                         include_doc_date: bool = False) -> list[sqlite3.Row]:
         ids = list(ids)
         if not ids:
             return []
@@ -4277,6 +4293,8 @@ class Store:
         # Ranked search derives the basename from the canonical path and
         # never needs a second name string in its retained metadata rows.
         fields = "id, path, name, kind, size, mtime" if include_name else "id, path, kind, size, mtime"
+        if include_doc_date:
+            fields += ", doc_date"
         return self.conn.execute(
             f"SELECT {fields} FROM files WHERE id IN ({placeholders})",
             ids,

@@ -1753,23 +1753,26 @@ def _rank(
             if fid in missing:
                 file_rows[fid] = plan_row
                 missing.remove(fid)
+    # Document-date mode uses the same canonical metadata read for candidates
+    # without chunk metadata. Only rows already supplied by other channels
+    # need a separate exact date lookup.
+    date_needed = doc_dates and parsed.modified is not None and parsed.modified.low is not None
+    doc_date_by_id: dict[int, str] = store.doc_dates(file_rows) if date_needed else {}
     missing_ids = list(missing)
+    date_fields = {"include_doc_date": True} if date_needed else {}
     for start in range(0, len(missing_ids), 2000):
-        for file_row in store.file_rows_by_ids(missing_ids[start:start + 2000], include_name=False):
+        for file_row in store.file_rows_by_ids(missing_ids[start:start + 2000], include_name=False,
+                                               **date_fields):
             # Keep the canonical SQLite row instead of copying its fields
             # into another per-hit dict. No name-index snapshot substitutes
             # for the current database metadata.
             file_rows[int(file_row["id"])] = file_row
 
-    # Document-date mode: `since` also matches the date the document claims
-    # for itself, so a receipt screenshotted yesterday still surfaces when it
-    # is dated last March — mtime alone would have hidden it. One small query
-    # over the candidate pool, not over the whole index.
-    doc_date_by_id: dict[int, str] = {}
+    # `since` also matches the date the document claims for itself, so a
+    # receipt screenshotted yesterday still surfaces when dated last March.
     since_iso = None
-    if doc_dates and parsed.modified is not None and parsed.modified.low is not None:
+    if date_needed and parsed.modified is not None and parsed.modified.low is not None:
         since_iso = time.strftime("%Y-%m-%d", time.localtime(parsed.modified.low))
-        doc_date_by_id = store.doc_dates(file_rows)
 
     def allowed(file_id: int) -> bool:
         row = file_rows.get(file_id)
@@ -1778,7 +1781,13 @@ def _rank(
         mtime = float(row["mtime"])
         if since is not None and mtime < since:
             return False
-        skip_modified = bool(since_iso and doc_date_by_id.get(file_id, "") >= since_iso)
+        skip_modified = False
+        if since_iso:
+            if file_id in missing:
+                value = row["doc_date"]
+                skip_modified = value is not None and str(value) >= since_iso
+            else:
+                skip_modified = doc_date_by_id.get(file_id, "") >= since_iso
         if (
             parsed.modified is not None
             and not skip_modified

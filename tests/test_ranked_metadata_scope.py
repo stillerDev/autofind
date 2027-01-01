@@ -95,3 +95,38 @@ def test_plain_ranked_candidates_keep_canonical_row_presence_and_filter_fallback
         assert [hit.file_id for hit in search.hybrid_search(
             store, e, custom, fuzzy_fast=False,
         )] == [second]
+
+
+
+def test_docdate_hydration_uses_canonical_name_metadata_and_chunk_fallback(tmp_path):
+    from core.query import Range, understand
+
+    e = HashingEmbedder()
+    db = tmp_path / "dates.db"
+    with Store(db, e.name, e.dim, ram_bm25=False) as w:
+        name_only = w.upsert_file(str(tmp_path / "invoice-name.txt"), 100, 1, "name", "text")
+        chunk_only = w.upsert_file(str(tmp_path / "memo.txt"), 100, 1, "chunk", "text")
+        old = w.upsert_file(str(tmp_path / "invoice-old.txt"), 100, 1, "old", "text")
+        recent = w.upsert_file(str(tmp_path / "invoice-recent.txt"), 100, 1800000000, "recent", "text")
+        w.replace_chunks(chunk_only, "invoice payment record")
+        w.set_doc_date(name_only, "2025-01-01")
+        w.set_doc_date(chunk_only, "2025-02-01")
+        w.set_doc_date(old, "2020-01-01")
+        w.commit()
+    with Store(db, e.name, e.dim, readonly=True, ram_bm25=False) as r:
+        parsed = understand("invoice mode:exhaustive")
+        parsed.modified = Range(1700000000, None)
+        seen = []
+        original = r.doc_dates
+        def tracked(ids):
+            seen.extend(ids)
+            return original(ids)
+        with patch.object(r, "doc_dates", side_effect=tracked):
+            page = search.search_page(r, e, parsed, parsed=parsed, doc_dates=True,
+                                      sort="name", limit=20, fuzzy_fast=False, group=False)
+        assert {hit.file_id for hit in page.hits} == {name_only, chunk_only, recent}
+        assert seen == [chunk_only]
+        row = r.file_rows_by_ids([name_only], include_name=False, include_doc_date=True)[0]
+        assert row["doc_date"] == "2025-01-01"
+        assert "doc_date" not in r.file_rows_by_ids([name_only], include_name=False)[0].keys()
+        assert old not in {hit.file_id for hit in page.hits}

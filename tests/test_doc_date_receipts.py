@@ -143,3 +143,22 @@ def test_indexed_doc_date_skips_invalid_first_iso(tmp_path):
     with Store(tmp_path / "index.db", embedder.name, embedder.dim) as store:
         run_index([root], IndexConfig(home=tmp_path / "profile"), store, embedder)
         assert store.get_file(str(path))["doc_date"] == "2025-03-05"
+
+
+def test_doc_dates_respect_low_sqlite_variable_budget(tmp_path):
+    import sqlite3
+
+    with Store(tmp_path / "budget.db", ram_bm25=False) as s:
+        ids = []
+        for i in range(12):
+            fid = s.upsert_file(str(tmp_path / f"receipt-{i}.txt"), 100, i, str(i), "text")
+            ids.append(fid)
+            if i % 2 == 0:
+                s.set_doc_date(fid, f"2025-01-{i+1:02}")
+        expected = s.doc_dates(ids)
+        old_limit = s.conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 3)
+        try:
+            assert s.doc_dates([*reversed(ids), ids[0], ids[2], 999999]) == expected
+            assert s.doc_dates([]) == {}
+        finally:
+            s.conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, old_limit)
