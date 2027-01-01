@@ -38,6 +38,9 @@ TYPE_KINDS = {
     "img": {"image"},
     "doc": {"pdf", "docx", "text"},
     "document": {"pdf", "docx", "text"},
+    # The visual builder/autocomplete use this exact broad category, matching
+    # the existing Documents toolbar. Keep the older singular aliases narrow.
+    "docs": {"text", "code", "pdf", "docx", "pptx", "xlsx", "epub", "odt", "rtf"},
     "text": {"text"},
     "txt": {"text"},
     "code": {"code"},
