@@ -441,7 +441,12 @@ def tokenize(raw: str) -> list[Token]:
                 i += 1
                 value, quoted = "".join(chunk), True
             else:
-                value, quoted = raw[colon + 1:i].strip("()"), False
+                value, quoted = raw[colon + 1:i], False
+                # These predicates match literal names/content/folder strings.
+                # A trailing parenthesis can be part of a filename or path,
+                # not grouping syntax (e.g. report(1) vs report(10)).
+                if key.lower() not in ("name", "content", "path", "in"):
+                    value = value.strip("()")
             if key.lower() == "re":
                 tokens.append(Token("regex", value, negated=negated, span=(token_start, min(i, length))))
             else:
