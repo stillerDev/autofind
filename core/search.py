@@ -1604,7 +1604,12 @@ def _rank(
     # Facets over every candidate that survives the filters — not just the
     # sliced page — so `type:` tabs can show real counts, the way kensaku
     # counts its matched set.
-    allowed_ids = {fid for fid in candidate_ids if allowed(fid)}
+    if type(parsed) is ParsedQuery and since is None and not parsed.has_filters:
+        # A plain query has no row predicate. Keep the canonical metadata
+        # presence check; a stale nomination without a row is still rejected.
+        allowed_ids = {fid for fid in candidate_ids if fid in file_rows}
+    else:
+        allowed_ids = {fid for fid in candidate_ids if allowed(fid)}
     # Tags and collections are a set of file ids the index already knows. The
     # intersection happens here, before the facets, so the tab counts describe
     # the same set the page will show.

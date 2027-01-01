@@ -53,3 +53,45 @@ def test_ranked_metadata_reads_only_admitted_folder_and_keeps_canonical_path_che
         with patch.object(search, "scoped_file_ids", return_value=good | {next(iter(bad))}):
             page = search.search_page(store, e, query, limit=50, group=False, fuzzy_fast=False)
         assert {h.file_id for h in page.hits} == good
+
+
+def test_plain_ranked_candidates_keep_canonical_row_presence_and_filter_fallback(tmp_path):
+    from core.query import ParsedQuery, understand
+
+    e = HashingEmbedder()
+    with Store(tmp_path / "index.db", e.name, e.dim, ram_bm25=False) as store:
+        first = store.upsert_file(str(tmp_path / "report-first.txt"), 10, 100, "a", "text")
+        second = store.upsert_file(str(tmp_path / "report-second.txt"), 20, 200, "b", "text")
+        store.commit()
+        real_lookup = store.file_rows_by_ids
+
+        # Stale name-index nomination without canonical metadata is excluded.
+        def missing_first(ids, **kwargs):
+            return real_lookup([fid for fid in ids if fid != first], **kwargs)
+
+        with patch.object(store, "file_rows_by_ids", side_effect=missing_first):
+            page = search.search_page(store, e, "report", limit=10, group=False, fuzzy_fast=False)
+        assert [hit.file_id for hit in page.hits] == [second]
+        assert page.total == 1 and page.facets == {"text": 1}
+
+        # A plain query needs no per-row metadata predicate, but an explicit
+        # age boundary and filename filters still run the canonical predicate.
+        with patch.object(ParsedQuery, "matches", side_effect=AssertionError("unnecessary predicate")):
+            plain = search.search_page(store, e, "report", limit=10, group=False, fuzzy_fast=False)
+        assert {hit.file_id for hit in plain.hits} == {first, second}
+        assert plain.facets == {"text": 2}
+        recent = search.hybrid_search(store, e, "report", since=150, fuzzy_fast=False)
+        assert [hit.file_id for hit in recent] == [second]
+        filtered = search.search_page(store, e, "report name:first", limit=10, group=False, fuzzy_fast=False)
+        assert [hit.file_id for hit in filtered.hits] == [first]
+
+        # A caller-supplied subclass may override the predicate even when
+        # the standard ParsedQuery has no metadata filters.
+        class CustomQuery(ParsedQuery):
+            def matches(self, path, *args, **kwargs):
+                return path.endswith("second.txt")
+
+        custom = CustomQuery(terms=understand("report").terms)
+        assert [hit.file_id for hit in search.hybrid_search(
+            store, e, custom, fuzzy_fast=False,
+        )] == [second]
