@@ -325,21 +325,30 @@ def _content_text(content: bytes) -> str:
     return text.strip()
 
 
+_OCTAL_ESCAPE = re.compile(rb"[0-7]{1,3}")
+
+
 def _decode_literal(raw: bytes) -> str:
+    # Most PDF literals have no escapes. Decode the same bytes directly, and
+    # copy long ordinary runs in C instead of appending one byte at a time.
+    if b"\\" not in raw:
+        return raw.decode("utf-8", errors="replace")
     result = bytearray()
     index = 0
     while index < len(raw):
-        char = raw[index:index + 1]
-        if char != b"\\":
-            result += char
-            index += 1
-            continue
+        if raw[index] != 92:  # backslash
+            slash = raw.find(b"\\", index + 1)
+            if slash < 0:
+                result.extend(raw[index:])
+                break
+            result.extend(raw[index:slash])
+            index = slash
         nxt = raw[index + 1:index + 2]
         if nxt in ESCAPES:
             result += ESCAPES[nxt]
             index += 2
         elif nxt.isdigit():
-            octal = re.match(rb"[0-7]{1,3}", raw[index + 1:index + 4])
+            octal = _OCTAL_ESCAPE.match(raw, index + 1, index + 4)
             result.append(int(octal.group(0), 8) & 0xFF if octal else 32)
             index += 1 + (len(octal.group(0)) if octal else 1)
         else:
