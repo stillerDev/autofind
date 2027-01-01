@@ -528,7 +528,8 @@ TOOLS = [
             "query, with line numbers. Cheaper than `read_snippet` when the answer is "
             "scattered: three matching lines cost ~300 tokens, a 1200-character window "
             "around the first one costs the same and hides the other two. Repeated "
-            "boilerplate is collapsed. Use it for logs, manuals, docs and transcripts."
+            "boilerplate is collapsed. At most 20 distinct lines are returned; truncated "
+            "indicates additional matches or a character-budget cutoff. Use it for logs, manuals, docs and transcripts."
         ),
         "inputSchema": {
             "type": "object",
@@ -1410,6 +1411,7 @@ class McpServer:
         body = store.file_text(int(row["id"]))
         found: list[dict] = []
         seen: set[str] = set()
+        more_matches = False
         for number, raw in enumerate(body.splitlines(), 1):
             lowered = raw.lower()
             if not all(word in lowered for word in words):
@@ -1417,17 +1419,20 @@ class McpServer:
             key = _WHITESPACE.sub(" ", lowered).strip()
             if key in seen:
                 continue
+            if len(found) >= 20:
+                # Probe one additional distinct line to tell a full response
+                # from a response that omitted matches at the fixed cap.
+                more_matches = True
+                break
             seen.add(key)
             found.append({"n": number, "text": _matching_line_excerpt(raw, words)})
-            if len(found) >= 20:  # an agent cannot use more than twenty lines in one call
-                break
 
         payload = {
             "path": path,
             "query": query,
             "matches": len(found),
             "lines": [],
-            "truncated": False,
+            "truncated": more_matches,
         }
         used = 0
         for entry in found:

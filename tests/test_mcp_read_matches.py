@@ -13,6 +13,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pytest
+
 from core import store as store_mod
 from core.config import IndexConfig
 from core.embed import HashingEmbedder
@@ -147,6 +149,36 @@ def test_long_matching_line_shows_the_actual_query_terms(tmp_path):
         assert "NEEDLE verdict 42" in excerpt
         assert len(excerpt) <= 120
         assert excerpt.startswith("\u2026") and excerpt.endswith("\u2026")
+    finally:
+        server.close()
+        store_mod.clear_bm25_cache()
+
+
+@pytest.mark.parametrize("unique", [20, 21])
+def test_read_matches_reports_the_twenty_line_cap_honestly(tmp_path, unique):
+    root = tmp_path / "source"
+    root.mkdir()
+    path = root / "fixture.txt"
+    lines = [f"needle item {i}" for i in range(unique)]
+    # Repeated identical tail lines do not count as additional unique matches.
+    path.write_text("\n".join(lines + [lines[-1]] * 3), encoding="utf-8")
+    config = IndexConfig(home=tmp_path / "home")
+    db = tmp_path / "index.db"
+    embedder = HashingEmbedder()
+    with Store(db, embedder.name, embedder.dim) as store:
+        run_index([root], config, store, embedder)
+    server = McpServer(db, config)
+    try:
+        result = server.handle({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "read_matches",
+                       "arguments": {"path": str(path), "query": "needle", "max_chars": 4000}},
+        })["result"]
+        assert not result.get("isError"), result
+        data = json.loads(result["content"][0]["text"])
+        assert data["matches"] == len(data["lines"]) == 20
+        assert data["truncated"] is (unique > 20)
+        assert [line["text"] for line in data["lines"]] == lines[:20]
     finally:
         server.close()
         store_mod.clear_bm25_cache()
