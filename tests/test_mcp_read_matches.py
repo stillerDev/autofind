@@ -119,5 +119,38 @@ class ReadMatchesTests(unittest.TestCase):
         self.assertTrue(result.get("isError"))
 
 
+def test_long_matching_line_shows_the_actual_query_terms(tmp_path):
+    root = tmp_path / "source"
+    root.mkdir()
+    path = root / "fixture.txt"
+    path.write_text(
+        "ordinary log context " * 22 + "NEEDLE verdict 42 accepted " + "trailing log text " * 22,
+        encoding="utf-8",
+    )
+    config = IndexConfig(home=tmp_path / "home")
+    db = tmp_path / "index.db"
+    embedder = HashingEmbedder()
+    with Store(db, embedder.name, embedder.dim) as store:
+        run_index([root], config, store, embedder)
+    server = McpServer(db, config)
+    try:
+        result = server.handle({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "read_matches",
+                       "arguments": {"path": str(path), "query": "needle verdict"}},
+        })["result"]
+        assert not result.get("isError"), result
+        data = json.loads(result["content"][0]["text"])
+        assert data["matches"] == 1
+        assert data["lines"][0]["n"] == 1
+        excerpt = data["lines"][0]["text"]
+        assert "NEEDLE verdict 42" in excerpt
+        assert len(excerpt) <= 120
+        assert excerpt.startswith("\u2026") and excerpt.endswith("\u2026")
+    finally:
+        server.close()
+        store_mod.clear_bm25_cache()
+
+
 if __name__ == "__main__":
     unittest.main()

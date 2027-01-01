@@ -73,6 +73,29 @@ def _snippet(text: str, budget: int = SNIPPET_CHARS) -> str:
     return cut.rstrip() + "…"
 
 
+def _matching_line_excerpt(text: str, words: list[str], budget: int = MATCH_LINE_CHARS) -> str:
+    """Keep the useful match in a long log line, within its excerpt budget."""
+    collapsed = _WHITESPACE.sub(" ", text).strip()
+    if len(collapsed) <= budget:
+        return collapsed
+    # Match escaped literal words in the display text to get offsets in the
+    # original string (Unicode lowercase can change its character count).
+    spans = [match.span() for word in words
+             if (match := re.search(re.escape(word), collapsed, re.IGNORECASE))]
+    if not spans:
+        return _snippet(collapsed, budget - 1)
+    first = min(start for start, _ in spans)
+    last = max(end for _, end in spans)
+    usable = budget - 2  # reserve room for both possible truncation markers
+    start = max(0, first - usable // 3)
+    if last - first <= usable:
+        start = max(start, last - usable)
+    end = min(start + usable, len(collapsed))
+    prefix = "\u2026" if start else ""
+    suffix = "\u2026" if end < len(collapsed) else ""
+    return prefix + collapsed[start:end].strip() + suffix
+
+
 def _line_offset(text: str, line: int) -> int:
     """Character offset of a 1-based line number."""
     if line <= 1:
@@ -1395,7 +1418,7 @@ class McpServer:
             if key in seen:
                 continue
             seen.add(key)
-            found.append({"n": number, "text": _snippet(raw, MATCH_LINE_CHARS)})
+            found.append({"n": number, "text": _matching_line_excerpt(raw, words)})
             if len(found) >= 20:  # an agent cannot use more than twenty lines in one call
                 break
 
