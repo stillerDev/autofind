@@ -695,3 +695,42 @@ class McpTests(PersonalBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+def test_large_alias_dictionary_conservative_ascii_probe(monkeypatch, tmp_path):
+    from core import personal
+    e = HashingEmbedder()
+    table = {
+        "invoice": "report", "scope": "invoice", "key": "project",
+        "longchain": "invoice", "\u043e\u0442\u0447\u0435\u0442": "invoice",
+        "ss": "never", "foo.bar": "report", "a_b": "invoice",
+        "path": "C:\\literal\\invoice", "x": "x y", "y": "z",
+    }
+    queries = (
+        "invoice", "INVOICE", "\u0130nvoice", "\u0131nvoice", "\u017fcope", "\u212aey",
+        "longchain", "\u043e\u0442\u0447\u0435\u0442 invoice", "\u00df", "foo.bar", "a_b",
+        "type:invoice path:invoice", "pre-invoice", "invoice_suffix", "path", "x",
+        "invoice invoice", "invoice \u03a3", "type:invoice \u212aey",
+    )
+    with Store(tmp_path / "aliases.db", e.name, e.dim, ram_bm25=False) as store:
+        monkeypatch.setattr(store, "aliases", lambda: table)
+        expected = [personal.expand_aliases(store, query) for query in queries]
+        irrelevant = {f"unused-{i:04}": "x" for i in range(80)}
+        monkeypatch.setattr(store, "aliases", lambda: {**table, **irrelevant})
+        actual = [personal.expand_aliases(store, query) for query in queries]
+        assert actual == expected
+        assert actual[2][1] and actual[3][1] and actual[4][1] and actual[5][1]
+        assert not actual[8][1]  # casefold only nominates, never replaces
+
+
+def test_ascii_alias_probe_contains_all_unicode_ignorecase_scalar_matches():
+    import re
+
+    from core.personal import _alias_ascii_probe
+    # Check the real Python regex engine, including all Unicode scalar values
+    # and its special equivalence classes for ASCII literal letters.
+    chars = "".join(chr(i) for i in range(0x110000))
+    for letter in "abcdefghijklmnopqrstuvwxyz":
+        for char in set(re.findall(letter, chars, re.IGNORECASE)):
+            assert letter in _alias_ascii_probe(char)

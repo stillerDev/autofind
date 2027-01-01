@@ -24,6 +24,14 @@ from .store import Store
 # capped so a pathological alias (`a → a b`) cannot grow a query without bound.
 MAX_EXPANSIONS = 8
 MAX_EXPANDED_CHARS = 600
+# Python's Unicode IGNORECASE also equates these four characters with
+# ASCII letters. Casefold may admit false positives, but this mapping
+# ensures the conservative ASCII substring probe cannot reject a match.
+_ASCII_CASE_EQUIVALENTS = str.maketrans({"\u0130": "i", "\u0131": "i", "\u017f": "s", "\u212a": "k"})
+
+
+def _alias_ascii_probe(text: str) -> str:
+    return text.lower() if text.isascii() else text.translate(_ASCII_CASE_EQUIVALENTS).casefold()
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,9 +65,12 @@ def expand_aliases(store: Store, text: str) -> tuple[str, list[Applied]]:
 
     applied: list[Applied] = []
     out = text
+    probe = _alias_ascii_probe(out) if len(table) >= 32 else None
     for alias, expand in sorted(table.items(), key=lambda item: -len(item[0])):
         if len(applied) >= MAX_EXPANSIONS:
             break
+        if probe is not None and alias.isascii() and alias.lower() not in probe:
+            continue
         # `(?<![\w:-])` keeps the alias out of `type:cv` and `re:cv`; the
         # trailing guard keeps `cv` from firing inside `cvs`.
         pattern = re.compile(rf"(?<![\w:-]){re.escape(alias)}(?![\w-])", re.IGNORECASE)
@@ -87,6 +98,8 @@ def expand_aliases(store: Store, text: str) -> tuple[str, list[Applied]]:
         applied.append(Applied(alias, expand))
         if len(out) > MAX_EXPANDED_CHARS:
             break
+        if probe is not None:
+            probe = _alias_ascii_probe(out)
     return out, applied
 
 
