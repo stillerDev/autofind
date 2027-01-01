@@ -2590,11 +2590,11 @@ function renderSmartCollections() {
   const saved = (state.personal && state.personal.saved) || [];
   host.innerHTML = saved.length
     ? saved.map((item) => `
-      <div class="smart-row" data-saved-run="${esc(item.query)}" title="${esc(item.query)}">
+      <button class="smart-row" type="button" data-saved-run="${esc(item.query)}" title="${esc(item.query)}">
         <span class="s-mark">★</span>
         <span class="s-q">${esc(item.label || item.query)}</span>
         <span class="s-used">${item.used || 0}</span>
-      </div>`).join("")
+      </button>`).join("")
     : `<p class="settings-note">${esc(ui("history.empty"))}</p>`;
 }
 
@@ -2916,6 +2916,13 @@ function wireFeatures() {
     }
   });
   $("history-clear")?.addEventListener("click", clearHistory);
+  $("smart-list")?.addEventListener("click", (event) => {
+    const row = event.target.closest("[data-saved-run]");
+    if (!row?.dataset.savedRun) return;
+    $("q").value = row.dataset.savedRun;
+    setSettings(false);
+    runSearch();
+  });
 
   // Settings: exclusions, diagnostics.
   $("exclusions-save")?.addEventListener("click", saveExclusions);
