@@ -206,5 +206,43 @@ def test_multiline_symbol_reader_keeps_character_budget():
     assert "):" in result
 
 
+def test_read_symbol_exact_budget_reports_omitted_body_lines(tmp_path):
+    root = tmp_path / "source"
+    root.mkdir()
+    path = root / "fixture.py"
+
+    def exact_prefix(name):
+        prefix = f"def {name}():\n    value = '"
+        return prefix + "x" * (200 - len(prefix) - 2) + "'\n"
+
+    continued = exact_prefix("continued")
+    complete = exact_prefix("complete")
+    assert len(continued) == len(complete) == 200
+    path.write_text(continued + "    return value\n" + complete +
+                    "def unrelated():\n    return 17\n", encoding="utf-8")
+    config = IndexConfig(home=tmp_path / "home")
+    db = tmp_path / "index.db"
+    embedder = HashingEmbedder()
+    with Store(db, embedder.name, embedder.dim) as store:
+        run_index([root], config, store, embedder)
+    server = McpServer(db, config)
+    try:
+        for name, prefix, truncated in (("continued", continued, True),
+                                        ("complete", complete, False)):
+            for qualification in ({}, {"path": str(path)}):
+                result = server.handle({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "read_symbol", "arguments": {
+                        "name": name, "max_chars": 200, **qualification}},
+                })["result"]
+                assert not result.get("isError"), result
+                data = json.loads(result["content"][0]["text"])
+                assert data["truncated"] is truncated
+                assert data["text"] == (prefix[:199] + "\u2026" if truncated else prefix)
+    finally:
+        server.close()
+        store_mod.clear_bm25_cache()
+
+
 if __name__ == "__main__":
     unittest.main()

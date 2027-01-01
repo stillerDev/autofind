@@ -203,7 +203,9 @@ def _symbol_body(text: str, line: int, budget: int, path: str = "") -> str:
                 break
         kept.append(raw)
         size += len(raw)
-        if size >= budget:
+        # At exactly the budget, inspect the next line's block boundary
+        # before deciding whether the returned definition really ends here.
+        if size > budget:
             break
     body = "".join(kept)
     return body[:budget - 1] + "…" if len(body) > budget else body
