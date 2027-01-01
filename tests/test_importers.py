@@ -189,5 +189,35 @@ def test_file_list_cli_valid_dry_run_still_returns_json(tmp_path, capsys):
     assert not db.exists()
 
 
+def test_efu_overflowing_filetime_does_not_abort_later_rows(tmp_path):
+    path = tmp_path / "large-date.efu"
+    invalid = r"C:\fixture\bad-date.txt"
+    valid = r"C:\fixture\good-date.txt"
+    path.write_text(
+        f"Filename,Size,Date Modified\n{invalid},17,{'9' * 400}\n"
+        f"{valid},23,133012345670000000\n", encoding="utf-8",
+    )
+    assert read_efu(path) == [
+        Entry(invalid, 17, 0.0),
+        Entry(valid, 23, filetime_to_unix(133012345670000000)),
+    ]
+
+
+def test_efu_out_of_range_sizes_do_not_break_index_seed(tmp_path):
+    path = tmp_path / "large-size.efu"
+    oversized = r"C:\fixture\huge.txt"
+    negative = r"C:\fixture\negative.txt"
+    valid = r"C:\fixture\good.txt"
+    path.write_text(
+        f"Filename,Size,Date Modified\n{oversized},9223372036854775808,0\n"
+        f"{negative},-1,0\n{valid},23,0\n", encoding="utf-8",
+    )
+    entries = read_efu(path)
+    assert [row.size for row in entries] == [0, 0, 23]
+    with Store(tmp_path / "index.db") as store:
+        assert seed_index(store, entries) == {"added": 3, "skipped": 0}
+        assert store.get_file(valid)["size"] == 23
+
+
 if __name__ == "__main__":
     unittest.main()

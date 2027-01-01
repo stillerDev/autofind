@@ -84,6 +84,8 @@ def iter_efu(path: str | Path) -> Generator[Entry, None, None]:
                 continue
             try:
                 size = int(row.get("size") or 0)
+                if not 0 <= size <= (1 << 63) - 1:
+                    size = 0  # SQLite file size is a nonnegative signed INTEGER
             except (TypeError, ValueError):
                 size = 0
             mtime = 0.0
@@ -94,7 +96,9 @@ def iter_efu(path: str | Path) -> Generator[Entry, None, None]:
                 # parsedate_to_datetime was imported but never used, so RFC dates
                 # silently became mtime=0.0 and the later index run re-read them.
                 if re.fullmatch(r"\d{10,}", raw_time):
-                    mtime = filetime_to_unix(int(raw_time))
+                    ticks = int(raw_time)
+                    if ticks <= (1 << 64) - 1:
+                        mtime = filetime_to_unix(ticks)
                 elif raw_time:
                     import datetime
                     from email.utils import parsedate_to_datetime
@@ -105,7 +109,7 @@ def iter_efu(path: str | Path) -> Generator[Entry, None, None]:
                         ).timestamp()
                     except ValueError:
                         mtime = parsedate_to_datetime(raw_time).timestamp()
-            except (TypeError, ValueError, IndexError):
+            except (TypeError, ValueError, IndexError, OSError, OverflowError):
                 mtime = 0.0
             yield Entry(path=filename, size=size, mtime=mtime)
 
