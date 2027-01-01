@@ -1627,17 +1627,47 @@ class McpServer:
         few worked queries removes most of that guesswork.
         """
         store = self._open()
-        stats = store.stats()
+        # The guide does not report OCR, seal, vector, recent-query or text
+        # metrics. Avoid those unrelated scans and preserve the same canonical
+        # counts and on-disk database size that Store.stats would supply.
+        if store.sealed:
+            stats = store.stats()
+        else:
+            stats = {
+                "files": int(store.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]),
+                "chunks": int(store.conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]),
+                "symbols": int(store.conn.execute("SELECT COUNT(*) FROM symbols").fetchone()[0]),
+                "db_bytes": store.path.stat().st_size if store.path.exists() else 0,
+            }
         rules = read_index_rules(self.config.home)
 
         roots = []
-        for path, rule in list((rules.get("roots") or {}).items())[:6]:
-            if not rule.get("enabled", True):
-                continue
-            count = store.conn.execute(
-                "SELECT COUNT(*) FROM files WHERE path LIKE ? ESCAPE '\\'",
-                (_like(path.rstrip("\\/") + os.sep) + "%",),
-            ).fetchone()[0]
+        enabled_roots = [path for path, rule in list((rules.get("roots") or {}).items())[:6]
+                         if rule.get("enabled", True)]
+        compact = (not store.sealed and store._table_exists("dirs")
+                   and not store._table_exists("files"))
+        for path in enabled_roots:
+            prefix = path.rstrip("\\/") + os.sep
+            pattern = _like(prefix) + "%"
+            if compact and "\x00" not in prefix and len(prefix) <= 4096:
+                # A root prefix either fits entirely in the directory part,
+                # or crosses into a legacy basename containing separators.
+                # Count the first case by directory id. In the second, the
+                # directory must itself be an escaped literal prefix of the
+                # requested root; verify the complete canonical path as before.
+                count = store.conn.execute(
+                    "SELECT (SELECT COUNT(*) FROM files WHERE dir_id IN ("
+                    "SELECT dir_id FROM dirs WHERE (path || '\\') LIKE ? ESCAPE '\\')) + "
+                    "(SELECT COUNT(*) FROM files WHERE dir_id IN (SELECT dir_id FROM dirs WHERE "
+                    "CASE WHEN length(path || '\\') < ? THEN ? LIKE "
+                    "replace(replace(replace(path || '\\','\\','\\\\'),'%','\\%'),'_','\\_') || '%' "
+                    "ESCAPE '\\' ELSE 0 END) AND path LIKE ? ESCAPE '\\')",
+                    (pattern, len(prefix), prefix, pattern),
+                ).fetchone()[0]
+            else:
+                count = store.conn.execute(
+                    "SELECT COUNT(*) FROM files WHERE path LIKE ? ESCAPE '\\'", (pattern,),
+                ).fetchone()[0]
             roots.append({"path": path, "files": int(count)})
 
         kinds = [

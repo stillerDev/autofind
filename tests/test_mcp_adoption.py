@@ -14,15 +14,17 @@ path that exists, gets replaced by `rg` on the second try.
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from core import store as store_mod
 from core.config import IndexConfig
 from core.embed import HashingEmbedder
 from core.indexer import run_index
-from core.mcp import TOOLS, McpServer
+from core.mcp import TOOLS, McpServer, _like
 from core.store import Store
 
 PAD = "\n".join(f"# padding line {index}" for index in range(60))
@@ -171,3 +173,42 @@ class AdoptionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_guide_root_counts_match_escaped_canonical_paths(tmp_path):
+    e = HashingEmbedder()
+    db = tmp_path / "guide.db"
+    config = IndexConfig(home=tmp_path / "home")
+    config.ensure_home()
+    base = r"X:\root_%"
+    roots = [base, base + r"\nested", base + r"\legacy", r"X:\ROOT_%", r"X:\root_AX", r"X:\missing"]
+    # The guide preserves the configured first six roots and exact LIKE
+    # escaping, including a legacy basename that contains a separator.
+    (config.home / "index-rules.json").write_text(json.dumps({
+        "roots": {root: {"enabled": True} for root in roots}, "exclusions": [],
+    }), encoding="utf-8")
+    with Store(db, e.name, e.dim, ram_bm25=False) as store:
+        for i, path in enumerate((base + r"\one.txt", base + r"\nested\two.txt",
+                                  base + r"\legacy-row.txt", r"X:\root_AX\other.txt",
+                                  base + r"\nested-other\three.txt")):
+            fid = store.upsert_file(path, 20, 100000 + i, str(i), "text")
+            if i == 2:
+                store.conn.execute("UPDATE file_rows SET name=? WHERE id=?", (r"legacy\leaf.txt", fid))
+        store.commit()
+        original = store.stats()
+    server = McpServer(db, config)
+    try:
+        with patch.object(Store, "stats", side_effect=AssertionError("unused full statistics scan")):
+            payload = json.loads(server._guide({})["content"][0]["text"])
+        store = server._open()
+        assert len(payload["roots"]) == len(roots)
+        for item in payload["roots"]:
+            expected = store.conn.execute("SELECT COUNT(*) FROM files WHERE path LIKE ? ESCAPE '\\'",
+                                          (_like(item["path"].rstrip("\\/") + os.sep) + "%",)).fetchone()[0]
+            assert item["files"] == expected
+        assert payload["files"] == original["files"]
+        assert payload["chunks"] == original["chunks"]
+        assert payload["symbols"] == original["symbols"]
+        assert payload["db_mb"] == round(db.stat().st_size / 1048576, 1)
+    finally:
+        server.close()
