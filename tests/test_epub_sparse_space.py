@@ -8,12 +8,14 @@ from unittest.mock import patch
 from core.extract import office
 
 
-def _legacy(blob):
+def _reference(blob):
     text = blob.decode("utf-8", errors="replace")
     text = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", text)
     text = re.sub(r"(?s)<[^>]+>", " ", text)
-    text = (text.replace("&nbsp;", " ").replace("&amp;", "&")
-            .replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"'))
+    # The reference performs one pass over named XML entities, preserving
+    # escaped visible reference text; horizontal whitespace always uses regex.
+    entities = {"&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&apos;": "'"}
+    text = re.sub(r"&(?:nbsp|amp|lt|gt|quot|apos);", lambda match: entities[match.group()], text)
     return re.sub(r"[ \t]+", " ", text)
 
 
@@ -27,7 +29,7 @@ def test_exact_sparse_spaces_tabs_newlines_and_entities():
     values.extend("".join(rng.choices("abc &;<>\t \n\r\x0b\u00a0\u2003\u0410", k=rng.randrange(200))).encode()
                   for _ in range(2000))
     for blob in values:
-        assert office._strip_markup(blob) == _legacy(blob)
+        assert office._strip_markup(blob) == _reference(blob)
 
 
 def test_only_unchanged_whitespace_bypasses_regex():
