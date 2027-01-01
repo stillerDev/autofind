@@ -175,10 +175,10 @@ def _body(message: Message, budget: int) -> str:
                     # text encoding without letting a truncated final character
                     # switch the whole prefix to a guessed encoding.
                     try:
-                        content = prefix.decode(part.get_content_charset() or "utf-8", "replace")
+                        attachment_text = prefix.decode(part.get_content_charset() or "utf-8", "replace")
                     except (LookupError, UnicodeError):
-                        content = prefix.decode("utf-8", "replace")
-                    parts.append(content)
+                        attachment_text = prefix.decode("utf-8", "replace")
+                    parts.append(attachment_text)
                 except Exception:
                     pass
             continue
