@@ -124,6 +124,7 @@ def matches(path: str, expected: str) -> bool:
     to credit `report.doc` to `myreport.docx` and inflate recall on corpora
     with shared name fragments. A label may name the file, its path suffix, or
     the stem without an extension, but every component must match whole.
+    A dotted final label is an explicit filename, not a stem wildcard.
     """
     got = [part for part in path.replace("\\", "/").lower().split("/") if part]
     want = [part for part in expected.replace("\\", "/").lower().split("/") if part]
@@ -135,7 +136,7 @@ def matches(path: str, expected: str) -> bool:
             continue
         # Only the final component may omit the extension ("docs/plan").
         last = offset == len(want) - 1
-        if last and actual.rsplit(".", 1)[0] == component:
+        if last and "." not in component and actual.rsplit(".", 1)[0] == component:
             continue
         return False
     return True

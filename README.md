@@ -193,6 +193,8 @@ python -m core.cli privacy purge                           # drop it from the in
 python -m core.cli stats
 ```
 
+Evaluation expected paths match complete path components. A final label with a dot is an exact filename (e.g. `report.docx` does not match `report.docx.bak`); an extensionless label may match a filename stem.
+
 ### Command reference
 
 Main command families (run `autofind --help` for the current full list). Global flags go before the subcommand: `--db PATH`,
