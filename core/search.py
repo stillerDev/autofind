@@ -893,20 +893,35 @@ def _listing(
             if not len(scope_positions):
                 return [], {}
 
-    # Personal and content-metadata scopes already resolve exact file IDs.
-    # Intersect them before materializing any rows, without a new cache.
-    scope = _tag_collection_scope(store, parsed)
-    if scope is not None and not scope:
-        return [], {}
-
-    if (
+    compact_listing = (
         keep is not None and sort in ("name", "newest", "oldest", "largest", "best")
         and _simple_index_filters(parsed)
         and not ((parsed.names or parsed.not_names) and store.sealed)
-    ):
+    )
+    # Exact compact metadata filters can shrink a listing before OCR/mail
+    # scans. Preserve the canonical sealed and fallback
+    # paths, and leave unscoped listings on their existing plan.
+    defer_scope = compact_listing and bool(
+        (parsed.ocr_terms or parsed.email_from or parsed.email_subject)
+        and (scope_positions is not None or parsed.exts or parsed.not_exts
+             or parsed.kinds or parsed.not_kinds or parsed.modified is not None
+             or parsed.size is not None or since is not None or parsed.masks
+             or parsed.names or parsed.not_names or parsed.not_paths or parsed.not_in_paths)
+    ) and not store.sealed and (
+        # Avoid preparing metadata masks for an absent or tiny OCR corpus;
+        # a full membership check is already cheap there. This is a plan
+        # choice only, not a kind filter on OCR results.
+        (bool(parsed.ocr_terms) and store.image_count() >= 16)
+        or (bool(parsed.email_from or parsed.email_subject) and "email" in index.kind_vocab)
+    )
+    scope = None if defer_scope else _tag_collection_scope(store, parsed)
+    if scope is not None and not scope:
+        return [], {}
+
+    if compact_listing and keep is not None:
         only_date_bounds = (
             sort == "newest"
-            and scope_positions is None and scope is None
+            and scope_positions is None and scope is None and not defer_scope
             and not parsed.exts and not parsed.not_exts
             and not parsed.kinds and not parsed.not_kinds
             and parsed.size is None and not parsed.not_contents and not parsed.not_content_phrases
@@ -998,6 +1013,19 @@ def _listing(
         if parsed.not_regexes and len(matched_positions):
             _exclude_path_regexes(index, matched, parsed.not_regexes)
             matched_positions = np.nonzero(matched)[0]
+        if defer_scope:
+            if not len(matched_positions):
+                return _ListingHits([], 0), {}
+            eligible = (set(index.ids[matched_positions].tolist())
+                        if len(matched_positions) <= 4096 else None)
+            scope = _tag_collection_scope(store, parsed, eligible)
+            if scope is not None:
+                scope_ids = np.fromiter(scope, dtype=np.int64, count=len(scope))
+                if eligible is None:
+                    matched &= np.isin(index.ids, scope_ids)
+                else:
+                    matched[matched_positions] = np.isin(index.ids[matched_positions], scope_ids)
+                matched_positions = np.nonzero(matched)[0]
         if (parsed.not_contents or parsed.not_content_phrases or parsed.not_regexes) and len(matched_positions):
             # Stream exact full texts before building Hits. The packed cache
             # supports literal negative contents only, so quoted phrases and
@@ -1056,6 +1084,9 @@ def _listing(
                 store, index, selected, len(index), skip
             ), _index_facets(index)
 
+    if defer_scope:
+        # A numeric-prefix failure falls through to canonical row matching.
+        scope = _tag_collection_scope(store, parsed)
     # The canonical fallback is still used by complex filter-only queries and
     # hybrid_search's unsliced listing. A small directory or personal scope
     # must not populate decoded column caches for the entire corpus.

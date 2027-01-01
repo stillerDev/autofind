@@ -103,3 +103,57 @@ def test_scoped_ocr_and_email_preserve_exact_literal_headers_and_fallback(tmp_pa
                     assert len(ocr.call_args.args) == 1
                 elif query.startswith("from:"):
                     assert len(email.call_args.args) == 2
+
+
+
+def test_filter_listing_narrows_membership_after_exact_metadata(tmp_path):
+    e = HashingEmbedder()
+    db = tmp_path / "listing.db"
+    with Store(db, e.name, e.dim, ram_bm25=False) as w:
+        image_ids = []
+        mail_ids = []
+        for i in range(24):
+            place = tmp_path / ("north" if i % 2 == 0 else "south")
+            path = str(place / f"photo-{i:03}.png")
+            fid = w.upsert_file(path, 100 + i, i, f"img{i}", "image")
+            image_ids.append(fid)
+            w.upsert_image(path, fid, f"img{i}", 320, 240, 100 + i, i, None,
+                           "Invoice \u00c9cole a_b" if i % 3 == 0 else "other", "test", None)
+            path = str(place / f"archive-{i:03}.eml")
+            mid = w.upsert_file(path, 200 + i, i, f"mail{i}", "email")
+            mail_ids.append(mid)
+            w.replace_chunks(mid, ["From: Alice@example.test\nSubject: Quarterly" if i % 3 == 0 else
+                                   "From: Bob@example.test\nSubject: Other"])
+        w.commit()
+    with Store(db, e.name, e.dim, readonly=True, ram_bm25=False) as r:
+        full = search._tag_collection_scope
+
+        def baseline(store, parsed, eligible=None):
+            return full(store, parsed)
+
+        queries = (
+            ("name:photo-000 ocr:invoice ocr:a_b ocr:\u00e9cole", {image_ids[0]}),
+            ("name:archive-000 from:alice subject:quarterly", {mail_ids[0]}),
+            ("type:image size:>120b ocr:invoice", set(image_ids[20:])),
+            ("name:photo-001 -name:photo-001 ocr:invoice", set()),
+        )
+        for query, eligible_ids in queries:
+            for sort in ("name", "newest", "oldest", "largest"):
+                with patch.object(search, "_tag_collection_scope", side_effect=baseline):
+                    expected = search.search_page(r, e, query, sort=sort, limit=2)
+                with patch.object(search, "_tag_collection_scope", wraps=full) as scope:
+                    actual = search.search_page(r, e, query, sort=sort, limit=2)
+                    if eligible_ids:
+                        assert scope.call_args.args[2] == eligible_ids
+                    else:
+                        scope.assert_not_called()
+                assert actual == expected
+
+        # Broad/unfiltered scope and sealed access use the original full scan.
+        with patch.object(search, "_tag_collection_scope", wraps=full) as scope:
+            search.search_page(r, e, "ocr:invoice", sort="name")
+            assert len(scope.call_args.args) == 2
+        with patch.object(Store, "sealed", new_callable=PropertyMock, return_value=True):
+            with patch.object(search, "_tag_collection_scope", wraps=full) as scope:
+                search.search_page(r, e, "type:image size:>120b ocr:invoice", sort="name")
+                assert len(scope.call_args.args) == 2
