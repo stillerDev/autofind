@@ -133,6 +133,47 @@ class ExtractorTests(unittest.TestCase):
             self.assertIn("Первый", text)
             self.assertLess(text.index("Первый"), text.index("Второй"))
 
+    def test_pptx_declared_slide_order_beats_member_names(self):
+        presentation_ns = "http://schemas.openxmlformats.org/presentationml/2006/main"
+        document_rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+        package_rel = "http://schemas.openxmlformats.org/package/2006/relationships"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reordered.pptx"
+            make_pptx(path, ["first", "second", "third"])
+            with zipfile.ZipFile(path, "a") as archive:
+                archive.writestr(
+                    "ppt/presentation.xml",
+                    f'<p:presentation xmlns:p="{presentation_ns}" xmlns:r="{document_rel}">'
+                    '<p:sldIdLst><p:sldId id="258" r:id="rId3"/>'
+                    '<p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/>'
+                    '</p:sldIdLst></p:presentation>',
+                )
+                archive.writestr(
+                    "ppt/_rels/presentation.xml.rels",
+                    f'<Relationships xmlns="{package_rel}">'
+                    f'<Relationship Id="rId1" Type="{document_rel}/slide" Target="slides/slide1.xml"/>'
+                    f'<Relationship Id="rId2" Type="{document_rel}/slide" Target="slides/slide2.xml"/>'
+                    f'<Relationship Id="rId3" Type="{document_rel}/slide" Target="/ppt/slides/slide3.xml"/>'
+                    '</Relationships>',
+                )
+            self.assertEqual(extract_text(path, "pptx").splitlines(), ["third", "first", "second"])
+            with mock.patch("core.extract.office.MAX_SLIDES", 2):
+                self.assertEqual(extract_text(path, "pptx").splitlines(), ["third", "first"])
+
+    def test_pptx_incomplete_declared_order_keeps_numeric_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "incomplete.pptx"
+            make_pptx(path, ["first", "second"])
+            with zipfile.ZipFile(path, "a") as archive:
+                archive.writestr(
+                    "ppt/presentation.xml",
+                    '<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                    '<p:sldIdLst><p:sldId id="256" r:id="rIdMissing"/></p:sldIdLst></p:presentation>',
+                )
+                archive.writestr("ppt/_rels/presentation.xml.rels", "<Relationships/>")
+            self.assertEqual(extract_text(path, "pptx").splitlines(), ["first", "second"])
+
     def test_xlsx_cells_per_row(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "book.xlsx"

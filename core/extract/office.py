@@ -27,6 +27,10 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 A_T = "{http://schemas.openxmlformats.org/drawingml/2006/main}t"
+P_SLIDE_ID = "{http://schemas.openxmlformats.org/presentationml/2006/main}sldId"
+_DOC_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+R_ID = "{" + _DOC_REL + "}id"
+PKG_REL = "{http://schemas.openxmlformats.org/package/2006/relationships}Relationship"
 S_SI = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}si"
 S_T = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}t"
 S_V = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}v"
@@ -219,18 +223,68 @@ def xml_events(archive: zipfile.ZipFile, name: str, budget: Budget, events=("end
 _DEATHS = (ET.ParseError, BudgetExhausted, zipfile.BadZipFile, KeyError, OSError, ValueError)
 
 
+def _pptx_slide_order(archive: zipfile.ZipFile, budget: Budget, names: list[str],
+                      numeric_order: list[str]) -> list[str]:
+    """Resolve the declared first slides; retain numeric fallback for old,
+    incomplete or unsupported packages."""
+    fallback = numeric_order[:MAX_SLIDES]
+    presentation = "ppt/presentation.xml"
+    relationships = "ppt/_rels/presentation.xml.rels"
+    if not fallback or presentation not in names or relationships not in names:
+        return fallback
+    wanted: list[str] = []
+    try:
+        for _, node in xml_events(archive, presentation, budget):
+            if node.tag == P_SLIDE_ID:
+                reference = node.get(R_ID)
+                if reference is None:
+                    return fallback
+                wanted.append(reference)
+                if len(wanted) == len(fallback):
+                    break
+            node.clear()
+        if len(wanted) != len(fallback) or len(set(wanted)) != len(wanted):
+            return fallback
+        pending = set(wanted)
+        valid_members = set(numeric_order)
+        mapped: dict[str, str] = {}
+        for _, node in xml_events(archive, relationships, budget):
+            if (node.tag == PKG_REL and node.get("Type") == _DOC_REL + "/slide"
+                    and node.get("TargetMode") != "External"):
+                reference = node.get("Id")
+                target = node.get("Target", "")
+                if reference is not None and reference in pending:
+                    member = target[1:] if target.startswith("/") else "ppt/" + target
+                    # Reorder only the canonical slide members already
+                    # recognized by the extractor, never other targets.
+                    if member not in valid_members:
+                        return fallback
+                    mapped[reference] = member
+                    pending.remove(reference)
+                    if not pending:
+                        break
+            node.clear()
+        if pending or len(set(mapped.values())) != len(wanted):
+            return fallback
+        return [mapped[reference] for reference in wanted]
+    except _DEATHS:
+        return fallback
+
+
 def extract_pptx(path: str | Path) -> str:
     """Slide text in slide order. Speaker notes are skipped on purpose: they are
     rarely what you are searching for and double the noise."""
     parts: list[str] = []
     budget = Budget()
     with zipfile.ZipFile(path) as archive:
+        names = archive.namelist()
         slides = [
             (int(match.group(1)), name)
-            for name in archive.namelist()
+            for name in names
             if (match := re.fullmatch(r"ppt/slides/slide(\d+)\.xml", name)) is not None
         ]
-        for _, name in sorted(slides, key=lambda item: item[0])[:MAX_SLIDES]:
+        numeric_order = [name for _, name in sorted(slides, key=lambda item: item[0])]
+        for name in _pptx_slide_order(archive, budget, names, numeric_order):
             texts: list[str] = []
             batches: list[str] = []
             try:
