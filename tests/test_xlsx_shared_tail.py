@@ -56,6 +56,6 @@ def test_byte_cap_still_allows_later_short_values(tmp_path):
     path = tmp_path / "sample.xlsx"
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("xl/sharedStrings.xml", f'<sst xmlns="{S}"><si><t>1234567890</t></si><si><t>a</t></si><si><t>b</t></si></sst>')
-        z.writestr("xl/worksheets/sheet1.xml", f'<worksheet xmlns="{S}"><sheetData><row><c t="s"><v>0</v></c><c t="s"><v>1</v></c></row></sheetData></worksheet>')
+        z.writestr("xl/worksheets/sheet1.xml", f'<worksheet xmlns="{S}"><sheetData><row><c t="s"><v>0</v></c><c t="s"><v>1</v></c><c t="s"><v>2</v></c></row></sheetData></worksheet>')
     with patch.object(office, "MAX_SHARED_STRINGS", 2), patch.object(office, "MAX_SHARED_STRING_BYTES", 2):
-        assert office.extract_xlsx(path) == "a | b"
+        assert office.extract_xlsx(path) == " | a | b"
