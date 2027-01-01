@@ -128,3 +128,18 @@ def test_negative_receipt_expires_by_year(tmp_path):
             ).fetchone()[0]
             == Tomorrow.today().year
         )
+
+
+
+def test_indexed_doc_date_skips_invalid_first_iso(tmp_path):
+    from core.config import IndexConfig
+    from core.indexer import run_index
+
+    root = tmp_path / "corpus"
+    root.mkdir()
+    path = root / "invoice.txt"
+    path.write_text("invalid 2025-02-31, corrected invoice date 2025-03-05. End of fixture.", encoding="utf-8")
+    embedder = HashingEmbedder()
+    with Store(tmp_path / "index.db", embedder.name, embedder.dim) as store:
+        run_index([root], IndexConfig(home=tmp_path / "profile"), store, embedder)
+        assert store.get_file(str(path))["doc_date"] == "2025-03-05"

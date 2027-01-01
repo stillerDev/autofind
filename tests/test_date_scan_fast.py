@@ -12,8 +12,7 @@ from core.extract import dates
 
 def reference(text: str) -> str | None:
     head = text[:dates.WINDOW]
-    match = dates.ISO_RE.search(head)
-    if match:
+    for match in dates.ISO_RE.finditer(head):
         year, month, day = map(int, match.groups())
         if dates._valid(year, month, day):
             return f"{year:04d}-{month:02d}-{day:02d}"
@@ -76,3 +75,9 @@ def test_custom_month_table_keeps_general_regex_semantics(monkeypatch):
     assert dates._word_month("other") == 8
     assert dates.find_doc_date("12 other 2025") == "2025-08-12"
     assert dates._build_month_prefixes() is None
+
+
+
+def test_invalid_first_iso_does_not_hide_later_valid_iso():
+    assert dates.find_doc_date("mistyped 2025-02-31; corrected invoice date 2025-03-05") == "2025-03-05"
+    assert dates.find_doc_date("bad 2025-99-99 then 2025-03-05 and 2025-04-04") == "2025-03-05"

@@ -92,8 +92,9 @@ def find_doc_date(text: str) -> str | None:
     if not _DIGIT_RE.search(head):
         return None
     has_dash = "-" in head
-    match = ISO_RE.search(head) if has_dash else None
-    if match:
+    # As with other formats, an impossible calendar date must not hide a
+    # later plausible ISO date in the same header.
+    for match in (ISO_RE.finditer(head) if has_dash else ()):
         year, month, day = (int(part) for part in match.groups())
         if _valid(year, month, day):
             return f"{year:04d}-{month:02d}-{day:02d}"
