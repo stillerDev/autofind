@@ -54,3 +54,39 @@ def test_usage_batch_exact_and_search_page_parity(tmp_path, monkeypatch):
                 explicit = search.search_page(r, e, "invoice", usage={}, load_usage=True)
                 implicit = search.search_page(r, e, "invoice")
                 assert asdict(direct) == asdict(explicit) == asdict(implicit)
+
+
+def test_broad_usage_exact_dense_sparse_empty_and_overflow(tmp_path):
+    import pytest
+
+    e = HashingEmbedder()
+    with Store(tmp_path / "usage.db", e.name, e.dim, ram_bm25=False) as store:
+        ids = [
+            store.upsert_file(str(tmp_path / f"file-{i}.txt"), 10, i, str(i), "text")
+            for i in range(5000)
+        ]
+        wanted = [*reversed(ids), ids[0], -100]
+        assert store.usage_for(wanted) == {}
+        store.conn.executemany(
+            "INSERT INTO usage(file_id,opens,last_open) VALUES(?,?,?)",
+            [(fid, i % 17, i * 1.5) for i, fid in enumerate(ids)],
+        )
+        store.commit()
+        full = store.usage_map()
+        for selected in (
+            wanted, [*wanted, 999999999], ids[500:], ids[::2],
+            [*ids[:4096], 1 << 62], ids[:50], [],
+        ):
+            assert store.usage_for(selected) == {
+                fid: full[fid] for fid in selected if fid in full
+            }
+        # The broad path must not silently accept values that the SQLite
+        # parameter-binding interface previously rejected.
+        with pytest.raises(OverflowError):
+            store.usage_for([*wanted, 1 << 70])
+        store.conn.execute("DELETE FROM usage WHERE file_id > ?", (ids[10],))
+        assert store.usage_for(wanted) == store.usage_map()
+        store.conn.execute("DELETE FROM usage")
+        assert store.usage_for(wanted) == {}
+        with pytest.raises(OverflowError):
+            store.usage_for([*wanted, 1 << 70])

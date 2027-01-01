@@ -4364,11 +4364,42 @@ class Store:
         opens history for a small page. Bounded batches support exhaustive
         queries without exceeding SQLite's variable limit.
         """
-        wanted = list(dict.fromkeys(int(file_id) for file_id in ids))
-        if not wanted:
+        requested = dict.fromkeys(int(file_id) for file_id in ids)
+        if not requested:
             return {}
         out: dict[int, tuple[int, float]] = {}
         try:
+            if len(requested) >= 4096:
+                # Broad/exhaustive searches often cover most of a profile's
+                # usage history. One bounded table traversal avoids dozens
+                # of IN statements, including the empty-history case.
+                count = int(self.conn.execute("SELECT COUNT(*) FROM usage").fetchone()[0])
+                if count <= len(requested):
+                    low, high = min(requested), max(requested)
+                    if -(1 << 63) <= low <= high < (1 << 63):
+                        if count == 0:
+                            return {}
+                        span = high - low + 1
+                        # A compact exact mask is cheaper than keeping all
+                        # candidate keys alive alongside the returned usage
+                        # map when file ids are densely allocated.
+                        selected = None
+                        if span <= min(4 * len(requested), 4_000_000):
+                            selected = bytearray(span)
+                            for fid in requested:
+                                selected[fid - low] = 1
+                            requested.clear()
+                        cursor = self.conn.cursor()
+                        cursor.row_factory = None
+                        for fid, opens, last_open in cursor.execute(
+                            "SELECT file_id, opens, last_open FROM usage"
+                        ):
+                            if (fid in requested if selected is None else
+                                    low <= fid <= high and selected[fid - low]):
+                                out[int(fid)] = (int(opens), float(last_open))
+                        return out
+            wanted = list(requested)
+            del requested
             for start in range(0, len(wanted), 900):
                 batch = wanted[start:start + 900]
                 marks = ",".join("?" * len(batch))
