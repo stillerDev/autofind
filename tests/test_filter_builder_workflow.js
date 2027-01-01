@@ -165,3 +165,20 @@ test("clicking a tag chip preserves a literal quote or trailing backslash in the
     assert.equal(withNext[1].kind,"type");
   }
 });
+
+test("explicit maximum size zero means empty files, not unrestricted search",()=>{
+  const f=fixture("report");
+  f.fields["f-size-max"]={value:"0"};
+  f.fields["f-size-max-unit"]={value:"b"};
+  f.apply();
+  assert.equal(f.fields.q.value,"report size:<0b");
+  f.fields["f-size-max"].value="";
+  f.apply();
+  assert.equal(f.fields.q.value,"report");
+  f.fields["f-size-max"].value="-1";
+  f.apply();
+  assert.equal(f.fields.q.value,"report");
+  f.fields["f-size-max"].value="2";
+  f.apply();
+  assert.equal(f.fields.q.value,"report size:<2b");
+});

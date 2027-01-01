@@ -248,11 +248,13 @@ function builtFilterTokens() {
   const folder = $("f-folder")?.value.trim();
   if (folder) tokens.push(`in:${quoteFilterValue(folder)}`);
   const min = Number($("f-size-min")?.value);
-  const max = Number($("f-size-max")?.value);
+  const maxRaw = $("f-size-max")?.value.trim() || "";
+  const max = Number(maxRaw);
   const minUnit = $("f-size-min-unit")?.value || "mb";
   const maxUnit = $("f-size-max-unit")?.value || "mb";
   if (min > 0) tokens.push(`size:>=${min}${minUnit}`);
-  if (max > 0) tokens.push(`size:<${max}${maxUnit}`);
+  // Zero is a valid explicit upper bound (empty files). Blank is not.
+  if (maxRaw && Number.isFinite(max) && max >= 0) tokens.push(`size:<${max}${maxUnit}`);
   const period = $("f-period")?.value;
   if (period) tokens.push(`modified:${period}`);
   const tag = $("f-tag")?.value.trim();
