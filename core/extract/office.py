@@ -72,6 +72,8 @@ MAX_SHARED_STRING_BYTES = 8 * 1024 * 1024
 _DETACH_XLSX_MIN_BYTES = 4 * 1024 * 1024
 _TEXT_BATCH_MIN_BYTES = 4 * 1024 * 1024
 _TEXT_BATCH_RUNS = 512
+_XLSX_ROW_BATCH_ROWS = 4096
+_XLSX_ROW_BATCH_CHARS = 512 * 1024
 
 
 class BudgetExhausted(Exception):
@@ -319,9 +321,27 @@ def extract_pptx(path: str | Path) -> str:
     return "\n".join(parts)
 
 
+def _append_xlsx_rows(encoded: bytearray, lines: list[str]) -> None:
+    """Retain exact row newlines without promoting a wide batch to UCS-4."""
+    if encoded:
+        encoded.extend(b"\n")
+    if len(lines) == 1 and len(lines[0]) > _XLSX_ROW_BATCH_CHARS:
+        # A late oversized cell must not allocate an equally large UTF-8
+        # temporary. Slicing by code points also preserves supplementary text.
+        text = lines[0]
+        for start in range(0, len(text), _XLSX_ROW_BATCH_CHARS):
+            encoded.extend(text[start:start + _XLSX_ROW_BATCH_CHARS].encode("utf-8", "surrogatepass"))
+    else:
+        encoded.extend("\n".join(lines).encode("utf-8", "surrogatepass"))
+    lines.clear()
+
+
 def extract_xlsx(path: str | Path) -> str:
     """Cell values sheet by sheet, one line per row, ` | ` between cells."""
     lines: list[str] = []
+    encoded: bytearray | None = None
+    can_batch = True
+    line_chars = 0
     budget = Budget()
     with zipfile.ZipFile(path) as archive:
         names = archive.namelist()
@@ -390,11 +410,46 @@ def extract_xlsx(path: str | Path) -> str:
                         elif value is not None and value.text:
                             cells.append(value.text)
                     if any(cell.strip() for cell in cells):
-                        lines.append(" | ".join(cells))
+                        line = " | ".join(cells)
+                        if (encoded is not None and lines
+                                and line_chars + len(line) > _XLSX_ROW_BATCH_CHARS):
+                            _append_xlsx_rows(encoded, lines)
+                            line_chars = 0
+                        lines.append(line)
+                        if can_batch:
+                            line_chars += len(line)
+                            if encoded is None and len(lines) >= _XLSX_ROW_BATCH_ROWS:
+                                # Only dense, reasonably short rows benefit.
+                                # An initial wide-cell table stays on the
+                                # established path rather than making a giant
+                                # extra normalization buffer.
+                                if line_chars > _XLSX_ROW_BATCH_CHARS:
+                                    can_batch = False
+                                else:
+                                    first = "\n".join(lines).encode("utf-8", "surrogatepass")
+                                    # Dense BMP/CJK text can be narrower in
+                                    # Python Unicode than UTF-8. Leave that
+                                    # initial shape on the established path.
+                                    if len(first) > 2 * line_chars + len(lines):
+                                        can_batch = False
+                                    else:
+                                        encoded = bytearray(first)
+                                        lines.clear()
+                                        line_chars = 0
+                                    del first
+                            elif encoded is not None and (len(lines) >= _XLSX_ROW_BATCH_ROWS
+                                                          or line_chars >= _XLSX_ROW_BATCH_CHARS):
+                                _append_xlsx_rows(encoded, lines)
+                                line_chars = 0
+                        del line
                         rows_on_sheet += 1
                     row.clear()  # rows are the bulk of a sheet: drop as we go
             except _DEATHS:
                 continue  # truncated sheet: keep the rows read so far
+    if encoded is not None:
+        if lines:
+            _append_xlsx_rows(encoded, lines)
+        return encoded.decode("utf-8", "surrogatepass")
     return "\n".join(lines)
 
 
