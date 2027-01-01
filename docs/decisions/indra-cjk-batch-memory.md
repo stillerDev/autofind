@@ -34,3 +34,4 @@ Keep this opt-in because different runtime/model builds can execute different
 batch-shaped kernels. Exact confidence was observed for the pinned CPU pack
 on these tested workloads; this is not a universal bitwise guarantee for every
 future model or platform.
+The explicit AutoFind-RND-RAM.cmd profile enables this option with the pinned tested runtime. Other launchers keep it off; the default is unchanged.
