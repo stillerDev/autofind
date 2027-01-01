@@ -87,3 +87,24 @@ test("known document with no text-vector neighbors shows empty files rather than
   assert.equal(f.get("modal-title").textContent,"results.similarFiles");
   assert.match(f.get("modal-grid").innerHTML,/results.nothing/);
 });
+
+test("closed Similar dialog is removed from keyboard navigation",async()=>{
+  const html=fs.readFileSync(path.join(web,"index.html"),"utf8");
+  const f=fixture(async()=>({files:[]}));
+  const doc={activeElement:null};
+  const origin={isConnected:true,focus(){doc.activeElement=this;}};
+  const close=f.get("modal-close");
+  close.focus=()=>{doc.activeElement=close;};
+  origin.focus();
+  f.ctx.document=doc;
+  f.get("modal").contains=node=>node===close;
+  f.get("modal").hidden=true;
+  await f.ctx.openSimilar(1,"text");
+  assert.equal(f.get("modal").hidden,false);
+  assert.equal(doc.activeElement,close);
+  f.close();
+  assert.equal(f.get("modal").hidden,true);
+  assert.equal(doc.activeElement,origin);
+  assert.equal(f.get("modal").open,false);
+  assert.match(html,/<div class="modal" id="modal"[^>]*\bhidden\b/);
+});

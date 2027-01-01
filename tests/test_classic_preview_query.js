@@ -62,3 +62,36 @@ for (const query of ["target", ""]) {
     assert.match(body.innerHTML, /const target = 42;/);
   });
 }
+
+test("closed Quick Look is not an invisible focusable dialog", async()=>{
+  const html=fs.readFileSync(path.join(__dirname,"..","web","index.html"),"utf8");
+  const doc={activeElement:null};
+  const origin={isConnected:true,focus(){doc.activeElement=this;}};
+  const close={focus(){doc.activeElement=this;}};
+  origin.focus();
+  const panel={hidden:true,open:false,contains:node=>node===close,
+    classList:{add(){panel.open=true;},remove(){panel.open=false;}}};
+  const body={innerHTML:"",querySelector:()=>({})};
+  const ctx=vm.createContext({
+    state:{query:""}, document:doc, hideHoverPreview(){},
+    $:id=>id==="preview-body"?body:id==="preview"?panel:close,
+    api:async()=>({name:"fixture",path:"fixture",kind:"text",size:1,mtime:1,exists:true,text:"fixture"}),
+    QUICKLOOK_PREVIEW_CHARS:200,esc:String,t:String,fmtSize:String,fmtDate:String,
+    highlight:text=>text,notesEditor:()=>"",loadNoteInto(){}
+  });
+  vm.runInContext(source.slice(source.indexOf("async function openPreview("),
+    source.indexOf("/* ---------------------------------------------------------------- similar */")),ctx);
+  await ctx.openPreview(7);
+  assert.equal(panel.hidden,false);
+  assert.equal(doc.activeElement,close);
+  ctx.closePreview();
+  assert.equal(panel.hidden,true);
+  assert.equal(doc.activeElement,origin);
+  assert.equal(panel.open,false);
+  const elsewhere={focus(){doc.activeElement=this;}};
+  await ctx.openPreview(7);
+  elsewhere.focus();
+  ctx.closePreview();
+  assert.equal(doc.activeElement,elsewhere); // do not steal focus from another control
+  assert.match(html,/<div class="modal" id="preview"[^>]*\bhidden\b/);
+});

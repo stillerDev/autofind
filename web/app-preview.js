@@ -20,7 +20,11 @@ async function openPreview(fileId) {
   const seq = state.previewSeq = (state.previewSeq || 0) + 1;
   state.previewId = Number(fileId) || 0;
   state.noteText = "";
-  $("preview").classList.add("open");
+  const dialog = $("preview");
+  if (dialog.hidden) dialog._returnFocus = document.activeElement;
+  dialog.hidden = false;
+  dialog.classList.add("open");
+  $("preview-close")?.focus?.();
   const body = $("preview-body");
   body.innerHTML = `<p class="settings-note">${esc(t("status.checking"))}</p>`;
   try {
@@ -86,7 +90,13 @@ async function openPreview(fileId) {
 function closePreview() {
   state.previewSeq = (state.previewSeq || 0) + 1;
   state.previewId = 0;
-  $("preview").classList.remove("open");
+  const dialog = $("preview");
+  const restore = dialog.contains?.(document.activeElement);
+  dialog.classList.remove("open");
+  dialog.hidden = true;
+  const previous = dialog._returnFocus;
+  dialog._returnFocus = null;
+  if (restore && previous?.isConnected) previous.focus();
 }
 
 /* ---------------------------------------------------------------- similar */
@@ -97,7 +107,11 @@ async function openSimilar(fileId, kind = "") {
   hideHoverPreview();
   setSimilarTitle(imageOnly ? "results.similarImages" : "results.similarFiles");
   $("modal-grid").innerHTML = '<p class="settings-note" role="status">' + esc(t("status.checking")) + '</p>';
-  $("modal").classList.add("open");
+  const dialog = $("modal");
+  if (dialog.hidden) dialog._returnFocus = document.activeElement;
+  dialog.hidden = false;
+  dialog.classList.add("open");
+  $("modal-close")?.focus?.();
   try {
     // Document neighbours come from file vectors (/api/similar-files);
     // screenshots use the visual route (/api/similar). Both are read-only.
@@ -146,8 +160,14 @@ function setSimilarTitle(key) {
 
 function closeSimilar() {
   state.similarSeq = (state.similarSeq || 0) + 1;
-  $("modal").classList.remove("open");
+  const dialog = $("modal");
+  const restore = dialog.contains?.(document.activeElement);
+  dialog.classList.remove("open");
+  dialog.hidden = true;
   $("modal-grid").innerHTML = "";
+  const previous = dialog._returnFocus;
+  dialog._returnFocus = null;
+  if (restore && previous?.isConnected) previous.focus();
 }
 
 /* ---------------------------------------------------------------- why box */
