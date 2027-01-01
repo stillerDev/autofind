@@ -43,11 +43,17 @@ class HashingEmbedder:
             # retain entries across calls or cache arbitrary large strings.
             cache: dict[str, np.ndarray] = {}
             vectors = []
+            grams = (
+                _GramCache() if os.environ.get("AUTOFIND_NATIVE_HASHING") != "1" and NGRAM == 4 else None
+            )
             for text in texts:
                 eligible = type(text) is str and len(text) <= 4096
                 vector = cache.get(text) if eligible else None
                 if vector is None:
-                    vector = self._vector(text)
+                    if grams is not None and grams.active:
+                        vector = self._vector(text, gram_cache=grams)
+                    else:
+                        vector = self._vector(text)
                     if eligible and len(cache) < 128:
                         cache[text] = vector
                 vectors.append(vector)
@@ -62,7 +68,7 @@ class HashingEmbedder:
     def encode_query(self, text: str) -> np.ndarray:
         return self._vector(text)
 
-    def _vector(self, text: str) -> np.ndarray:
+    def _vector(self, text: str, *, gram_cache: _GramCache | None = None) -> np.ndarray:
         vector = None
         if os.environ.get("AUTOFIND_NATIVE_HASHING") == "1" and (DIM, NGRAM, NGRAM_WEIGHT) == (384, 4, 0.35):
             from .native_hashing import accelerate
@@ -70,7 +76,11 @@ class HashingEmbedder:
             vector = accelerate(text, TOKEN_RE)
         if vector is None:
             vector = np.zeros(DIM, dtype=np.float32)
-            for feature, weight in _features(text).items():
+            features = (
+                _cached_features(text, gram_cache)
+                if gram_cache is not None and gram_cache.active and NGRAM == 4 else _features(text)
+            )
+            for feature, weight in features.items():
                 digest = zlib.crc32(feature.encode("utf-8"))
                 index = digest % DIM
                 sign = 1.0 if (digest >> 20) & 1 else -1.0
@@ -82,6 +92,17 @@ class HashingEmbedder:
         return vector.astype(np.float32)
 
 
+class _GramCache:
+    """One large document's repeated token slices, never cross-document."""
+
+    def __init__(self) -> None:
+        self.grams: dict[str, tuple[str, ...]] = {}
+        self.probes = 0
+        self.hits = 0
+        self.slices = 0
+        self.active = True
+
+
 def _features(text: str) -> dict[str, float]:
     features: dict[str, float] = {}
     for token in TOKEN_RE.findall(text.lower()):
@@ -89,6 +110,45 @@ def _features(text: str) -> dict[str, float]:
             continue
         features[token] = features.get(token, 0.0) + 1.0
         if len(token) >= NGRAM + 1:
+            for start in range(len(token) - NGRAM + 1):
+                gram = token[start:start + NGRAM]
+                features[gram] = features.get(gram, 0.0) + NGRAM_WEIGHT
+    return features
+
+
+def _cached_features(text: str, cache: _GramCache) -> dict[str, float]:
+    # The cache only reuses string slices. Keep the token/gram sequence and
+    # every floating-point addition in exactly the same order as _features.
+    features: dict[str, float] = {}
+    for token in TOKEN_RE.findall(text.lower()):
+        if len(token) < 2:
+            continue
+        features[token] = features.get(token, 0.0) + 1.0
+        if len(token) < NGRAM + 1:
+            continue
+        grams = None
+        if cache.active and len(token) <= 128:
+            grams = cache.grams.get(token)
+            count = len(token) - NGRAM + 1
+            if grams is None and len(cache.grams) < 512 and cache.slices + count <= 4096:
+                grams = tuple(token[start:start + NGRAM] for start in range(count))
+                cache.grams[token] = grams
+                cache.slices += count
+            elif grams is not None and cache.probes < 512:
+                cache.hits += 1
+            if cache.probes < 512:
+                cache.probes += 1
+                # Overlapping neighbouring chunks repeat some tokens even in
+                # high-entropy text. Require substantial reuse before keeping
+                # the cache for the rest of the document.
+                if cache.probes == 512 and cache.hits < 128:
+                    cache.active = False
+                    cache.grams.clear()
+                    cache.slices = 0
+        if grams is not None:
+            for gram in grams:
+                features[gram] = features.get(gram, 0.0) + NGRAM_WEIGHT
+        else:
             for start in range(len(token) - NGRAM + 1):
                 gram = token[start:start + NGRAM]
                 features[gram] = features.get(gram, 0.0) + NGRAM_WEIGHT
