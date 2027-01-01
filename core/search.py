@@ -849,6 +849,8 @@ def _cold_scoped_order(index, positions: np.ndarray, sort: str, keep: int) -> li
 
 _LISTING_NUMERIC_TILE = 16_384
 _LISTING_NUMERIC_MIN_ROWS = 65_536
+_LISTING_LAZY_NAMES_MIN_ROWS = 65_536
+_LISTING_LAZY_NAMES_CACHE_AFTER = 8192
 
 
 def _listing_numeric_rows(index, positions: Sequence[int]) -> Iterator[tuple[int, int, float, int]]:
@@ -1114,7 +1116,7 @@ def _listing(
     numeric_rows: Iterator[tuple[int, int, float, int]]
     paths: Sequence[str] | dict[int, str]
     kinds_all: Sequence[str] | dict[int, str]
-    names_all: Sequence[str] | dict[int, str]
+    names_all: Sequence[str] | dict[int, str] | None
     if narrow_positions is not None:
         usage = store.usage_for(index.ids[narrow_positions])
         narrow_sizes = {int(i): int(index.sizes[i]) for i in narrow_positions}
@@ -1139,7 +1141,14 @@ def _listing(
     else:
         usage = store.usage_map()
         # Broad fallback retains its established fast warm decoded views.
-        paths, kinds_all, names_all = index.paths, index.kinds, index.names
+        paths, kinds_all = index.paths, index.kinds
+        # A selective canonical filter may inspect a large index while only
+        # naming a handful of admitted files. Do not retain every decoded
+        # basename in that case. Broad results still warm the established
+        # cache after a bounded number of per-hit decodes.
+        names_all = (getattr(index, "_names_view", None)
+                     if type(index) is nameindex.NameIndex
+                     and len(index) >= _LISTING_LAZY_NAMES_MIN_ROWS else index.names)
         if sort == "name":
             candidate_positions = index.name_order
         elif sort == "newest":
@@ -1167,6 +1176,8 @@ def _listing(
         ):
             continue
         kinds.append(kind)
+        if names_all is None and len(hits) >= _LISTING_LAZY_NAMES_CACHE_AFTER:
+            names_all = index.names
         opens, last_open = usage.get(file_id, (0, 0.0))
         hits.append(
             Hit(
@@ -1175,7 +1186,7 @@ def _listing(
                 kind=kind,
                 score=0.0,
                 snippet="",
-                name=names_all[position],
+                name=index.name(position) if names_all is None else names_all[position],
                 ord=0,
                 mtime=mtime,
                 size=size,

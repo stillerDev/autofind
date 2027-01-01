@@ -47,3 +47,39 @@ def test_broad_listing_tiled_exact_all_sort_orders(tmp_path, monkeypatch):
                 monkeypatch.setattr(search, "_LISTING_NUMERIC_MIN_ROWS", 1)
                 monkeypatch.setattr(search, "_LISTING_NUMERIC_TILE", 7)
                 assert search._listing(store, parsed, sort) == expected
+
+
+def test_selective_broad_fallback_keeps_basename_cache_cold(tmp_path, monkeypatch):
+    from core import nameindex
+    e = HashingEmbedder()
+    db = tmp_path / "index.db"
+    with Store(db, e.name, e.dim, ram_bm25=False) as w:
+        for i in range(120):
+            fid = w.upsert_file(str(tmp_path / f"report-{i:03d}-\u00e9-\u6c49.txt"), i % 11,
+                                i % 7, str(i), "text")
+            if i % 5 == 0:
+                w.record_open(fid)
+        w.commit()
+    selective = ParsedQuery(masks=["*report-00*"])
+    broad = ParsedQuery(masks=["*report-*"])
+    missing = ParsedQuery(masks=["*unmatched*"])
+    monkeypatch.setattr(search, "_LISTING_LAZY_NAMES_CACHE_AFTER", 20)
+    with Store(db, e.name, e.dim, readonly=True, ram_bm25=False) as r:
+        index = nameindex.load(r)
+        monkeypatch.setattr(search, "_LISTING_LAZY_NAMES_MIN_ROWS", 10**9)
+        expected = [search._listing(r, query, sort) for query in (selective, broad, missing)
+                    for sort in search.SORTS]
+        index._names_view = None
+        monkeypatch.setattr(search, "_LISTING_LAZY_NAMES_MIN_ROWS", 1)
+        for query in (selective, missing):
+            for i, sort in enumerate(search.SORTS):
+                offset = 0 if query is selective else 2 * len(search.SORTS)
+                assert search._listing(r, query, sort) == expected[offset + i]
+                assert index._names_view is None
+        # Broad fallback reaches the bounded warm-cache threshold, and
+        # subsequent narrow requests reuse precisely the established view.
+        for i, sort in enumerate(search.SORTS):
+            assert search._listing(r, broad, sort) == expected[len(search.SORTS) + i]
+            assert index._names_view is not None
+        assert search._listing(r, selective, search.SORTS[0]) == expected[0]
+    nameindex.NAME_CACHE.clear()
