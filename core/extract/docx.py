@@ -13,8 +13,10 @@ simply stops: a truncated document is still searchable.
 
 from __future__ import annotations
 
+import gc
 import os
 import zipfile
+from contextlib import suppress
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
@@ -90,6 +92,19 @@ def extract_docx(path: str | Path) -> str:
         # that still has word/document.xml is readable by the fallback.
         return _extract_via_zip(path)
 
+    try:
+        return _document_text(document)
+    finally:
+        # python-docx's package/part relationships form reference cycles.
+        # Drop document and all helper-local row/paragraph wrappers before
+        # requesting a young-generation collection in the explicit RAM mode.
+        del document
+        if os.environ.get("AUTOFIND_DOCX_GC") == "1" and gc.isenabled():
+            with suppress(Exception):
+                gc.collect(0)
+
+
+def _document_text(document) -> str:
     parts: list[str] = []
     for paragraph in document.paragraphs:
         if len(parts) >= MAX_DOCX_LINES:
