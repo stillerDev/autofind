@@ -925,10 +925,43 @@ class NameIndex:
             encoded = needle.encode("utf-8", "surrogatepass")
         except UnicodeEncodeError:
             return []
-        starts = np.fromiter(
-            (match.start() for match in re.finditer(re.escape(encoded), memoryview(self.blob))),
-            dtype=np.int64,
-        )
+        matches = re.finditer(re.escape(encoded), memoryview(self.blob))
+        if (len(self) >= 32768 and len(encoded) == 2 and b"\x00" not in encoded
+                and encoded[0] != encoded[1]):
+            # Regex non-overlap is automatic for needles with no proper
+            # prefix/suffix overlap. Probe density before using bounded
+            # vectorized byte comparisons; rare terms keep the regex path.
+            from itertools import islice
+            first_matches = np.fromiter(
+                (match.start() for match in islice(matches, 1024)), dtype=np.int64,
+            )
+            if len(first_matches) == 1024 and first_matches[-1] < 1024 * 128:
+                raw = self.blob_array
+                parts = []
+                end = len(raw) - len(encoded) + 1
+                for start in range(0, end, 131072):
+                    stop = min(start + 131072, end)
+                    # Unaligned byte pairs at even and odd starts cover
+                    # every possible start without a second full mask.
+                    width = stop - start
+                    mask = np.empty(width, dtype=bool)
+                    key = int.from_bytes(encoded, "little")
+                    even = (width + 1) // 2
+                    odd = width // 2
+                    mask[::2] = raw[start:start+2*even].view("<u2") == key
+                    mask[1::2] = raw[start+1:start+1+2*odd].view("<u2") == key
+                    parts.append(np.flatnonzero(mask) + start)
+                starts = np.concatenate(parts).astype(np.int64, copy=False)
+                del parts, mask, first_matches
+            elif len(first_matches) == 1024:
+                starts = np.concatenate((
+                    first_matches,
+                    np.fromiter((match.start() for match in matches), dtype=np.int64),
+                ))
+            else:
+                starts = first_matches
+        else:
+            starts = np.fromiter((match.start() for match in matches), dtype=np.int64)
         if not len(starts):
             return []
 
