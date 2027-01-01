@@ -581,6 +581,29 @@ def _rtf_sub(pattern: re.Pattern[str], replacement: str | Callable[[re.Match[str
     return "".join(chunks)
 
 
+# These stdlib single-byte codepages decode each byte independently. Other
+# codepages keep the existing callback, including custom registered codecs.
+_RTF_SINGLE_BYTE_CACHE = frozenset({437, 850, 852, 855, 857, 858, 866, 874, *range(1250, 1259)})
+
+
+def _rtf_hex_decoder(codepage: int, codec: str) -> Callable[[re.Match[str]], str]:
+    if codepage not in _RTF_SINGLE_BYTE_CACHE:
+        return lambda match: bytes([int(match.group(1), 16)]).decode(codec, errors="replace")
+    # One document owns this table. At most 22**2 spellings of two ASCII hex
+    # digits exist (including both cases); decode every spelling at most once.
+    decoded: dict[str, str] = {}
+
+    def decode(match: re.Match[str]) -> str:
+        key = match.group(1)
+        value = decoded.get(key)
+        if value is None:
+            value = bytes([int(key, 16)]).decode(codec, errors="replace")
+            decoded[key] = value
+        return value
+
+    return decode
+
+
 def extract_rtf(path: str | Path) -> str:
     """RTF is plain markup: drop destinations, control words and braces.
 
@@ -617,7 +640,7 @@ def extract_rtf(path: str | Path) -> str:
         raw = _rtf_sub(_RTF_HEX_RUN, decode_run, raw)
     else:
         raw = _rtf_sub(
-            _RTF_HEX, lambda m: bytes([int(m.group(1), 16)]).decode(codec, errors="replace"), raw
+            _RTF_HEX, _rtf_hex_decoder(codepage, codec), raw
         )
     raw = _rtf_sub(_RTF_CONTROL, " ", raw)
     raw = raw.replace("\\{", "{").replace("\\}", "}").replace("\\\\", "\\")
