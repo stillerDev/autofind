@@ -575,6 +575,7 @@ kbd {
 }
 .details-body h2 { margin-bottom: 4px; font-size: 16px; font-weight: 650; word-break: break-word; }
 .details-body .path { margin-bottom: 14px; color: var(--muted); word-break: break-all; }
+.details-body .details-missing { margin-bottom: 12px; color: var(--muted); }
 .details-body dl { display: grid; grid-template-columns: 92px 1fr; gap: 6px 10px; }
 .details-body dt { color: var(--muted); }
 .details-body dd { min-width: 0; overflow-wrap: anywhere; }

@@ -255,3 +255,33 @@ test("minimal details request the excerpt for the current search terms",async()=
   await vm.runInContext("showDetails()",env.ctx);
   assert.equal(new URL(url,"http://fixture").searchParams.get("q"),"invoice & report");
 });
+
+test("minimal details label a missing original file even when indexed text survives",async()=>{
+  const {ctx,requests,body}=detailsEnvironment();
+  const result=vm.runInContext("showDetails()",ctx);
+  requests[0].resolve({name:"first.txt",path:"fixture/first.txt",exists:false,text:"indexed excerpt",size:12,mtime:1700000000});
+  await result;
+  assert.match(body.innerHTML,/preview\.missing/);
+  assert.match(body.innerHTML,/indexed excerpt/);
+});
+
+test("minimal hover labels a missing original without throwing away its indexed excerpt",async()=>{
+  const host={hidden:true,innerHTML:"",querySelector:()=>null};
+  const item={file_id:1,name:"first.txt",path:"fixture/first.txt",kind:"text"};
+  const card={isConnected:true,dataset:{index:"0"}};
+  const ctx=vm.createContext({
+    $:()=>host,state:{items:[item],hoverId:1,hoverSeq:2,query:""},
+    AbortController,searchSuspended:()=>false, tileGlyph:()=>"",tileKind:x=>x.kind,
+    extension:()=>".txt",size:String,esc:String,t:key=>key,highlight:String,afToken:()=>"",
+    HOVER_PREVIEW_CHARS:100,HOVER_TEXT_CHARS:100,HOVER_OCR_CHARS:100,
+    api:async()=>({name:"first.txt",exists:false,path:"fixture/first.txt",text:"indexed excerpt",size:12,mtime:1700000000}),
+    placeHover(){},paintOcrBoxes(){},ocrShotMarkup:()=>"",
+  });
+  vm.runInContext(section("async function showHover(","wireHover();"),ctx);
+  await ctx.showHover(1,card,2);
+  assert.match(host.innerHTML,/preview\.missing/);
+  assert.match(host.innerHTML,/indexed excerpt/);
+  ctx.api=async()=>({name:"first.txt",exists:true,text:"live excerpt"});
+  await ctx.showHover(1,card,2);
+  assert.doesNotMatch(host.innerHTML,/preview\.missing/);
+});

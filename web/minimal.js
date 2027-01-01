@@ -524,6 +524,7 @@ async function showDetails() {
       : "";
     body.innerHTML = `<h2>${esc(data.name || item.name)}</h2>
       <p class="path">${esc(data.path || item.path)}</p>
+      ${data.exists === false ? '<p class="details-missing" role="status">' + esc(t("preview.missing")) + '</p>' : ""}
       ${shot}
       <dl>
         <dt>${esc(t("minimal.details.type"))}</dt><dd>${esc(data.kind || item.kind || "—")}</dd>
@@ -1109,7 +1110,8 @@ async function showHover(id, cardNode, ticket) {
     const fallbackKey = reason === "locked" ? "minimal.hover.locked"
       : reason === "privacy" ? "minimal.hover.privacy"
       : data.exists === false ? "preview.missing" : "minimal.hover.unavailable";
-    const fallback = !imageMarkup && !excerpt ? message(fallbackKey) : "";
+    const fallback = !imageMarkup && !excerpt ? message(fallbackKey)
+      : (!restricted && data.exists === false ? message("preview.missing") : "");
     const dimensions = data.image?.width && data.image?.height
       ? `<div class="hv-dimensions">${Number(data.image.width)} × ${Number(data.image.height)} px</div>` : "";
     host.innerHTML = heading(data) + `<div class="hv-body">${imageMarkup}${dimensions}${excerpt}${fallback}</div>
