@@ -1398,10 +1398,10 @@ class McpServer:
             "semantic": bool(getattr(embedder, "semantic", False)),
             "newest_file": (
                 format_file_date(float(newest["m"]))
-                if newest and newest["m"] else None
+                if newest and newest["m"] is not None else None
             ),
             "index_age_seconds": (
-                int(time.time() - float(newest["m"])) if newest and newest["m"] else None
+                int(time.time() - float(newest["m"])) if newest and newest["m"] is not None else None
             ),
         })
 
@@ -1559,8 +1559,8 @@ class McpServer:
             "symbols": int(stats.get("symbols", 0)),
             "db_mb": round(int(stats.get("db_bytes", 0)) / 1048576, 1),
             "span": [
-                format_file_date(float(span["lo"]), date_only=True) if span["lo"] else None,
-                format_file_date(float(span["hi"]), date_only=True) if span["hi"] else None,
+                format_file_date(float(span["lo"]), date_only=True) if span["lo"] is not None else None,
+                format_file_date(float(span["hi"]), date_only=True) if span["hi"] is not None else None,
             ],
             "roots": roots,
             "kinds": kinds,

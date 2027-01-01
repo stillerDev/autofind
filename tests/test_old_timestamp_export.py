@@ -93,3 +93,36 @@ def test_mcp_search_and_snippet_keep_old_file_date(tmp_path, tool):
                 assert call("read_snippet", {"path": path})["modified"] == "1969-12-31 00:00 UTC"
     finally:
         server.close()
+
+@pytest.mark.parametrize("with_file", [True, False])
+def test_mcp_date_span_distinguishes_epoch_from_no_dates(tmp_path, with_file):
+    from core.mcp import McpServer
+
+    db = tmp_path / "index.db"
+    embedder = HashingEmbedder()
+    with Store(db, embedder.name, embedder.dim) as store:
+        if with_file:
+            store.upsert_file(str(tmp_path / "epoch.txt"), 12, 0.0, "x" * 64, "text")
+    server = McpServer(db, IndexConfig(home=tmp_path))
+
+    def call(name):
+        result = server.handle({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": {}},
+        })["result"]
+        assert not result.get("isError"), result
+        return json.loads(result["content"][0]["text"])
+
+    try:
+        index = call("index_state")
+        guide = call("guide")
+        expected_day = time.strftime("%Y-%m-%d", time.localtime(0)) if with_file else None
+        expected_time = time.strftime("%Y-%m-%d %H:%M", time.localtime(0)) if with_file else None
+        assert guide["span"] == [expected_day, expected_day]
+        assert index["newest_file"] == expected_time
+        if with_file:
+            assert isinstance(index["index_age_seconds"], int)
+        else:
+            assert index["index_age_seconds"] is None
+    finally:
+        server.close()

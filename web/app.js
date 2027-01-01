@@ -110,7 +110,7 @@ function sizeLabel(bytes) {
 }
 
 function fmtDate(timestamp) {
-  if (!timestamp) return "";
+  if (timestamp == null || timestamp === "") return "";
   return new Date(Number(timestamp) * 1000).toLocaleDateString(undefined, {
     day: "numeric", month: "short", year: "numeric",
   });
