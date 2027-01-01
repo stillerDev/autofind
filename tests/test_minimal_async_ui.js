@@ -285,3 +285,29 @@ test("minimal hover labels a missing original without throwing away its indexed 
   await ctx.showHover(1,card,2);
   assert.doesNotMatch(host.innerHTML,/preview\.missing/);
 });
+
+
+for (const trigger of ["clear", "escape"]) {
+  test("minimal " + trigger + " immediately dismisses preview of old search", () => {
+    const handlers = {}, panes = {
+      q: {value: "needle", focus() {}}, clear: {hidden: false},
+      "settings-panel": {hidden: true}, "details": {hidden: trigger === "escape"},
+      "menu": {hidden: true}, "hover-preview": {hidden: false},
+    };
+    for (const [id, pane] of Object.entries(panes)) {
+      pane.addEventListener = (event, fn) => {handlers[id + ":" + event] = fn;};
+    }
+    const ctx = vm.createContext({
+      state: {query: "needle", timer: 9}, $: id => panes[id],
+      closeHover() {panes["hover-preview"].hidden = true;},
+      closeDetails() {panes.details.hidden = true;},
+      clearTimeout() {}, load() {}, // slow next result; must not be needed to dismiss previews
+    });
+    vm.runInContext(section('$("q").addEventListener("keydown"', "// Image errors are captured"), ctx);
+    if (trigger === "clear") handlers["clear:click"]();
+    else handlers["q:keydown"]({key: "Escape", target: panes.q, preventDefault() {}});
+    assert.equal(ctx.state.query, "");
+    assert.equal(panes["hover-preview"].hidden, true);
+    assert.equal(panes.details.hidden, true);
+  });
+}

@@ -930,6 +930,8 @@ $("q").addEventListener("keydown", (event) => {
     // Let the document handler dismiss a visible side panel/menu first.
     if (!$("settings-panel").hidden || !$("details").hidden || !$("menu").hidden) return;
     if (state.query) {
+      closeHover();
+      closeDetails();
       $("q").value = "";
       state.query = "";
       $("clear").hidden = true;
@@ -942,6 +944,8 @@ $("q").addEventListener("keydown", (event) => {
 });
 
 $("clear").addEventListener("click", () => {
+  closeHover();
+  closeDetails();
   $("q").value = "";
   state.query = "";
   $("clear").hidden = true;
