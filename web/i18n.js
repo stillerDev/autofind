@@ -104,7 +104,7 @@ const I18N = {
     "kind.code": "Code",
     "kind.pdf": "PDF",
     "kind.docx": "DOCX",
-    "kind.image": "Screenshots",
+    "kind.image": "Images",
 
     "tools.folder": "folder",
     "tools.any": "any",
@@ -705,7 +705,7 @@ const I18N = {
     "kind.code": "Код",
     "kind.pdf": "PDF",
     "kind.docx": "DOCX",
-    "kind.image": "Скриншоты",
+    "kind.image": "Картинки",
 
     "tools.folder": "папка",
     "tools.any": "любая",
@@ -1303,7 +1303,7 @@ const I18N = {
     "kind.code": "代码",
     "kind.pdf": "PDF",
     "kind.docx": "DOCX",
-    "kind.image": "截图",
+    "kind.image": "图片",
     "tools.folder": "文件夹",
     "tools.any": "任意",
     "tools.since": "日期",
