@@ -307,7 +307,11 @@ const TEXT_CACHE_LIMIT = 256;
 async function hydrateDocThumbs() {
   const hosts = document.querySelectorAll("[data-text-id]:not([data-hydrated])");
   if (!hosts.length) return;
+  const query = state.query || "";
   for (const host of hosts) {
+    // The grid may have been replaced, or another hydration pass may have
+    // taken this card while a prior preview request was in flight.
+    if (!host.isConnected || host.dataset.hydrated) continue;
     const id = Number(host.dataset.textId);
     if (!id) continue;
     host.dataset.hydrated = "1";
@@ -318,12 +322,13 @@ async function hydrateDocThumbs() {
         // 520 characters hid matches that live further down a file. Read a
         // real window so the tile can show and mark the matching line.
         const data = await api(`/api/preview?id=${id}&chars=4000`);
+        if (!host.isConnected) continue;
         text = String(data.text || "");
         TEXT_CACHE.set(cacheKey, text);
         while (TEXT_CACHE.size > TEXT_CACHE_LIMIT) TEXT_CACHE.delete(TEXT_CACHE.keys().next().value);
       }
       if (!text) continue;
-      const terms = String(state.query || "").toLowerCase().split(/\s+/)
+      const terms = String(query).toLowerCase().split(/\s+/)
         .filter((word) => word.length >= 2);
       const matches = (value) => terms.some((word) => value.toLowerCase().includes(word));
       let all = text.split(/\s*\n\s*/).map((line) => line.trim()).filter(Boolean);
@@ -339,8 +344,8 @@ async function hydrateDocThumbs() {
       // The code tile is a tiny preview of the real file. Number the lines
       // and mark the query there too — the user is looking at the tile.
       host.innerHTML = host.classList.contains("is-code")
-        ? numberedCode(lines.join("\n"), state.query, 1, 1)
-        : highlight(lines.join("\n"), state.query, 1);
+        ? numberedCode(lines.join("\n"), query, 1, 1)
+        : highlight(lines.join("\n"), query, 1);
     } catch (error) {
       /* a failed hydration keeps the static tile */
     }
