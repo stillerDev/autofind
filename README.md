@@ -790,6 +790,11 @@ Environment variables:
 | `AUTOFIND_NATIVE_CRT` | with `afnative` loaded, use its older CRT reader instead of the Win32 reader (for A/B measurements) |
 | `AUTOFIND_NICE=1` | lower the indexing process to below-normal priority |
 | `AUTOFIND_FAST_INDEX=1` | `synchronous=OFF` for a Store connection; `autofind index` sets it itself for that run, the server keeps `NORMAL` |
+| `AUTOFIND_NATIVE_HASHING=1` | opt-in Rust `af_hashing` vectors when the DLL is present (exact vector parity tested; Python fallback otherwise) |
+| `AUTOFIND_FAST_NAME_SLICE=1` | opt-in cached `memoryview` reads of name-index name/path records (same results; faster listing/filter queries) |
+| `AUTOFIND_DEFER_SMALL_SNIPPETS=1` | opt-in decoding of snippet text only for the visible rows of small-pool queries (same result payload) |
+| `AUTOFIND_RAW_NEW_PATH=1` | opt-in exact-path keys for the fresh-index new-path marker; a miss falls back to the database conflict check |
+| `AUTOFIND_BATCH_FILE_WRITES=1` | opt-in single SQLite savepoint per prepared batch, replaying per file on failure (same rows, faster fresh index) |
 | `AUTOFIND_SHOW_TIMINGS` | `autofind index` prints the per-stage timings |
 | `AUTOFIND_KEEP_TEMP_MAX_AGE` | seconds before an abandoned updater staging directory counts as stale (default 86400) |
 | `AUTOFIND_GRACE_SECONDS` | seconds during which `.part` files are never removed (default 3600) |
