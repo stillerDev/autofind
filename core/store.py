@@ -72,6 +72,7 @@ except ImportError:
 
 _BM25: dict = {"key": None, "index": None, "building_fp": None}
 FTS_WRITE_BATCH_ROWS = 4096
+_FTS_REBUILD_BATCH_BYTES = 8 * 1024 * 1024
 # Same line breaks as str.splitlines(), including Unicode line separators.
 _EMAIL_LINE_BREAKS = r"\n\r\v\f\x1c-\x1e\x85\u2028\u2029"
 _EMAIL_HEADER = re.compile(
@@ -921,15 +922,31 @@ def _rebuild_fts(conn: sqlite3.Connection, batch: int = 4000) -> None:
         conn.execute(FTS_PLAIN_SQL)
         _set_meta(conn, "fts_delete", "0")
     pending: list[tuple[int, str]] = []
+    pending_bytes = 0
+
+    def flush_pending() -> None:
+        nonlocal pending_bytes
+        conn.executemany("INSERT INTO chunks_fts(rowid, text) VALUES(?,?)", pending)
+        pending.clear()
+        pending_bytes = 0
+
     for chunk_id, text in _iter_chunk_texts(conn):
         # CJK runs become bigrams here, in the same index as the latin words:
         # one tier, not the main table plus a full copy of the CJK subset.
-        pending.append((chunk_id, cjk_bigrams(text)))
+        rendered = cjk_bigrams(text)
+        size = getsizeof(rendered)
+        # Unicode strings can occupy four bytes per character, and bigrams
+        # expand CJK text. The established row cap alone can retain tens of
+        # MiB. Keep the same transaction, statement order and all rows, with
+        # an additional byte ceiling (one oversized row still fits alone).
+        if pending and pending_bytes + size > _FTS_REBUILD_BATCH_BYTES:
+            flush_pending()
+        pending.append((chunk_id, rendered))
+        pending_bytes += size
         if len(pending) >= batch:
-            conn.executemany("INSERT INTO chunks_fts(rowid, text) VALUES(?,?)", pending)
-            pending.clear()
+            flush_pending()
     if pending:
-        conn.executemany("INSERT INTO chunks_fts(rowid, text) VALUES(?,?)", pending)
+        flush_pending()
     _ensure_vocab(conn)
     _set_meta(conn, "fts_v9", "1")
 
