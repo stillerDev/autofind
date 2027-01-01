@@ -19,6 +19,8 @@ Binarising the query too would only lose information without saving a byte.
 
 from __future__ import annotations
 
+import os
+
 from .lazynp import np
 
 BITS_PER_BYTE = 8
@@ -104,10 +106,16 @@ def lut_scores(bits: np.ndarray, query: np.ndarray) -> np.ndarray:
     # MSB first: bit d of byte b is dimension 8*b + d, matching np.unpackbits.
     signs = (((patterns[:, None] >> (7 - np.arange(8))) & 1).astype(np.float32) * 2.0) - 1.0
     tables = (signs @ padded.reshape(cols, 8).T).T  # (cols, 256)
-    scores = np.zeros(rows, dtype=np.float32)
     # A byte whose eight query dimensions are zero adds exactly zero.
     # Skip its gather; ascending active-byte order preserves accumulation.
     active = np.flatnonzero(np.any(padded.reshape(cols, 8) != 0, axis=1))
+    if os.environ.get("AUTOFIND_NATIVE_FILEVEC") == "1":
+        from .native_filevec import lut_scores_native
+
+        native = lut_scores_native(bits, tables, active)
+        if native is not None:
+            return native
+    scores = np.zeros(rows, dtype=np.float32)
     columns = range(cols) if len(active) == cols else active
     if rows >= 131_072 and len(active) >= 4 and bits.dtype == np.uint8:
         # Work on cache-sized bands of packed rows. Every row still encounters
