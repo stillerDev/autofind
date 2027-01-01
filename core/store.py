@@ -4518,7 +4518,23 @@ class Store:
 
     def set_tags(self, file_ids: Iterable[int], tag: str, on: bool = True) -> int:
         return personal_store.set_tags(self.conn, file_ids, tag, on)
-    def ocr_scope(self, terms: Sequence[str]) -> set[int]:
+
+    def _ranked_text_scope_ids(self, file_ids: Collection[int]) -> tuple[int, ...] | None:
+        """Bounded canonical IDs, or None to retain full text scope."""
+        if (self.sealed or len(file_ids) > 4096
+                or any(type(fid) is not int or not -(1 << 63) <= fid < (1 << 63)
+                       for fid in file_ids)):
+            return None
+        params = tuple(file_ids)
+        try:
+            variable_limit = self.conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+        except (AttributeError, sqlite3.Error):
+            variable_limit = 999
+        return params if len(params) <= variable_limit else None
+
+    def ocr_scope(
+        self, terms: Sequence[str], file_ids: Collection[int] | None = None,
+    ) -> set[int]:
         """Files whose images' OCR text carries every term (AND).
 
         `ocr:invoice` is the answer to "the screenshot where the word invoice
@@ -4526,14 +4542,26 @@ class Store:
         The same Unicode-lowered literal AND predicates apply to plain and
         sealed OCR text. Stream rows; a rare term should not retain all OCR
         documents in memory merely to test it.
+        A small ranked candidate pool can use the existing file-id index.
         """
         clean = [str(term or "").strip().lower()[:120] for term in terms]
         clean = [term for term in clean if term]
         if not clean:
             return set()
+        restriction = ""
+        params: tuple[int, ...] = ()
+        if file_ids is not None:
+            scoped = self._ranked_text_scope_ids(file_ids)
+            if scoped is None:
+                return self.ocr_scope(terms) & set(file_ids)
+            if not scoped:
+                return set()
+            params = scoped
+            restriction = f" AND i.file_id IN ({','.join('?' * len(params))})"
         rows = self.conn.execute(
             "SELECT i.file_id, i.ocr_text FROM images i "
-            "WHERE i.file_id IS NOT NULL AND i.ocr_text IS NOT NULL"
+            "WHERE i.file_id IS NOT NULL AND i.ocr_text IS NOT NULL" + restriction,
+            params,
         )
         scope: set[int] = set()
         try:
@@ -4546,12 +4574,15 @@ class Store:
             rows.close()
         return scope
 
-    def email_scope(self, from_values: Sequence[str], subject_values: Sequence[str]) -> set[int]:
+    def email_scope(
+        self, from_values: Sequence[str], subject_values: Sequence[str],
+        file_ids: Collection[int] | None = None,
+    ) -> set[int]:
         """Files whose mail headers match `from:` / `subject:` (each AND).
 
         Headers are part of the extracted text, so this decompresses only the
-        email corpus — a small fraction of any index — and matches the header
-        line case-insensitively.
+        email corpus — or its already-admitted ranked candidates — and
+        matches the header line case-insensitively.
         """
         froms = [str(v or "").strip().lower()[:MAX_TEXT_FIELD_CHARS] for v in from_values]
         subjects = [str(v or "").strip().lower()[:MAX_TEXT_FIELD_CHARS] for v in subject_values]
@@ -4559,8 +4590,19 @@ class Store:
         subjects = [v for v in subjects if v]
         if not froms and not subjects:
             return set()
+        restriction = ""
+        params: tuple[int, ...] = ()
+        if file_ids is not None:
+            scoped = self._ranked_text_scope_ids(file_ids)
+            if scoped is None:
+                return self.email_scope(from_values, subject_values) & set(file_ids)
+            if not scoped:
+                return set()
+            params = scoped
+            restriction = f" AND id IN ({','.join('?' * len(params))})"
         rows = self.conn.execute(
-            "SELECT id FROM files WHERE kind = 'email'"
+            "SELECT id FROM files WHERE kind = 'email'" + restriction,
+            params,
         ).fetchall()
         scope: set[int] = set()
         for row in rows:

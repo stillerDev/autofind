@@ -1279,9 +1279,11 @@ def _tag_collection_scope(store: Store, parsed: ParsedQuery,
         groups.append(set(store.collection_ids_for_names(parsed.collections, eligible) if bounded
                           else store.collection_ids_for_names(parsed.collections)))
     if parsed.ocr_terms:
-        groups.append(set(store.ocr_scope(parsed.ocr_terms)))
+        groups.append(set(store.ocr_scope(parsed.ocr_terms, eligible) if bounded
+                          else store.ocr_scope(parsed.ocr_terms)))
     if parsed.email_from or parsed.email_subject:
-        groups.append(set(store.email_scope(parsed.email_from, parsed.email_subject)))
+        groups.append(set(store.email_scope(parsed.email_from, parsed.email_subject, eligible) if bounded
+                          else store.email_scope(parsed.email_from, parsed.email_subject)))
     if not groups:
         return set()
     scope = groups[0]
