@@ -522,10 +522,21 @@ async function loadHotkeys() {
   }
 }
 
-function actionForChord(chord) {
+function actionForChord(chord, event) {
   if (!chord) return "";
   for (const action of HOTKEY_ACTIONS) {
     if ((state.hotkeys[action] || []).includes(chord)) return action;
+  }
+  // Existing Latin shortcuts should also work on a Cyrillic keyboard
+  // layout. An explicitly configured key always wins.
+  // Never reinterpret ordinary typing, Latin layout differences or AltGraph.
+  const key = String(event?.key || "");
+  if (event && (event.ctrlKey || event.altKey || event.metaKey)
+      && !event.getModifierState?.("AltGraph")
+      && /^\p{Script=Cyrillic}$/u.test(key) && /^Key[A-Z]$/.test(event.code || "")) {
+    const parts = chord.split("+");
+    parts[parts.length - 1] = event.code.slice(3).toLowerCase();
+    return actionForChord(parts.join("+"));
   }
   return "";
 }
@@ -2317,7 +2328,7 @@ document.addEventListener("keydown", (event) => {
   if (["boot", "onboard", "annotate", "help-overlay"].some((id) => $(id)?.hidden === false)
     || ["confirm", "preview", "modal", "settings", "wall-editor", "dups-drawer"].some((id) => $(id)?.classList.contains("open"))) return;
   const chord = chordOfEvent(event);
-  const action = actionForChord(chord);
+  const action = actionForChord(chord, event);
   if (["next", "prev", "open", "reveal", "preview", "select"].includes(action)) {
     if (state.compareActive) return;
     const delta = action === "next" ? 1 : action === "prev" ? -1 : 0;

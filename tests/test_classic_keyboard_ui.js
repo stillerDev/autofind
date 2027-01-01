@@ -96,3 +96,27 @@ test("Escape closes wallpaper editor before its parent Settings dialog",()=>{
   f.press("Escape");
   assert.deepEqual(closed,["wall-editor","settings"]);
 });
+
+
+test("modified classic shortcuts retain Latin bindings on a Cyrillic keyboard layout",()=>{
+  const f=fixture(),actions=[];
+  f.ctx.state.hotkeys={search:["ctrl+k"],settings:[],panel:["ctrl+alt+k"]};
+  f.ctx.HOTKEY_ACTIONS=["search","settings","panel"];
+  f.ctx.runHotkey=action=>{if(action)actions.push(action);return Boolean(action);};
+  vm.runInContext(source.slice(source.indexOf("const MODIFIER_KEYS"),source.indexOf("function chordLabel(")),f.ctx);
+  vm.runInContext(source.slice(source.indexOf("function actionForChord("),source.indexOf("function runHotkey(")),f.ctx);
+  const cyrillic="\u043b"; // Russian layout's physical K
+  f.press(cyrillic,"",{ctrlKey:true,code:"KeyK"});
+  assert.deepEqual(actions,["search"]);
+  // An explicitly configured layout-specific chord always takes precedence.
+  f.ctx.state.hotkeys.settings=["ctrl+"+cyrillic];
+  f.press(cyrillic,"",{ctrlKey:true,code:"KeyK"});
+  assert.deepEqual(actions,["search","settings"]);
+  f.press(cyrillic,"",{ctrlKey:true,altKey:true,code:"KeyK",getModifierState:n=>n==="AltGraph"});
+  f.press(cyrillic,"",{code:"KeyK"});
+  // Don't reinterpret an ASCII key from another Latin layout.
+  f.press("a","",{ctrlKey:true,code:"KeyK"});
+  f.press("\u00e9","",{ctrlKey:true,code:"KeyK"});
+  f.press("k","",{ctrlKey:true,code:"KeyK"});
+  assert.deepEqual(actions,["search","settings","search"]);
+});
