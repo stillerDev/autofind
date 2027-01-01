@@ -116,16 +116,16 @@ def verify_pack(pack: str) -> str | None:
     directory = pack_dir(pack)
     for artifact in PACKS[pack].artifacts:
         path = directory / artifact.name
-        if not path.is_file():
-            return f"missing {artifact.name}"
         try:
+            if not path.is_file():
+                return f"missing {artifact.name}"
             size = path.stat().st_size
+            if size != artifact.bytes_expected:
+                return f"{artifact.name}: {size} bytes, expected {artifact.bytes_expected}"
+            if file_sha256(path) != artifact.sha256:
+                return f"{artifact.name}: checksum mismatch"
         except OSError:
             return f"{artifact.name}: unreadable"
-        if size != artifact.bytes_expected:
-            return f"{artifact.name}: {size} bytes, expected {artifact.bytes_expected}"
-        if file_sha256(path) != artifact.sha256:
-            return f"{artifact.name}: checksum mismatch"
     return None
 
 

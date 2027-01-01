@@ -1300,7 +1300,7 @@ def _cmd_model(args, config: IndexConfig) -> int:
 
     try:
         directory = model_packs.download_pack(args.pack, progress=progress)
-    except RuntimeError as exc:
+    except (RuntimeError, OSError) as exc:
         print(f"download failed: {exc}", file=sys.stderr)
         return 1
     print(f"{args.pack} ready in {directory}")
