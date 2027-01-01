@@ -12,7 +12,7 @@ from itertools import pairwise
 TEXT_BLOCK_CHARS = 16384
 
 
-def pack_text(text: str) -> tuple[bytes, int, int, bytes, bytes]:
+def pack_text(text: str, *, level: int = 6) -> tuple[bytes, int, int, bytes, bytes]:
     """Return hash, character length, block size, offsets and compressed bytes."""
     # Reuse the UTF-8 bytes for both the content digest and compression. A
     # large Unicode document no longer allocates a second whole-file buffer.
@@ -20,10 +20,29 @@ def pack_text(text: str) -> tuple[bytes, int, int, bytes, bytes]:
     offsets = [0]
     blocks: list[bytes] = []
     total = 0
+    # Compression of an identical UTF-8 block at the same level is exact.
+    # Keep only a small document-local cache; unique documents stop probing
+    # after 32 misses, and short documents never allocate a cache at all.
+    cache: dict[bytes, bytes] | None = (
+        {} if type(text) is str and type(level) is int
+        and 0 < TEXT_BLOCK_CHARS <= 16384 and len(text) >= 4 * TEXT_BLOCK_CHARS else None
+    )
+    probes = 0
+    reused = False
     for start in range(0, len(text), TEXT_BLOCK_CHARS):
         raw = text[start:start + TEXT_BLOCK_CHARS].encode("utf-8")
         checksum.update(raw)
-        block = zlib.compress(raw, 6)
+        block = cache.get(raw) if cache is not None else None
+        if block is None:
+            block = zlib.compress(raw, level)
+            if cache is not None and len(cache) < 16:
+                cache[raw] = block
+        else:
+            reused = True
+        if cache is not None and not reused:
+            probes += 1
+            if probes >= 32:
+                cache = None
         blocks.append(block)
         total += len(block)
         offsets.append(total)
