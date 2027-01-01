@@ -28,6 +28,7 @@ from xml.etree import ElementTree as ET
 
 A_T = "{http://schemas.openxmlformats.org/drawingml/2006/main}t"
 P_SLIDE_ID = "{http://schemas.openxmlformats.org/presentationml/2006/main}sldId"
+P_SLIDE_LIST = "{http://schemas.openxmlformats.org/presentationml/2006/main}sldIdLst"
 _DOC_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 R_ID = "{" + _DOC_REL + "}id"
 PKG_REL = "{http://schemas.openxmlformats.org/package/2006/relationships}Relationship"
@@ -233,18 +234,26 @@ def _pptx_slide_order(archive: zipfile.ZipFile, budget: Budget, names: list[str]
     if not fallback or presentation not in names or relationships not in names:
         return fallback
     wanted: list[str] = []
+    list_complete = False
     try:
         for _, node in xml_events(archive, presentation, budget):
-            if node.tag == P_SLIDE_ID:
+            if node.tag == P_SLIDE_ID and len(wanted) < MAX_SLIDES:
                 reference = node.get(R_ID)
                 if reference is None:
                     return fallback
                 wanted.append(reference)
-                if len(wanted) == len(fallback):
-                    break
+            elif node.tag == P_SLIDE_LIST:
+                if list_complete:
+                    return fallback
+                list_complete = True
             node.clear()
-        if len(wanted) != len(fallback) or len(set(wanted)) != len(wanted):
+        # A complete parsed presentation list is authoritative, even if
+        # fewer slides are listed than there are numeric ZIP members.
+        # Missing or truncated metadata retains the legacy fallback.
+        if not list_complete or len(set(wanted)) != len(wanted):
             return fallback
+        if not wanted:
+            return []
         pending = set(wanted)
         valid_members = set(numeric_order)
         mapped: dict[str, str] = {}
