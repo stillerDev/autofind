@@ -1091,7 +1091,17 @@ class NameIndex:
             positions, scores = self._vectorised_scores(needle, candidates)
             if not len(positions):
                 return []
-            order = np.argsort(-scores, kind="stable")[:limit]
+            if len(needle) == 1 and len(scores) >= 4096 and limit * 8 < len(scores):
+                # Exact stable top-k: find the score cutoff, retain every
+                # score strictly above it, then fill boundary ties in the
+                # original candidate order before the small stable sort.
+                cutoff = np.partition(scores, len(scores) - limit)[len(scores) - limit]
+                better = np.flatnonzero(scores > cutoff)
+                equal = np.flatnonzero(scores == cutoff)[:limit - len(better)]
+                selected = np.concatenate((better, equal))
+                order = selected[np.argsort(-scores[selected], kind="stable")]
+            else:
+                order = np.argsort(-scores, kind="stable")[:limit]
             return [
                 (int(self.ids[positions[i]]), float(scores[i])) for i in order
             ]
@@ -1146,6 +1156,8 @@ class NameIndex:
         off those positions; the numbers are identical to `_score`'s.
         """
         encoded = needle.encode("ascii", "surrogatepass")
+        if len(encoded) == 1:
+            return self._single_vectorised_scores(encoded[0], candidates)
         if bounded_name_memory_enabled() and len(encoded) > 1:
             return self._stream_vectorised_scores(encoded, candidates)
         starts = self.offsets[candidates].astype(np.int32)
@@ -1179,28 +1191,6 @@ class NameIndex:
             return candidates[:0], np.empty(0, dtype=np.float64)
 
         picked = match_positions[:, survivors]
-        if len(encoded) == 1:
-            # A one-byte query never reaches the literal tier (`_literal`
-            # starts at two bytes), but the Python scorer still gave its
-            # literal branch to every name containing the character — and for
-            # one byte, "contains" and "subsequence" are the same set. So the
-            # literal formula is the score here, skip penalty included-not.
-            position = picked[0]
-            offset_in_name = position - starts[survivors]
-            score = np.full(len(survivors), 120.0)
-            score += np.where(offset_in_name == 0, 40.0, 0.0)
-            previous = self.blob_array[np.maximum(position.astype(np.int64) - 1, 0)]
-            score += np.where(
-                (offset_in_name != 0)
-                & np.isin(previous, np.frombuffer(BOUNDARY_CHARS, dtype=np.uint8)),
-                20.0,
-                0.0,
-            )
-            score += 30.0 / np.maximum(
-                self.name_chars[candidates[survivors]], 1
-            ).astype(np.float64)
-            return candidates[survivors], score
-
         score = np.zeros(len(survivors), dtype=np.float64)
         run = np.ones(len(survivors), dtype=np.int64)
         for step in range(len(encoded)):
@@ -1220,6 +1210,39 @@ class NameIndex:
         score -= 0.4 * (self.name_chars[candidates[survivors]] - len(encoded))
         score = np.maximum(score, 1.0)
         return candidates[survivors], score
+
+    def _single_vectorised_scores(
+        self, byte: int, candidates: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Exact one-byte literal scores without multi-step greedy scratch."""
+        column = byte - ALPHABET_FIRST
+        table = self.alpha_positions[self.alpha_starts[column]:self.alpha_starts[column + 1]]
+        if not len(table):
+            return candidates[:0], np.empty(0, dtype=np.float64)
+        starts = self.offsets[candidates].astype(np.int32)
+        ends = starts + self.name_len[candidates]
+        index = np.searchsorted(table, starts, side="left")
+        found = table[np.minimum(index, len(table) - 1)]
+        survivors = np.nonzero((index < len(table)) & (found < ends))[0]
+        if not len(survivors):
+            return candidates[:0], np.empty(0, dtype=np.float64)
+        selected = candidates[survivors]
+        position = found[survivors]
+        offset_in_name = position - starts[survivors]
+        # Single characters never run the literal nomination tier, but
+        # their score is its original literal formula, not a subsequence
+        # penalty. Preserve the float64 operations and tie order.
+        score = np.full(len(survivors), 120.0)
+        score += np.where(offset_in_name == 0, 40.0, 0.0)
+        previous = self.blob_array[np.maximum(position.astype(np.int64) - 1, 0)]
+        score += np.where(
+            (offset_in_name != 0)
+            & np.isin(previous, np.frombuffer(BOUNDARY_CHARS, dtype=np.uint8)),
+            20.0,
+            0.0,
+        )
+        score += 30.0 / np.maximum(self.name_chars[selected], 1).astype(np.float64)
+        return selected, score
 
     def _stream_vectorised_scores(
         self, encoded: bytes, candidates: np.ndarray
