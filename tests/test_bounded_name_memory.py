@@ -143,3 +143,30 @@ def test_packed_prefix_sort_exact_with_long_ties_and_all_bytes(monkeypatch):
     expected = sorted(range(len(same)), key=lambda i: (same[i].rstrip(b"\x00"),
                                                        paths[i].rstrip(b"\x00")))
     assert list(nameindex._name_order_bounded(lower_blob, path_blob, offsets, path_offsets)) == expected
+
+
+def test_many_timestamp_ties_tiled_order_matches_global(monkeypatch):
+    rng = random.Random(2027)
+    # Many two/three-row ties, singletons, negative/signed-zero times, plus
+    # one huge group which must remain intact across several tile cutoffs.
+    times = [-0.0, 0.0] * 100 + [i // 3 - 100 for i in range(1200)] + [999.0] * 250
+    rng.shuffle(times)
+    names = [f"{['Résumé', '报告', 'A', 'a', 'Ω'][i % 5]}-{i % 17}.txt" for i in range(len(times))]
+    rows = rows_for(names, times)
+    # Deliberately duplicate full path keys within equal mtimes to test
+    # stable original position tie-breaking, not just path comparison.
+    for i, row in enumerate(rows):
+        if i % 7 == 0:
+            row["path"] = "C:/same/path.txt"
+    monkeypatch.setenv("AUTOFIND_BOUNDED_NAME_MEMORY", "1")
+    monkeypatch.setattr(nameindex, "_NAME_SORT_TILE", 37)
+    monkeypatch.setattr(nameindex, "_NEWEST_SORT_TILE_MIN", 2**63)
+    baseline = nameindex.NameIndex.from_rows(rows)
+    expected = baseline.newest_order.tobytes()
+    expected_times = baseline.newest_times.tobytes()
+    monkeypatch.setattr(nameindex, "_NEWEST_SORT_TILE_MIN", 1)
+    index = nameindex.NameIndex.from_rows(rows)
+    assert index.newest_order.tobytes() == expected
+    assert index.newest_times.tobytes() == expected_times
+    assert index._paths_view is None
+    assert index._names_view is None

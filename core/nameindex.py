@@ -66,12 +66,25 @@ ALPHA_TILE_BYTES = 512 * 1024
 NAME_AUTO_STREAM_MIN_FILES = 200_000
 _NAME_SORT_PREFIX_MIN = 131_072
 _NAME_SORT_TILE = 32_768
+_NEWEST_SORT_TILE_MIN = 131_072
 # Query bytes outside the table (control chars, non-ASCII) take the Python
 # scorer, exactly like before.
 ALPHABET_CHARS = frozenset(chr(code) for code in range(0x20, 0x7F))
 # Bumped whenever the alpha table's byte range changes: a sidecar saved under
 # a different table must not be read by code whose column math assumes this one.
 SCOPE_ORDER_BUILD_BUDGET = 64 * 1024 * 1024
+
+def _whole_key_tiles(edges, count: int) -> Iterable[tuple[int, int]]:
+    """Coalesce adjacent complete equal-key groups into bounded sort spans."""
+    start = 0
+    while start < count:
+        edge = int(np.searchsorted(edges, start + _NAME_SORT_TILE, side="right")) - 1
+        if edge < 0 or int(edges[edge]) <= start:
+            edge += 1
+        end = int(edges[edge])
+        yield start, end
+        start = end
+
 
 def _name_order_bounded(lower_array, path_array, offsets, path_offsets) -> array:
     """Stable exact name/path ordering with bounded temporary Python keys.
@@ -117,17 +130,10 @@ def _name_order_bounded(lower_array, path_array, offsets, path_offsets) -> array
     edges = np.r_[np.flatnonzero((a[1:] != a[:-1]) | (b[1:] != b[:-1])) + 1, count]
     del prefixes, packed, a, b, lengths, valid
     result = array("I")
-    start = 0
-    while start < count:
-        # Join adjacent complete prefix groups into a single bounded sort.
-        # An unusually large identical-prefix group goes through one legacy
-        # sort; its members cannot be divided without comparing full keys.
-        edge = int(np.searchsorted(edges, start + _NAME_SORT_TILE, side="right")) - 1
-        if edge < 0 or int(edges[edge]) <= start:
-            edge += 1
-        end = int(edges[edge])
+    # An unusually large identical-prefix group goes through one legacy sort;
+    # its members cannot be divided without comparing full keys.
+    for start, end in _whole_key_tiles(edges, count):
         result.extend(sorted(map(int, ordered[start:end]), key=key))
-        start = end
     return result
 
 
@@ -631,9 +637,21 @@ class NameIndex:
                     # Many tiny tie groups (e.g. extracted archive entries)
                     # favour a single sort over thousands of Python calls.
                     if len(changes) > max(2, len(self) // 16):
-                        positions = np.asarray(sorted(
-                            range(len(self)), key=lambda i: (-self.mtimes[i], path_key(i))
-                        ), dtype=np.uint32)
+                        if len(self) >= _NEWEST_SORT_TILE_MIN:
+                            # Numeric ordering is already stable. Never split
+                            # an equal-mtime group across tiles; sorting each
+                            # complete span uses exactly the legacy comparator.
+                            # A large single tie group may need a full sort.
+                            edges = np.r_[np.flatnonzero(~equal) + 1, len(self)]
+                            for start, end in _whole_key_tiles(edges, len(self)):
+                                positions[start:end] = sorted(
+                                    map(int, positions[start:end]),
+                                    key=lambda i: (-self.mtimes[i], path_key(i)),
+                                )
+                        else:
+                            positions = np.asarray(sorted(
+                                range(len(self)), key=lambda i: (-self.mtimes[i], path_key(i))
+                            ), dtype=np.uint32)
                     else:
                         for lo, hi in zip(changes[::2], changes[1::2]):
                             positions[lo:hi + 1] = sorted(
