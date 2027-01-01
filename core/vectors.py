@@ -54,7 +54,7 @@ import threading
 import time
 from array import array
 from collections.abc import Iterable
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 from typing import Any, cast
 
@@ -139,7 +139,7 @@ def create(conn: sqlite3.Connection, dim: int) -> None:
 
 def upsert_vec_rows(
     conn: sqlite3.Connection, table: str, id_column: str,
-    rows: Iterable[tuple[int, bytes]],
+    rows: Iterable[tuple[int, bytes]], *, skip_equal: bool = False,
 ) -> None:
     """Replace/insert vec0 vectors inside the caller-owned write transaction.
 
@@ -149,6 +149,23 @@ def upsert_vec_rows(
     """
     update = f"UPDATE {table} SET embedding = ? WHERE {id_column} = ?"
     insert = f"INSERT INTO {table}({id_column}, embedding) VALUES (?, ?)"
+    if skip_equal:
+        # Acquire the same writer transaction as the first mirror UPDATE,
+        # even when every existing float blob proves bit-identical. An empty
+        # iterable still leaves the connection untouched, as before.
+        iterator = iter(rows)
+        first = next(iterator, None)
+        if first is None:
+            return
+        conn.execute(f"UPDATE {table} SET embedding = embedding WHERE 0")
+        select = f"SELECT embedding FROM {table} WHERE {id_column} = ?"
+        for row_id, payload in chain((first,), iterator):
+            existing = conn.execute(select, (row_id,)).fetchone()
+            if existing is None:
+                conn.execute(insert, (row_id, payload))
+            elif existing[0] != payload:
+                conn.execute(update, (payload, row_id))
+        return
     for row_id, payload in rows:
         if conn.execute(update, (payload, row_id)).rowcount == 0:
             conn.execute(insert, (row_id, payload))

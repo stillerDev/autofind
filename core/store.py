@@ -512,6 +512,7 @@ def _mirror_image_vectors(conn: sqlite3.Connection) -> None:
         vecstore.upsert_vec_rows(
             conn, table, "image_id",
             ((int(row[0]), vecstore.dequantize_vector(row[1], dim).tobytes()) for row in rows),
+            skip_equal=True,
         )
 
 
@@ -535,6 +536,7 @@ def _mirror_image_dimension(conn: sqlite3.Connection, dim: int, table: str) -> N
                 vecstore.upsert_vec_rows(
                     conn, table, "image_id",
                     ((int(row[0]), vecstore.dequantize_vector(row[1], dim).tobytes()) for row in rows),
+                    skip_equal=True,
                 )
         finally:
             cursor.close()
