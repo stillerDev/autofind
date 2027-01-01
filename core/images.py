@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import math
 import os
 import sys
 from dataclasses import dataclass
@@ -33,6 +34,7 @@ DARK_THRESHOLD = 118
 SMALL_TEXT_WIDTH = 1100
 MAX_PIXELS = 20_000_000
 _VISUAL_RGB_BORROW_MIN_PIXELS = 1_000_000
+_PUBLIC_THUMBNAIL_MIN_PIXELS = 1_000_000
 
 
 @dataclass(slots=True)
@@ -163,12 +165,42 @@ def preprocess_for_ocr(
     return ImageOps.autocontrast(gray, cutoff=1).convert("RGB")
 
 
+def _public_rgb_thumbnail(image: Image.Image, limit: int) -> Image.Image | None:
+    """Use non-mutating public resize for verified base RGB thumbnails.
+
+    Pillow 12.0.0's thumbnail chooses the integer aspect ratio closest to the
+    source, not simply round(width * scale). On a decoded base Image, draft
+    does nothing and its final resize uses reducing_gap=2.0. Other versions,
+    image subclasses/modes, invalid sizes and small inputs stay on the old
+    copy/thumbnail path rather than assuming equivalent rounding or decoding.
+    """
+    if (getattr(Image, "__version__", None) != "12.0.0" or type(image) is not Image.Image or image.mode != "RGB"
+            or type(limit) is not int or limit <= 0 or max(image.size) <= limit
+            or image.width * image.height < _PUBLIC_THUMBNAIL_MIN_PIXELS
+            or os.environ.get("AUTOFIND_PUBLIC_RGB_THUMBNAIL", "1") != "1"
+            or _borrow_rgb_enabled()):
+        return None
+    aspect = image.width / image.height
+    if image.width <= image.height:
+        ideal = limit * aspect
+        width = max(1, min((math.floor(ideal), math.ceil(ideal)), key=lambda n: abs(aspect - n / limit)))
+        height = limit
+    else:
+        ideal = limit / aspect
+        height = max(1, min((math.floor(ideal), math.ceil(ideal)),
+                            key=lambda n: 0 if n == 0 else abs(aspect - limit / n)))
+        width = limit
+    return image.resize((width, height), RESAMPLE, reducing_gap=2.0)
+
+
 def thumbnail_bytes(image: Image.Image, size: int | None = None, quality: int = 82) -> bytes:
     if size is None:
         size = IndexConfig().thumb_size  # honours a changed config default
-    shallow = _shallow_rgb(image)
-    thumb = shallow if shallow is not None else image.copy()
-    thumb.thumbnail((size, size), RESAMPLE)
+    thumb = _public_rgb_thumbnail(image, size)
+    if thumb is None:
+        shallow = _shallow_rgb(image)
+        thumb = shallow if shallow is not None else image.copy()
+        thumb.thumbnail((size, size), RESAMPLE)
     buffer = io.BytesIO()
     thumb.convert("RGB").save(buffer, format="JPEG", quality=quality, optimize=True)
     return buffer.getvalue()
