@@ -128,12 +128,16 @@ def verify_pack() -> str | None:
     directory = pack_dir()
     for artifact in INDRA_ARTIFACTS:
         path = directory / artifact.name
-        if not path.is_file():
-            return f"missing {artifact.name}"
-        if path.stat().st_size != artifact.bytes_expected:
-            return f"{artifact.name}: {path.stat().st_size} bytes, expected {artifact.bytes_expected}"
-        if file_sha256(path) != artifact.sha256:
-            return f"{artifact.name}: checksum mismatch"
+        try:
+            if not path.is_file():
+                return f"missing {artifact.name}"
+            size = path.stat().st_size
+            if size != artifact.bytes_expected:
+                return f"{artifact.name}: {size} bytes, expected {artifact.bytes_expected}"
+            if file_sha256(path) != artifact.sha256:
+                return f"{artifact.name}: checksum mismatch"
+        except OSError:
+            return f"{artifact.name}: unreadable"
     return None
 
 

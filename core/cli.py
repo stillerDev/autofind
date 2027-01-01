@@ -1223,12 +1223,15 @@ def _cmd_ocr(args, config: IndexConfig) -> int:
 
             try:
                 directory = indra.download_pack(progress=_progress)
-            except RuntimeError as exc:
+                problem = indra.verify_pack()
+            except (RuntimeError, OSError) as exc:
                 print(f"download failed: {exc}", file=sys.stderr)
                 return 1
-            problem = indra.verify_pack()
-            print(f"indra ready in {directory}" + (f" ({problem})" if problem else ""))
-            return 0 if problem is None else 1
+            if problem is not None:
+                print(f"download failed: {problem}", file=sys.stderr)
+                return 1
+            print(f"indra ready in {directory}")
+            return 0
         if target not in ("all", "*") and target not in ocr_languages.MODELS:
             print(f"unknown OCR model: {target}. available: {', '.join(ocr_languages.MODELS)}", file=sys.stderr)
             return 2
