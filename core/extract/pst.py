@@ -30,6 +30,7 @@ SUBJECT_TAGS = (b"SUBJ", b"\x1e\x00\x37\x00", b"\x1f\x00\x37\x00")
 BODY_TAGS = (b"BODY", b"\x01\x00\x37\x00", b"\x02\x00\x37\x00")
 TAGS = SUBJECT_TAGS + BODY_TAGS
 _MIN_TEXT = 4
+_ASCII_NONPRINTABLE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 def _decode(payload: bytes) -> str:
@@ -48,8 +49,13 @@ def _decode(payload: bytes) -> str:
 
 
 def _clean(text: str) -> str:
-    text = "".join(ch if ch.isprintable() or ch in "\n\r\t" else " " for ch in text)
-    return re.sub(r"\s+", " ", text).strip()
+    if not text.isprintable():
+        if text.isascii():
+            # Exact ASCII equivalent of isprintable() except allowed CR/LF/TAB.
+            text = _ASCII_NONPRINTABLE.sub(" ", text)
+        else:
+            text = "".join(ch if ch.isprintable() or ch in "\n\r\t" else " " for ch in text)
+    return " ".join(text.split())
 
 
 def _tagged_records(data: bytes, offset: int) -> list[str]:
