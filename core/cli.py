@@ -1440,6 +1440,22 @@ def _open_store(config: IndexConfig, db_path: Path, readonly: bool = True) -> St
     )
 
 
+def _resolve_file_target(store: Store, target: str) -> int:
+    """Resolve a SQLite-sized decimal id first, otherwise use path matching."""
+    if target.isdecimal():
+        try:
+            candidate = int(target)
+        except ValueError:
+            candidate = 0
+        if 0 < candidate <= (1 << 63) - 1:
+            row = store.file_by_id(candidate)
+            if row:
+                return int(row["id"])
+    # Paths retain forgiving slash and case matching, including digit-like
+    # names that are not valid database ids.
+    return int(store.resolve_paths([target]).get(target, 0))
+
+
 def _cmd_pin(args, config: IndexConfig, db_path: Path) -> int:
     from .personal import pin
 
@@ -1449,15 +1465,7 @@ def _cmd_pin(args, config: IndexConfig, db_path: Path) -> int:
     store = _open_store(config, db_path, readonly=False)
     try:
         target = args.target.strip()
-        file_id = 0
-        if target.isdigit():
-            row = store.file_by_id(int(target))
-            file_id = int(row["id"]) if row else 0
-        if not file_id:
-            # A path is matched the same forgiving way the import matches one:
-            # separators and case are not something a user should have to get right.
-            resolved = store.resolve_paths([target])
-            file_id = int(resolved.get(target, 0))
+        file_id = _resolve_file_target(store, target)
         if not file_id:
             print(f"not in the index: {target}", file=sys.stderr)
             return 1
@@ -1651,13 +1659,7 @@ def _cmd_tag(args, config: IndexConfig, db_path: Path) -> int:
     store = _open_store(config, db_path, readonly=False)
     try:
         target = args.target.strip()
-        file_id = 0
-        if target.isdigit():
-            row = store.file_by_id(int(target))
-            file_id = int(row["id"]) if row else 0
-        if not file_id:
-            resolved = store.resolve_paths([target])
-            file_id = int(resolved.get(target, 0))
+        file_id = _resolve_file_target(store, target)
         if not file_id:
             print(f"not in the index: {target}", file=sys.stderr)
             return 1
@@ -2010,13 +2012,7 @@ def _cmd_note(args, config: IndexConfig, db_path: Path) -> int:
     store = _open_store(config, db_path, readonly=False)
     try:
         target = args.target.strip()
-        file_id = 0
-        if target.isdigit():
-            row = store.file_by_id(int(target))
-            file_id = int(row["id"]) if row else 0
-        if not file_id:
-            resolved = store.resolve_paths([target])
-            file_id = int(resolved.get(target, 0))
+        file_id = _resolve_file_target(store, target)
         if not file_id:
             print(f"not in the index: {target}", file=sys.stderr)
             return 1

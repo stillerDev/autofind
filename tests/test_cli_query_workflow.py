@@ -3,7 +3,18 @@ import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from core.cli import _cmd_alias, _cmd_export, _cmd_open_top, _cmd_tag, _results_markdown, _top_hit
+import pytest
+
+from core.cli import (
+    _cmd_alias,
+    _cmd_export,
+    _cmd_note,
+    _cmd_open_top,
+    _cmd_pin,
+    _cmd_tag,
+    _results_markdown,
+    _top_hit,
+)
 from core.config import IndexConfig
 from core.embed import HashingEmbedder
 from core.indexer import run_index
@@ -134,3 +145,24 @@ def test_successful_cli_open_is_not_failed_by_unavailable_usage_writer(tmp_path,
     launch.assert_called_once_with(str(path))
     write.assert_called_once()
     assert capsys.readouterr().out.strip() == str(path)
+
+@pytest.mark.parametrize("command", [_cmd_pin, _cmd_tag, _cmd_note])
+@pytest.mark.parametrize("target", ["\u00b2", "999999999999999999999"])
+def test_invalid_numeric_file_target_is_a_normal_missing_file(command, target, tmp_path, capsys):
+    config, db, _, _ = _fixture(tmp_path)
+    args = SimpleNamespace(target=target, tag="fixture", text=["fixture"], off=False, json=True)
+    assert command(args, config, db) == 1
+    assert "not in the index:" in capsys.readouterr().err
+
+
+def test_cli_personal_actions_keep_valid_id_and_path_resolution(tmp_path):
+    config, db, embedder, path = _fixture(tmp_path)
+    with Store(db, embedder.name, embedder.dim, readonly=True) as store:
+        file_id = store.resolve_paths([str(path)])[str(path)]
+    assert _cmd_pin(SimpleNamespace(target=str(file_id), off=False, json=True), config, db) == 0
+    assert _cmd_tag(SimpleNamespace(target=str(path), tag="fixture", off=False), config, db) == 0
+    assert _cmd_note(SimpleNamespace(target=str(file_id), text=["fixture"], off=False), config, db) == 0
+    with Store(db, embedder.name, embedder.dim, readonly=True) as store:
+        assert file_id in store.pinned_ids()
+        assert store.tags_for([file_id]) == {file_id: ["fixture"]}
+        assert store.notes_for([file_id]) == {file_id: "fixture"}
