@@ -1279,7 +1279,8 @@ $("grid-filters").addEventListener("click", (event) => {
 function refreshMinimalText() {
   applyTheme(document.documentElement.dataset.theme === "light");
   if (!$("settings-panel").hidden) loadSettings();
-  render(true);
+  if (state.compareActive) load();
+  else render(true);
   renderLastUpdate();
   loadStats();
   syncSortChip();

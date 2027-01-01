@@ -2104,7 +2104,8 @@ function wire() {
       paintLang();
       paintSince();
       paintDynamicLabels();
-      if (state.query) renderResults({ hits: state.hits }, false);
+      if (state.compareActive) runSearch({ skipHistory: true });
+      else if (state.query) renderResults({ hits: state.hits }, false);
       else renderIdle();
     }
   });
