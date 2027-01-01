@@ -2549,11 +2549,14 @@ function openRegexBuilder(open) {
 
 /* --------------------------------- 13: watcher status / index freshness */
 
+let freshnessRevision = 0;
 async function refreshFreshness() {
   const badge = $("fresh-badge");
   if (!badge) return;
+  const revision = ++freshnessRevision;
   try {
     const [watch, health] = await Promise.all([api("/api/watch"), api("/api/health")]);
+    if (revision !== freshnessRevision) return;
     const watching = watch && watch.running ? ui("fresh.watching") : ui("fresh.off");
     const age = health && health.last_index_age_s != null
       ? ui("fresh.age", { age: fmtAge(health.last_index_age_s) })
@@ -2562,7 +2565,7 @@ async function refreshFreshness() {
     badge.classList.toggle("on", Boolean(watch && watch.running));
     badge.hidden = false;
   } catch (error) {
-    badge.hidden = true;
+    if (revision === freshnessRevision) badge.hidden = true;
   }
 }
 
