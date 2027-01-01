@@ -309,12 +309,14 @@ function hotkeyNote(message) {
 }
 
 async function refreshToggleHotkey() {
-  const revision = hotkeyRevision;
+  if (capturingHotkey || savingHotkey) return;
+  const revision = ++hotkeyRevision;
   try {
     const data = await api("/api/hotkeys");
     if (revision !== hotkeyRevision || capturingHotkey || savingHotkey) return;
     renderToggleHotkey(data);
   } catch (error) {
+    if (revision !== hotkeyRevision || capturingHotkey || savingHotkey) return;
     hotkeyNote(t("minimal.note.error", { error: error.message }));
   }
 }

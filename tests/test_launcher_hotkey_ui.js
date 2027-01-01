@@ -61,3 +61,41 @@ test("supported chord is acknowledged only after the save succeeds",async()=>{
   assert.match(f.hosts["launcher-hotkey"].innerHTML,/Ctrl/);
   assert.match(f.hosts["launcher-hotkey-note"].textContent,/error/);
 });
+
+function deferred(){
+  let resolve,reject;
+  const promise=new Promise((ok,fail)=>{resolve=ok;reject=fail;});
+  return {promise,resolve,reject};
+}
+test("a stale launcher hotkey refresh cannot replace a newer confirmed binding",async()=>{
+  const f=fixture(payload=>({hotkeys:payload.hotkeys}));
+  const old=deferred(),fresh=deferred();
+  const replies=[old,fresh];
+  f.ctx.api=()=>replies.shift().promise;
+  const a=f.ctx.refreshToggleHotkey(),b=f.ctx.refreshToggleHotkey();
+  fresh.resolve({hotkeys:{toggle:["alt+p"]}});await b;
+  old.resolve({hotkeys:{toggle:["ctrl+j"]}});await a;
+  assert.equal(f.hosts["launcher-hotkey"].innerHTML,"<kbd>Alt</kbd><kbd>P</kbd>");
+  assert.equal(f.hosts["scr-hotkey"].innerHTML,"<kbd>Alt</kbd><kbd>P</kbd>");
+});
+
+test("a refresh failure arriving after a hotkey save cannot erase the restart notice",async()=>{
+  const f=fixture(payload=>({hotkeys:payload.hotkeys}));
+  const old=deferred();
+  f.ctx.api=()=>old.promise;
+  const pending=f.ctx.refreshToggleHotkey();
+  f.ctx.api=async()=>({hotkeys:configured});
+  f.start();
+  f.key("Alt");
+  await f.key("Space");
+  assert.equal(f.hosts["launcher-hotkey-note"].textContent,"minimal.hotkey.restart");
+  old.reject(Error("late offline"));await pending;
+  assert.equal(f.hosts["launcher-hotkey-note"].textContent,"minimal.hotkey.restart");
+});
+
+test("an authoritative hotkey refresh error is still shown",async()=>{
+  const f=fixture(()=>({}));
+  f.ctx.api=async()=>{throw Error("offline");};
+  await f.ctx.refreshToggleHotkey();
+  assert.equal(f.hosts["launcher-hotkey-note"].textContent,"minimal.note.error");
+});
