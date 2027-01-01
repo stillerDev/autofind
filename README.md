@@ -121,8 +121,11 @@ settings directly.
 | `AutoFind.bat` | Regular application and normal profile. |
 | `AutoFind-Turbo-Design.cmd` | Balanced experimental profile: Rust fuzzy/hashing, scoped names, content recall and bounded query plan. |
 | `AutoFind-Turbo-Design-Max.cmd` | Additional experimental RAM filter, header slicing, weighted batches, generation clock/batching and connection-local WAL tuning. |
+| `AutoFind-RND-RAM.cmd` | W112 low-memory research profile. Enables bounded Indra CJK OCR sub-batches alongside the existing opt-in memory controls. |
 
 Both Turbo scripts use port 18981, a separate `.qa-user-home` profile and no tray or global hotkey. Close one before opening the other. They do not reuse the normal index; compare quality, latency, memory and writes on the same corpus before choosing Max.
+
+The W112 RAM launcher uses port 18982 and a separate `.qa-rnd-user-home` profile. The CJK batch option is off in other launchers. In a Windows CPU run on a mixed 4400×3400 screenshot, peak working set fell from 1710.2 to 578.6 MiB (−66%); persisted OCR text, thumbnail, hashes, chunk spans and vectors matched. This is a workload-specific result, not a general process-memory cap or a guarantee for other model/runtime builds. The same W112 verification run passed 2,460 Python tests, 312 JavaScript tests, 1,445 RAM-profile tests and 39 native checks.
 
 ### Building from source
 
