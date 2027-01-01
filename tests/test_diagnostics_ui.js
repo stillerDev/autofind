@@ -45,10 +45,10 @@ test("a current diagnostic failure remains visible",async()=>{
 
 
 function settingsAuditFixture(){
-  const nodes={settings:{classList:{toggle(){}}},about:{innerHTML:""},"audit-breakdown":{innerHTML:""}};
+  const nodes={settings:{hidden:true,classList:{toggle(){}}},about:{innerHTML:""},"audit-breakdown":{innerHTML:""}};
   const requests=[];
   const ctx=vm.createContext({
-    $:id=>nodes[id],t:key=>key,esc:String,fmtSize:String,
+    document:{activeElement:null},$:id=>nodes[id],t:key=>key,esc:String,fmtSize:String,
     api:url=>{const wait=deferred();requests.push({url,...wait});return wait.promise;},
     loadStats:async()=>({}),loadCompareAvailability(){},renderTelemetryBadge(){},
     renderPortableBadge(){},loadExclusions(){}
@@ -99,4 +99,24 @@ test("current audit failure leaves previous About values and reports error in br
   f.requests[1].reject(Error("audit unavailable"));await settle();
   assert.match(f.nodes.about.innerHTML,/audit.files<\/dt><dd>12<\/dd>/);
   assert.match(f.nodes["audit-breakdown"].innerHTML,/audit unavailable/);
+});
+
+test("closed classic Settings cannot retain invisible keyboard focus",async()=>{
+  const f=settingsAuditFixture();
+  const panel=f.nodes.settings,doc={activeElement:null};
+  const origin={isConnected:true,focus(){doc.activeElement=this;}};
+  const close={focus(){doc.activeElement=this;}};
+  f.nodes["settings-close"]=close;
+  f.ctx.document=doc;
+  panel.hidden=true;
+  panel.contains=node=>node===close;
+  origin.focus();
+  f.ctx.setSettings(true);
+  assert.equal(panel.hidden,false);
+  assert.equal(doc.activeElement,close);
+  f.ctx.setSettings(false);
+  assert.equal(panel.hidden,true);
+  assert.equal(doc.activeElement,origin);
+  const html=fs.readFileSync(path.join(__dirname,"..","web","index.html"),"utf8");
+  assert.match(html,/<div class="modal" id="settings"[^>]*\bhidden\b/);
 });

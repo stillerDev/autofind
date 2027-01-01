@@ -352,7 +352,12 @@ async function openWallEditor() {
   if (!url) return;
   const revision = ++editor.revision;
   editor.open = true;
-  $("wall-editor").classList.add("open");
+  const dialog = $("wall-editor");
+  const wasHidden = dialog.hidden;
+  if (wasHidden) dialog._returnFocus = document.activeElement;
+  dialog.hidden = false;
+  dialog.classList.add("open");
+  if (wasHidden) $("wall-editor-close")?.focus?.();
   syncWallZoom();
   if (editor.url === url && editor.image) return;
   editor.url = url;
@@ -368,7 +373,13 @@ async function openWallEditor() {
 function closeWallEditor() {
   editor.revision += 1;
   editor.open = false;
-  $("wall-editor").classList.remove("open");
+  const dialog = $("wall-editor");
+  const restore = dialog.contains?.(document.activeElement);
+  dialog.classList.remove("open");
+  dialog.hidden = true;
+  const previous = dialog._returnFocus;
+  dialog._returnFocus = null;
+  if (restore && previous?.isConnected) previous.focus();
 }
 
 function syncWallZoom() {
@@ -405,8 +416,14 @@ function resetWallFrame() {
 let auditRevision = 0;
 
 function setSettings(open) {
-  $("settings").classList.toggle("open", Boolean(open));
+  const dialog = $("settings");
+  const wasHidden = dialog.hidden;
+  const restore = !open && dialog.contains?.(document.activeElement);
+  if (open && wasHidden) dialog._returnFocus = document.activeElement;
+  dialog.hidden = !open;
+  dialog.classList.toggle("open", Boolean(open));
   if (open) {
+    if (wasHidden) $("settings-close")?.focus?.();
     loadStats();
     loadAbout();
     loadCompareAvailability();
@@ -415,6 +432,9 @@ function setSettings(open) {
     loadExclusions();
   } else {
     auditRevision += 1;
+    const previous = dialog._returnFocus;
+    dialog._returnFocus = null;
+    if (restore && previous?.isConnected) previous.focus();
   }
 }
 

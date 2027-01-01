@@ -67,3 +67,26 @@ test("old wallpaper editor image cannot overwrite newer editor geometry",async()
   first.resolve(imageA);await old;
   assert.equal(vm.runInContext("editor.image.naturalWidth",ctx),20);
 });
+
+test("closed wallpaper editor cannot keep focus and returns it to opener",async()=>{
+  const doc={activeElement:null};
+  const origin={isConnected:true,focus(){doc.activeElement=this;}};
+  const close={focus(){doc.activeElement=this;}};
+  const panel={hidden:true,contains:node=>node===close,classList:{add(){},remove(){}}};
+  origin.focus();
+  const ctx=vm.createContext({
+    theme:{id:"custom",wall:'url("fixture")',scale:1},tokenUrl:x=>x,
+    document:doc,$:id=>id==="wall-editor"?panel:id==="wall-editor-close"?close:{},
+    clampScale:x=>x,loadImage:async()=>({naturalWidth:10})
+  });
+  const a=source.indexOf("const editor =");
+  vm.runInContext(source.slice(a,source.indexOf("function stageCover(",a)),ctx);
+  await ctx.openWallEditor();
+  assert.equal(panel.hidden,false);
+  assert.equal(doc.activeElement,close);
+  ctx.closeWallEditor();
+  assert.equal(panel.hidden,true);
+  assert.equal(doc.activeElement,origin);
+  const html=fs.readFileSync(path.join(__dirname,"..","web","index.html"),"utf8");
+  assert.match(html,/<div class="modal" id="wall-editor"[^>]*\bhidden\b/);
+});

@@ -2296,8 +2296,8 @@ document.addEventListener("keydown", (event) => {
     if (!$("annotate").hidden) { closeAnnotate(); return; }
     if ($("modal").classList.contains("open")) { closeSimilar(); return; }
     if ($("preview").classList.contains("open")) { closePreview(); return; }
-    if ($("settings").classList.contains("open")) { setSettings(false); return; }
     if ($("wall-editor").classList.contains("open")) { closeWallEditor(); return; }
+    if ($("settings").classList.contains("open")) { setSettings(false); return; }
     if ($("dups-drawer").classList.contains("open")) { setDups(false); return; }
     if ($("panel").classList.contains("open")) { setPanel(false); return; }
     if (!$("help-overlay").hidden) { $("help-overlay").hidden = true; return; }

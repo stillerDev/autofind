@@ -82,3 +82,17 @@ test("comparison workbench never opens old classic-search selection",()=>{
   f.press("Enter");
   assert.deepEqual(f.opens,[]);
 });
+
+test("Escape closes wallpaper editor before its parent Settings dialog",()=>{
+  const f=fixture(),closed=[];
+  const get=f.ctx.$;
+  f.ctx.$=id=>id==="boot"?null:get(id);
+  f.nodes.settings={classList:{contains:s=>s==="open"}};
+  f.nodes["wall-editor"]={classList:{contains:s=>s==="open"}};
+  f.ctx.closeWallEditor=()=>{closed.push("wall-editor");f.nodes["wall-editor"].classList.contains=()=>false;};
+  f.ctx.setSettings=()=>closed.push("settings");
+  f.press("Escape");
+  assert.deepEqual(closed,["wall-editor"]);
+  f.press("Escape");
+  assert.deepEqual(closed,["wall-editor","settings"]);
+});
