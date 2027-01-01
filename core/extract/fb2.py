@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import zipfile
 from pathlib import Path
 
@@ -53,10 +54,28 @@ def _fb2_stream_parts(text: str, max_chars: int) -> str | None:
     return "\n".join(groups) if matched else None
 
 
+def _read_prefix(path: str | Path, max_bytes: int) -> bytes:
+    """Avoid allocating the entire 20 MiB cap for short e-books."""
+    with open(path, "rb") as handle:
+        # Keep unusual/custom read-size semantics (including negative caps).
+        if type(max_bytes) is not int or not 64 * 1024 < max_bytes <= sys.maxsize:
+            return handle.read(max_bytes)
+        # The opened file's size is an allocation hint, not an EOF proof.
+        # Probe one byte beyond it and continue to the cap if the file grew.
+        try:
+            hint = os.fstat(handle.fileno()).st_size + 1
+        except OSError:
+            hint = 64 * 1024
+        first = min(max_bytes, max(64 * 1024, hint))
+        data = handle.read(first)
+        if len(data) == first and first < max_bytes:
+            data += handle.read(max_bytes - first)
+        return data
+
+
 def extract_fb2(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
     """FictionBook 2: readable text from <p> elements plus metadata."""
-    with open(path, "rb") as handle:
-        data = handle.read(max_bytes)
+    data = _read_prefix(path, max_bytes)
     try:
         text = data.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -145,8 +164,7 @@ def extract_wps(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
 
 def extract_mobi(path: str | Path, max_bytes: int = 20 * 1024 * 1024) -> str:
     """MOBI/AZW3: uncompressed text or embedded HTML inside the container."""
-    with open(path, "rb") as handle:
-        data = handle.read(max_bytes)
+    data = _read_prefix(path, max_bytes)
     for encoding in ("utf-8", "cp1252"):
         try:
             text = data.decode(encoding)
