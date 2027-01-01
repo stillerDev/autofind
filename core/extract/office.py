@@ -459,6 +459,10 @@ def _strip_markup(blob: bytes) -> str:
     text = re.sub(r"(?s)<[^>]+>", " ", text)
     text = (text.replace("&nbsp;", " ").replace("&amp;", "&")
                 .replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"'))
+    # Normal single spaces already equal the replacement. Skip the regex
+    # entirely when it cannot change the text; otherwise keep its exact path.
+    if "  " not in text and "\t" not in text:
+        return text
     return re.sub(r"[ \t]+", " ", text)
 
 
