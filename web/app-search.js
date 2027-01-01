@@ -155,6 +155,9 @@ async function runSearch(options = {}) {
     return;
   }
   if (!state.query) {
+    // Clearing an existing query is itself an undoable query transition.
+    // Do not add an entry on startup, or while following Undo/Redo.
+    if (!options.skipHistory && state.filterPos >= 0) pushFilterHistory("");
     // Invalidate a response already in flight for the previous query.
     state.searchSeq += 1;
     state.hits = [];

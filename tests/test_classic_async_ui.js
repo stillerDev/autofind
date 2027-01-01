@@ -120,3 +120,33 @@ test("clearing query removes old facet counts, approximate marker and stale sugg
   assert.equal(ctx.state.chips.length,0);
   assert.equal(removed,1);
 });
+
+test("Undo after clearing a classic query restores the last query, Redo clears again", async()=>{
+  const {ctx,q,calls}=searchContext(async()=>({hits:[{file_id:1}],ms:1}));
+  ctx.state.filterStack=[];
+  ctx.state.filterPos=-1;
+  const filterSource=fs.readFileSync(path.join(web,"app-filters.js"),"utf8");
+  vm.runInContext(filterSource.slice(filterSource.indexOf("function pushFilterHistory("),
+    filterSource.indexOf("const HISTORY_KEY")),ctx);
+  vm.runInContext("renderIdle=()=>{}; clearPicks=()=>{};",ctx);
+  q.value="";
+  await vm.runInContext("runSearch()",ctx);
+  assert.equal(ctx.state.filterStack.length,0);
+  q.value="alpha";
+  await vm.runInContext("runSearch()",ctx);
+  q.value="beta";
+  await vm.runInContext("runSearch()",ctx);
+  q.value="";
+  await vm.runInContext("runSearch()",ctx);
+  await vm.runInContext("runSearch()",ctx); // repeated idle refresh is not a new edit
+  vm.runInContext("undoFilter()",ctx);
+  assert.equal(q.value,"beta");
+  assert.equal(ctx.state.filterPos,1);
+  await new Promise(resolve=>setImmediate(resolve));
+  vm.runInContext("redoFilter()",ctx);
+  assert.equal(q.value,"");
+  assert.equal(ctx.state.filterPos,2);
+  assert.deepEqual(Array.from(ctx.state.filterStack),["alpha","beta",""]);
+  assert.equal(ctx.state.hits.length,0);
+  assert.equal(calls.length,3); // alpha, beta, undo beta; idle is local
+});
