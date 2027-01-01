@@ -32,3 +32,40 @@ def test_epub_empty_and_whitespace_parts_are_skipped_in_fallback_file_order(tmp_
         archive.writestr("a.html", "<p>\u2003\t\n</p>")
         archive.writestr("b.xhtml", "\n<p>last</p>\n")
     assert extract_epub(path) == "first\nlast"
+
+
+def test_epub_character_references_decode_once_and_preserve_visible_text(tmp_path: Path):
+    path = tmp_path / "references.epub"
+    target = "\u0434\u043e\u043a\u0443\u043c\u0435\u043d\u0442"
+    numeric = "".join(f"&#{ord(character)};" for character in target)
+    chapter = ("<html><body><p>" + numeric +
+               " &amp;lt; &lt; &apos; &quot; &#x4e2d; &nbsp; &#160; "
+               "&amp;#65; &unknown; &#0;</p></body></html>")
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("chapter.xhtml", chapter)
+    assert extract_epub(path) == target + " &lt; < ' \" \u4e2d &#65; &unknown; &#0;"
+
+
+def test_epub_numeric_reference_text_is_searchable_in_index(tmp_path: Path):
+    from core.config import IndexConfig
+    from core.embed import HashingEmbedder
+    from core.indexer import run_index
+    from core.search import search_page
+    from core.store import Store
+
+    root = tmp_path / "corpus"
+    root.mkdir()
+    target = "\u0434\u043e\u043a\u0443\u043c\u0435\u043d\u0442"
+    numeric = "".join(f"&#{ord(character)};" for character in target)
+    path = root / "book.epub"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("mimetype", "application/epub+zip")
+        archive.writestr("chapter.xhtml", f"<html><body><p>{numeric}</p></body></html>")
+        archive.writestr("book.opf", "<package><manifest><item id='one' href='chapter.xhtml'/>"
+                         "</manifest><spine><itemref idref='one'/></spine></package>")
+    embedder = HashingEmbedder()
+    with Store(tmp_path / "index.db", embedder.name, embedder.dim) as store:
+        run_index([root], IndexConfig(home=tmp_path / "profile"), store, embedder)
+        fid = int(store.get_file(str(path))["id"])
+        assert store.file_text(fid) == target
+        assert [hit.file_id for hit in search_page(store, embedder, "content:" + target).hits] == [fid]

@@ -26,6 +26,8 @@ from collections.abc import Callable
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+from .fb2 import _xml_character_ref
+
 A_T = "{http://schemas.openxmlformats.org/drawingml/2006/main}t"
 P_SLIDE_ID = "{http://schemas.openxmlformats.org/presentationml/2006/main}sldId"
 P_SLIDE_LIST = "{http://schemas.openxmlformats.org/presentationml/2006/main}sldIdLst"
@@ -458,12 +460,24 @@ def extract_xlsx(path: str | Path) -> str:
     return "\n".join(lines)
 
 
+_EPUB_CHARACTER_REF = re.compile(r"&(?:nbsp|amp|lt|gt|quot|apos|#[0-9]+|#x[0-9A-Fa-f]+);")
+
+
+def _epub_character_ref(match: re.Match[str]) -> str:
+    if match.group() == "&nbsp;":
+        return " "
+    # FictionBook and XHTML share XML predefined/numeric character references.
+    # Convert in one pass so escaped literal reference text stays literal.
+    value = _xml_character_ref(match)
+    return " " if value == "\u00a0" else value
+
+
 def _strip_markup(blob: bytes) -> str:
     text = blob.decode("utf-8", errors="replace")
     text = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", text)
     text = re.sub(r"(?s)<[^>]+>", " ", text)
-    text = (text.replace("&nbsp;", " ").replace("&amp;", "&")
-                .replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", '"'))
+    if "&" in text:
+        text = _EPUB_CHARACTER_REF.sub(_epub_character_ref, text)
     # Normal single spaces already equal the replacement. Skip the regex
     # entirely when it cannot change the text; otherwise keep its exact path.
     if "  " not in text and "\t" not in text:
