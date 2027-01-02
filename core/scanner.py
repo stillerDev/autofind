@@ -330,6 +330,8 @@ def iter_entries(
             # per directory. Windows case variants still take the normal loader.
             if respect_ignore and any(entry.name.lower() in IGNORE_FILES for entry in listing):
                 ignore.add_directory(dirpath)
+            local_ignored = ignore.child_matcher(dirpath) if respect_ignore else None
+            extra_ignored = extra_ignore.child_matcher(dirpath) if extra_ignore else None
             dir_resolved: str | None = None  # resolved once per directory
             for entry in listing:
                 name = entry.name
@@ -345,21 +347,21 @@ def iter_entries(
                         continue
                     if name in excluded_dirs:
                         continue
-                    subdir = os.path.join(dirpath, name)
-                    if extra_ignore is not None and extra_ignore.is_ignored(subdir, True):
+                    subdir = entry.path
+                    if extra_ignored is not None and extra_ignored(name, True):
                         continue
                     if privacy and name.lower() in blocked:
                         if skipped is not None:
                             skipped.append((subdir, f"directory '{name.lower()}'"))
                         continue
-                    if respect_ignore and ignore.is_ignored(subdir, True):
+                    if local_ignored is not None and local_ignored(name, True):
                         continue
                     stack.append(subdir)
                     continue
-                path = os.path.join(dirpath, name)
-                if respect_ignore and ignore.is_ignored(path, False):
+                path = entry.path
+                if local_ignored is not None and local_ignored(name, False):
                     continue
-                if extra_ignore is not None and extra_ignore.is_ignored(path, False):
+                if extra_ignored is not None and extra_ignored(name, False):
                     continue
                 # Same classification as the single-file path: an unknown
                 # extension is sniffed here too, instead of being labelled
@@ -374,7 +376,7 @@ def iter_entries(
                     continue
                 if dir_resolved is None:
                     dir_resolved = str(Path(dirpath).resolve())
-                full = os.path.join(dir_resolved, name)
+                full = path if dir_resolved == dirpath else os.path.join(dir_resolved, name)
                 compact_prefix = (full[:-len(name)] if isinstance(seen, CompactPathSet)
                                   and name and "/" not in name and "\\" not in name else None)
                 if compact_prefix is not None and isinstance(seen, CompactPathSet):

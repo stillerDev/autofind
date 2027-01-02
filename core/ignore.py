@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 IGNORE_FILES = (".gitignore", ".cursorignore", ".autofindignore")
@@ -125,10 +126,7 @@ class IgnoreSet:
         normalised = path.replace("\\", "/").rstrip("/")
         return normalised.lower() if self.case_insensitive else normalised
 
-    def is_ignored(self, path: str, is_dir: bool) -> bool:
-        if not self.rules:
-            return False
-        target = self._key(str(path))
+    def _ancestors(self, target: str) -> list[tuple[str, list[Rule]]]:
         # Only ancestors can apply. Walking the actual path is bounded by
         # depth, whereas iterating all loaded rules repeatedly scans unrelated
         # sibling repositories (and grows quadratically with a large tree).
@@ -140,10 +138,62 @@ class IgnoreSet:
             base, sep, _ = base.rpartition("/")
             if not sep:
                 break
-        if not applicable:
-            return False
         applicable.reverse()
+        return applicable
 
+    def child_matcher(self, directory: str) -> Callable[[str, bool], bool] | None:
+        """Bind ignore ancestry for one scandir listing, after loading its manifests.
+
+        Ancestors and their directory-only verdicts are identical for siblings.
+        The returned matcher is local to this listing, never cached across
+        add_directory calls or reused by the watcher.
+        """
+        if not self.rules:
+            return None
+        parent = self._key(directory)
+
+        def fallback(name: str, is_dir: bool) -> bool:
+            return self.is_ignored(os.path.join(directory, name), is_dir)
+
+        # e.g. drive-relative C: on Windows doesn't insert a separator.
+        if self._key(os.path.join(directory, "x")) != parent + "/x":
+            return fallback
+        groups: list[tuple[str, list[Rule]]] = []
+        blocked_parent = False
+        for base, rules in self._ancestors(parent):
+            relative = parent[len(base):].lstrip("/")
+            if relative:
+                parts = relative.split("/")
+                if any(self._evaluate(rules, "/".join(parts[:end]), True)
+                       for end in range(1, len(parts) + 1)):
+                    blocked_parent = True
+                    break
+            groups.append((relative + "/" if relative else "", rules))
+        if not blocked_parent and not groups and os.sep != "/":
+            return None
+
+        def match(name: str, is_dir: bool) -> bool:
+            # A literal backslash in a POSIX filename is a separator to the
+            # canonical matcher; it may introduce another intermediate path.
+            if "\\" in name:
+                return fallback(name, is_dir)
+            if blocked_parent:
+                return True
+            leaf = name.lower() if self.case_insensitive else name
+            ignored = False
+            for prefix, rules in groups:
+                verdict = self._evaluate(rules, prefix + leaf, is_dir)
+                if verdict is not None:
+                    ignored = verdict
+            return ignored
+
+        return match
+
+    def is_ignored(self, path: str, is_dir: bool) -> bool:
+        if not self.rules:
+            return False
+        target = self._key(str(path))
+        applicable = self._ancestors(target)
         ignored = False
         for base, rules in applicable:
             relative = target[len(base):].lstrip("/")
