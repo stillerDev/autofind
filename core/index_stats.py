@@ -5,6 +5,28 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 
+class SensitiveScanReport:
+    """Keep the exact number of refusals without retaining unused path names."""
+
+    __slots__ = ("_count", "_items", "_limit")
+
+    def __init__(self, *, bounded: bool) -> None:
+        self._count = 0
+        self._items: list[tuple[str, str]] = []
+        self._limit = 5 if bounded else None
+
+    def append(self, item: tuple[str, str], /) -> None:
+        self._count += 1
+        if self._limit is None or len(self._items) < self._limit:
+            self._items.append(item)
+
+    def __len__(self) -> int:
+        return self._count
+
+    def examples(self) -> list[tuple[str, str]]:
+        return self._items[:5]
+
+
 @dataclass(slots=True)
 class IndexStats:
     scanned: int = 0

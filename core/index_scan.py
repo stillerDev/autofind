@@ -9,13 +9,13 @@ from .compact_paths import CompactPathSet
 from .config import IndexConfig, rules_for_roots
 from .ignore import IgnoreSet
 from .ignore import parse as parse_ignore
-from .scanner import FileEntry, iter_entries
+from .scanner import FileEntry, SkippedPaths, iter_entries
 
 
 def scan_entries(
     roots: Sequence[str | Path],
     config: IndexConfig,
-    blocked: list[tuple[str, str]],
+    blocked: SkippedPaths,
     scan_errors: list[tuple[str, str]] | None = None,
     *, shared_seen: CompactPathSet | None = None,
     defer_unknown: bool = False,

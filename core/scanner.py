@@ -13,6 +13,7 @@ import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 from .compact_paths import CompactPathSet
 from .config import MAX_FILE_BYTES
@@ -248,13 +249,19 @@ def dedupe_roots(roots: Iterable[str | Path]) -> list[str]:
     return out
 
 
+class SkippedPaths(Protocol):
+    """Append-only scan diagnostics; standalone callers can still use a list."""
+
+    def append(self, item: tuple[str, str], /) -> None: ...
+
+
 def iter_entries(
     roots: Iterable[str | Path],
     excluded_dirs: frozenset[str] = frozenset(),
     max_bytes: int = MAX_FILE_BYTES,
     min_bytes: int = 32,
     privacy: bool = True,
-    skipped: list[tuple[str, str]] | None = None,
+    skipped: SkippedPaths | None = None,
     respect_ignore: bool = True,
     categories: frozenset[str] | set[str] | None = None,
     extra_ignore: IgnoreSet | None = None,
@@ -395,7 +402,7 @@ def iter_entries(
 def _passes_privacy(
     path: str,
     privacy: bool,
-    skipped: list[tuple[str, str]] | None,
+    skipped: SkippedPaths | None,
     categories: frozenset[str] | set[str] | None = None,
 ) -> bool:
     if not privacy:

@@ -65,7 +65,7 @@ from .index_pool import (
 )
 from .index_results import FileResult
 from .index_scan import scan_entries
-from .index_stats import IndexStats
+from .index_stats import IndexStats, SensitiveScanReport
 from .index_workers import (
     lower_priority as _lower_priority,
 )
@@ -144,7 +144,7 @@ def run_index(
         cleanup_stale_artifacts(config.home)
     except Exception:
         pass  # maintenance must never block indexing
-    blocked: list[tuple[str, str]] = []
+    blocked = SensitiveScanReport(bounded=os.environ.get("AUTOFIND_BOUNDED_SCAN_REPORT", "0") == "1")
     # The walk reports itself as a scan phase with no total: no percent can
     # be honest before the corpus size is known, so the UI shows found
     # files instead of a bar racing to 100%.
@@ -161,7 +161,7 @@ def run_index(
         shared_seen=seen if isinstance(seen, CompactPathSet) else None,
     )
     scan_owns_seen = isinstance(seen, CompactPathSet) and len(roots) == 1
-    stats = IndexStats(scanned=0, sensitive=len(blocked), sensitive_examples=blocked[:5])
+    stats = IndexStats(scanned=0, sensitive=len(blocked), sensitive_examples=blocked.examples())
     # A store that starts empty cannot contain a stale path to preserve as a
     # rename. Snapshot this once so a fresh full build can skip one indexed SHA
     # lookup per file. On an existing index, keep the rename check enabled.
@@ -255,7 +255,7 @@ def run_index(
                         yield from emit(deferred_heavy)
                         deferred_heavy.clear()
         stats.sensitive = len(blocked)
-        stats.sensitive_examples = blocked[:5]
+        stats.sensitive_examples = blocked.examples()
         stats.timings["scan"] = scan_elapsed
         stats.timings["decide"] = decide_elapsed
         if progress:
