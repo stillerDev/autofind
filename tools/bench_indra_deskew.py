@@ -54,16 +54,24 @@ def arm(args):
         AUTOFIND_NATIVE_INDRA_DESKEW=args.arm,
         AUTOFIND_BOUNDED_INDRA_CJK_BATCH="1",
     )
+    if args.combined:
+        os.environ["AUTOFIND_NATIVE_INDRA_LINES"] = args.arm
+        os.environ["AUTOFIND_LAZY_INDRA_RECOGNIZERS"] = args.arm
     from core.ocr import indra, ocr_page, result_dict
     from core.ocr.native_deskew import _load
+    from core.ocr.native_indra import _load_reduce
 
+    if args.combined and args.arm == "1" and _load_reduce() is None:
+        raise RuntimeError("native line DLL missing or mismatched")
     if args.arm == "1" and _load() is None:
         raise RuntimeError("native DLL missing or mismatched")
     problem = indra.verify_pack()
     if problem:
         raise RuntimeError(problem)
     # Pin same provider, session thread budget and model weights in each arm.
+    load_start = time.perf_counter()
     indra._CORE = indra.Engine.load(args.pack, threads=2)
+    load_wall = time.perf_counter() - load_start
     pages = list(fixtures())
     original_score = indra._row_sharpness
     original_skew = indra.estimate_skew
@@ -134,6 +142,7 @@ def arm(args):
             {
                 "arm": args.arm,
                 "wall": wall,
+                "load_wall": load_wall,
                 "baseline_mib": baseline_rss / 2**20,
                 "peak_mib": usage[0] / 2**20,
                 "score_seconds": elapsed_score[0],
@@ -152,6 +161,7 @@ def main():
     parser.add_argument("--pack", type=Path, required=True)
     parser.add_argument("--arm", choices=("0", "1"))
     parser.add_argument("--order", default="0110")
+    parser.add_argument("--combined", action="store_true", help="compare both native kernels and lazy recognizers together")
     args = parser.parse_args()
     if args.arm is not None:
         arm(args)
@@ -159,7 +169,7 @@ def main():
     expected = None
     for mode in args.order:
         run = subprocess.run(
-            [sys.executable, __file__, "--pack", str(args.pack), "--arm", mode],
+            [sys.executable, __file__, "--pack", str(args.pack), "--arm", mode] + (["--combined"] if args.combined else []),
             capture_output=True,
             text=True,
         )
