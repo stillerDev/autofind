@@ -431,3 +431,12 @@ cd shell-app && cargo check --locked
 - First-index privacy scanning: 626.8 to 587.7 ms on 4,096 generated files; 592.5 to 538.7 ms with 96 exclusions, exact index/search parity. Directory-resolved rules are reused per sibling listing. [ADR](docs/decisions/sibling-privacy-scan.md)
 - Cancellation during sparse/filtered walks, uncertain watcher stat handling, malformed index/watch roots, missing onboarding folders, and clipboard wildcard protection. No personal index was used for experiments.
 - Validation: 2,611 Python tests passed/3 skipped; 317 JS tests passed; Ruff, mypy and independent Rust DLL rebuild passed.
+
+
+## Local R&D W124 (2027-01-02; not published to main)
+
+- Exact Rust BM25 scoring: 120k postings 2.304 to 0.471 ms, traced scratch allocations 2.95 MB to 1.1 KB; 80 exact HTTP payloads on synthetic 24k rows (typical broad text examples 14–26% faster, other queries flat). Enabled in R&D launchers, guarded fallback. [ADR](docs/decisions/native-bm25-score.md)
+- Metadata-only indexing opt-in: bounded proof of an exhausted queue, 4096 generated media files 685.8 to 376.8 ms and peak indexing tree 162.2 to 59.2 MiB. Mixed queues keep old worker policy; the baseline has tie variance on independently built indexes. [ADR](docs/decisions/local-name-only-batches.md)
+- Optional hidden WebView2 memory policy: 449.61 to 398.01 MiB summed WS and 132.71 to 121.83 MiB USS with quiet notifications; same page/document restored. Visible memory is unchanged and 50–100 MiB whole-app target is still open. [ADR](docs/decisions/idle-webview-memory.md)
+- Startup doctor streaming: identical integrity report; 127.07 to 85.22 ms, process peak WS 62.85 to 51.22 MiB in isolated test. Startup diagnostics own the index-access reservation; watcher stop cannot apply a partial snapshot; speculative queries yield to indexing. [ADR](docs/decisions/doctor-streamed-sample.md)
+- Full suite 2635 Python passed/3 skipped, 317 JS, 11 native shell tests, Ruff/mypy clean, independent native BM25 rebuild byte-identical.
