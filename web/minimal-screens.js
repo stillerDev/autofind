@@ -790,9 +790,37 @@ function setProgress(position, total, elapsed, status, running) {
 }
 
 let indexBusy = false;
+let activeIndexId = null;
+let cancelPending = false;
+
+function indexCancelControl(id, pending = false, finalizing = false) {
+  activeIndexId = id || null;
+  cancelPending = pending;
+  const button = $("idx-cancel");
+  button.hidden = !activeIndexId || finalizing;
+  button.disabled = button.hidden || pending;
+}
+
+async function stopActiveIndex() {
+  const id = activeIndexId;
+  if (!id || $("idx-cancel").disabled) return;
+  indexCancelControl(id, true);
+  paint("idx-status", t("minimal.progress.cancelling"));
+  try {
+    await postJSON("/api/index/cancel", {job_id: id});
+    // The worker still owns its transaction. A terminal poll, not this
+    // acknowledgement, unlocks Start and refreshes the committed results.
+  } catch (error) {
+    if (activeIndexId === id) {
+      indexCancelControl(id);
+      paint("idx-status", t("minimal.progress.error", {error: error.message}));
+    }
+  }
+}
 
 function setIndexBusy(busy) {
   indexBusy = busy;
+  if (!busy) indexCancelControl(null);
   $("launcher-start").disabled = busy;
   $("setup-start").disabled = busy || !setupState.ready || setupState.saving;
   $("settings-save-reindex").disabled = busy;
@@ -816,7 +844,8 @@ async function startIndex(advance = false, selectedRoots = null) {
     }
     if (!roots.length) throw new Error(t("minimal.emptyRoots"));
     try {
-      await postJSON("/api/index", { roots, prune: false });
+      const started = await postJSON("/api/index", { roots, prune: false });
+      indexCancelControl(started?.job_id);
     } catch (error) {
       // The response can be lost after the backend accepted the job, or
       // another client can already be indexing. Observe a confirmed running
@@ -824,6 +853,7 @@ async function startIndex(advance = false, selectedRoots = null) {
       // result is not proof this request succeeded.
       const current = await api("/api/progress").catch(() => null);
       if (!current?.running) throw error;
+      indexCancelControl(current.job_id, Boolean(current.cancel_requested), current.status === "finalize");
       setProgress(current.position || 0, current.total || 0, current.elapsed || 0, current.status || "", true);
       // Without a confirmed submission we cannot assume this was setup's job.
       advance = false;
@@ -847,8 +877,19 @@ async function startIndex(advance = false, selectedRoots = null) {
       progressTimer = setTimeout(poll, JOB_POLL_MS * 3);
       return;
     }
+    if (activeIndexId && job.job_id !== activeIndexId) {
+      // Another client already started the next run. Do not let an old card
+      // cancel it or let its result complete our onboarding.
+      setIndexBusy(false);
+      $("idx-progress").hidden = true;
+      loadStats();
+      load();
+      return;
+    }
     if (job.running) {
+      indexCancelControl(job.job_id, cancelPending || Boolean(job.cancel_requested), job.status === "finalize");
       setProgress(job.position || 0, job.total || 0, job.elapsed || 0, job.status || "", true);
+      if (cancelPending) paint("idx-status", t("minimal.progress.cancelling"));
       progressTimer = setTimeout(poll, JOB_POLL_MS);
       return;
     }
@@ -859,6 +900,12 @@ async function startIndex(advance = false, selectedRoots = null) {
       paint("idx-status", job.error
         ? t("minimal.progress.error", { error: job.error })
         : t("minimal.progress.stopped"));
+      if (!job.error && job.status === "cancelled") {
+        hideProgressSoon();
+        if (advance && !$("setup-screen").hidden) setupNote(t("minimal.progress.stopped"));
+        loadStats();
+        load();
+      }
       return;
     }
 
@@ -880,6 +927,7 @@ async function startIndex(advance = false, selectedRoots = null) {
 }
 
 $("launcher-start").addEventListener("click", () => startIndex());
+$("idx-cancel").addEventListener("click", stopActiveIndex);
 
 $("settings-save-reindex").addEventListener("click", async () => {
   const revision = screenRevision;

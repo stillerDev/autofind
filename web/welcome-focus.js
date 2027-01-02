@@ -10,12 +10,26 @@
     'button:not(:disabled), input:not(:disabled), select:not(:disabled), [href], [tabindex="0"]'
   )).filter(el => el.tabIndex >= 0 && el.getClientRects().length && getComputedStyle(el).visibility !== "hidden");
 
+  // The indexing card sits above the first-run dialog and is its only
+  // external control. Include it without exposing the search UI underneath.
+  const cancel = document.getElementById("idx-cancel");
+  const liveCancel = () => cancel && !cancel.disabled && cancel.getClientRects().length;
   const enter = () => {
-    if (isOpen() && !box.contains(document.activeElement)) heading.focus({preventScroll:true});
+    if (isOpen() && !box.contains(document.activeElement) &&
+        !(liveCancel() && document.activeElement === cancel)) heading.focus({preventScroll:true});
   };
   function contain(event) {
     if (!isOpen() || event.key !== "Tab" || event.ctrlKey || event.altKey || event.metaKey) return;
     const items = tabbables();
+    if (liveCancel()) {
+      items.push(cancel);
+      const here = items.indexOf(document.activeElement);
+      const next = here < 0 ? (event.shiftKey ? items.length - 1 : 0)
+        : (here + (event.shiftKey ? -1 : 1) + items.length) % items.length;
+      event.preventDefault();
+      items[next].focus();
+      return;
+    }
     const first = items[0], last = items[items.length - 1];
     const current = document.activeElement;
     if (!first || !items.includes(current) || (event.shiftKey ? current === first : current === last)) {

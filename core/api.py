@@ -227,7 +227,9 @@ class IndexJob:
     """One indexing run at a time, with progress the UI can poll."""
 
     def __init__(self, cancel_check: Callable[[], bool] | None = None) -> None:
-        self.cancel_check = cancel_check
+        self._shutdown_check = cancel_check
+        self._cancel = threading.Event()
+        self.job_id = ""
         self.lock = threading.Lock()
         self.running = False
         self.position = 0
@@ -245,6 +247,8 @@ class IndexJob:
             elapsed = (self.finished_at or time.monotonic()) - self.started_at if self.started_at else 0.0
             return {
                 "running": self.running,
+                "job_id": self.job_id,
+                "cancel_requested": self._cancel.is_set(),
                 "position": self.position,
                 "total": self.total,
                 "status": self.status,
@@ -254,10 +258,22 @@ class IndexJob:
                 "error": self.error,
             }
 
+    def request_cancel(self, job_id: str) -> bool:
+        with self.lock:
+            if not self.running or self.job_id != job_id or self.status == "finalize":
+                return False
+            self._cancel.set()
+            return True
+
+    def _should_cancel(self) -> bool:
+        return self._cancel.is_set() or bool(self._shutdown_check and self._shutdown_check())
+
     def start(self, roots: list[str], config: IndexConfig, db_path: Path, prune: bool) -> bool:
         with self.lock:
             if self.running:
                 return False
+            self._cancel.clear()
+            self.job_id = uuid.uuid4().hex
             self.running = True
             self.position = 0
             self.total = 0
@@ -289,6 +305,10 @@ class IndexJob:
 
             def progress(position: int, total: int, status: str, path: str) -> None:
                 with self.lock:
+                    # Accept a stop until finalization begins, but never interrupt
+                    # the durable prune/backfill step in the middle.
+                    if status == "finalize" and self._cancel.is_set():
+                        raise IndexCancelled("indexing cancelled")
                     self.position = position
                     self.total = total
                     self.status = status
@@ -299,7 +319,7 @@ class IndexJob:
                 # Started from the window, so the window keeps its cores: the
                 # extractors run below normal and the pool leaves headroom.
                 # `autofind index` from a terminal stays at full speed.
-                interactive=True, cancel_check=self.cancel_check,
+                interactive=True, cancel_check=self._should_cancel,
             )
             with self.lock:
                 self.result = stats.as_dict()
@@ -763,10 +783,9 @@ STATE = _new_state(default_home())
 # probe with no index data; everything else needs the token once the caller
 # looks like a browser.
 TOKEN_EXEMPT_ROUTES = frozenset({"/api/health", "/mcp"})
-# Side-effect routes that are POST-only. Kept as a constant so the GET
-# dispatcher never mentions them: a GET is a no-cors request any page can
-# issue with an image tag, and these routes open an executable.
-POST_ONLY_ROUTES = frozenset({"/api/open", "/api/reveal"})
+# Paths with explicit 405/Allow handling for accidental GET requests.
+# They are not read operations, so omit them from the documented GET routes.
+POST_ONLY_ROUTES = frozenset({"/api/open", "/api/reveal", "/api/index/cancel"})
 
 # One table per verb is the source of truth for dispatch. Each entry is
 # (Handler method, argument kind): `query` = parse_qs dict, `payload` = decoded
@@ -829,8 +848,8 @@ GET_ROUTES: dict[str, tuple[str, str]] = {
     "/api/exclusions": ("_exclusions", "none"),
     "/api/ignore": ("_exclusions", "none"),
     "/api/privacy/categories": ("_privacy_categories", "none"),
-    # Opening a file is a side effect: a GET would be a no-cors <img src> any
-    # page can aim at this port. Answer 405 with Allow instead of running it.
+    # Never perform these side effects on GET.
+    "/api/index/cancel": ("_post_only", "none"),
     "/api/open": ("_post_only", "none"),
     "/api/reveal": ("_post_only", "none"),
 }
@@ -839,6 +858,7 @@ POST_ROUTES: dict[str, tuple[str, str]] = {
     "/api/open": ("_post_open", "payload"),
     "/api/reveal": ("_post_reveal", "payload"),
     "/api/index": ("_post_index", "payload"),
+    "/api/index/cancel": ("_cancel_index", "payload"),
     "/api/screen": ("_post_screen", "payload"),
     "/mcp": ("_mcp", "payload"),
     "/api/reindex": ("_reindex", "none"),
@@ -2973,7 +2993,21 @@ class Handler(BaseHTTPRequestHandler):
         if result.get("error"):
             self._error(result["error"], status)
             return
-        self._json({"started": result["started"], "roots": result["roots"]}, status)
+        response = {"started": result["started"], "roots": result["roots"]}
+        if result["started"]:
+            # All index starts are serialized by INDEX_OPERATIONS_LOCK.
+            response["job_id"] = STATE.job.job_id
+        self._json(response, status)
+
+    def _cancel_index(self, payload) -> None:
+        job_id = payload.get("job_id")
+        if (payload.keys() != {"job_id"} or not isinstance(job_id, str)
+                or not re.fullmatch(r"[a-f0-9]{32}", job_id)):
+            self._error("current job_id required")
+        elif not STATE.job.request_cancel(job_id):
+            self._error("this index job is no longer cancellable", 409)
+        else:
+            self._json({"cancel_requested": True}, 202)
 
     def _post_focus(self) -> None:
         # A second launch asks the running app to come forward instead of

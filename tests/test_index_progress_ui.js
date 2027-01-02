@@ -12,18 +12,48 @@ function fixture(progress, submit = async () => {}) {
   const ctx = vm.createContext({
     $: id => nodes[id] ??= {textContent:"", style:{}, disabled:false},
     api: async url => url === "/api/status" ? {default_roots:["fixture-root"]} : url === "/api/rules" ? {roots:{}} : progress(),
-    postJSON: async () => { starts++; await submit(); },
+    postJSON: async (url,payload) => { if (url === "/api/index") starts++; return await submit(url,payload); },
     setTimeout: fn => { timers.push(fn); return timers.length; },
     setInterval: fn => { timers.push(fn); return timers.length; },
     clearTimeout(){}, clearInterval(){},
     PROGRESS_HIDE_MS: 1000, JOB_POLL_MS: 100, progressTimer:0,setupState:{ready:true,saving:false},
     t: key=>key, dateLocale:()=> "en", fmtEta:()=>"", statusLabel: v=>v,
-    finishOnboarding(){finished++;}, showScreen(name){screens.push(name);}, load(){refreshed++;}, loadStats(){stats++;}
+    setupNote(){},finishOnboarding(){finished++;}, showScreen(name){screens.push(name);}, load(){refreshed++;}, loadStats(){stats++;}
   });
   vm.runInContext(minimal.slice(minimal.indexOf("function rootPathKey("),minimal.indexOf("function renderRoots(")),ctx);
   vm.runInContext(minimal.slice(minimal.indexOf("let hideProgressTimer"),minimal.indexOf('$("launcher-start").addEventListener')),ctx);
   return {ctx,nodes, timers, starts:()=>starts, finished:()=>finished, refreshed:()=>refreshed, stats:()=>stats,screens};
 }
+test("centre stop only cancels its own job once; partial results refresh without 100% or onboarding",async()=>{
+  const posts=[]; const replies=[
+    {running:true,job_id:"A",position:4,total:12,status:"scan"},
+    {running:false,job_id:"A",position:5,total:12,status:"cancelled",result:null}
+  ];
+  const f=fixture(()=>replies.shift(),async(u,p)=>{posts.push([u,p]);return {job_id:"A"};});
+  await vm.runInContext("startIndex(true)",f.ctx); f.nodes["setup-screen"]={hidden:false};
+  assert.equal(f.nodes["idx-cancel"].hidden,false);
+  await vm.runInContext("Promise.all([stopActiveIndex(),stopActiveIndex()])",f.ctx);
+  assert.equal(posts.length,2);
+  assert.equal(posts[1][0],"/api/index/cancel"); assert.equal(posts[1][1].job_id,"A");
+  await f.timers.shift()();
+  assert.equal(f.nodes["idx-cancel"].disabled,true);
+  assert.equal(f.nodes["idx-status"].textContent,"minimal.progress.cancelling");
+  await f.timers.shift()();
+  assert.equal(f.nodes["idx-cancel"].hidden,true);
+  assert.equal(f.nodes["idx-status"].textContent,"minimal.progress.stopped");
+  assert.notEqual(f.nodes["idx-percent"].textContent,"100%");
+  assert.equal(f.finished(),0); assert.equal(f.refreshed(),1); assert.equal(f.stats(),1);
+});
+
+test("a replacement job is never adopted by a stale card",async()=>{
+  const f=fixture(()=>({running:true,job_id:"B"}),async()=>({job_id:"A"}));
+  await vm.runInContext("startIndex(true)",f.ctx);
+  await f.timers.shift()();
+  assert.equal(f.nodes["idx-progress"].hidden,true);
+  await vm.runInContext("stopActiveIndex()",f.ctx);
+  assert.equal(f.finished(),0);
+});
+
 test("failed index never reaches 100% and stays on setup", async () => {
   const f = fixture(() => ({running:false,position:30,total:100,error:"disk"}));
   await vm.runInContext("startIndex(true)",f.ctx);

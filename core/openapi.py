@@ -81,6 +81,7 @@ ROUTES: list[tuple[str, str, str, list[str], list[str]]] = [
      "would be reachable as <img src> from any page)", [], ["id"]),
     ("post", "/api/reveal", "Reveal a file in Explorer (POST-only)", [], ["id"]),
     ("post", "/api/index", "Index the given roots", [], ["roots", "prune"]),
+    ("post", "/api/index/cancel", "Stop the named running index job at its last durable checkpoint", [], ["job_id"]),
     ("post", "/api/reindex", "Re-crawl the roots of the current index", [], []),
     ("post", "/api/reindex-one", "Re-read one file", [], ["id"]),
     ("post", "/api/screenshot", "Index a saved screenshot", [], ["path"]),
