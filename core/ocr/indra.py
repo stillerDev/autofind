@@ -422,19 +422,27 @@ def decode_lines(out: np.ndarray, h: int, w: int) -> list[LineBox]:
     labels, count = _label_components(mask)
     if count == 0:
         return []
-    owned = labels.ravel() > 0
-    lab = labels.ravel()[owned] - 1
-    count_per = np.bincount(lab, minlength=count)
-    rows = np.repeat(np.arange(h, dtype=np.float32), w)[owned]
-    cols = np.tile(np.arange(w, dtype=np.float32), h)[owned]
-    cy = (rows + 0.5) * OUT_STRIDE
-    top_sum = np.bincount(lab, weights=cy - out[1].ravel()[owned], minlength=count)
-    bot_sum = np.bincount(lab, weights=cy + out[2].ravel()[owned], minlength=count)
-    left = np.full(count, w, dtype=np.int64)
-    right = np.full(count, -1, dtype=np.int64)
-    cols_i = cols.astype(np.int64)
-    np.minimum.at(left, lab, cols_i)
-    np.maximum.at(right, lab, cols_i)
+    stats = None
+    if os.environ.get("AUTOFIND_NATIVE_INDRA_LINES") == "1" and OUT_STRIDE == 2.0:
+        from .native_indra import reduce_lines
+
+        stats = reduce_lines(out, labels, count, h, w)
+    if stats is not None:
+        count_per, top_sum, bot_sum, left, right = stats
+    else:
+        owned = labels.ravel() > 0
+        lab = labels.ravel()[owned] - 1
+        count_per = np.bincount(lab, minlength=count)
+        rows = np.repeat(np.arange(h, dtype=np.float32), w)[owned]
+        cols = np.tile(np.arange(w, dtype=np.float32), h)[owned]
+        cy = (rows + 0.5) * OUT_STRIDE
+        top_sum = np.bincount(lab, weights=cy - out[1].ravel()[owned], minlength=count)
+        bot_sum = np.bincount(lab, weights=cy + out[2].ravel()[owned], minlength=count)
+        left = np.full(count, w, dtype=np.int64)
+        right = np.full(count, -1, dtype=np.int64)
+        cols_i = cols.astype(np.int64)
+        np.minimum.at(left, lab, cols_i)
+        np.maximum.at(right, lab, cols_i)
     boxes: list[LineBox] = []
     for i in range(count):
         if count_per[i] < 2:  # a lone pixel is noise, not a line
