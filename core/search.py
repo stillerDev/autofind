@@ -841,7 +841,13 @@ def _listing_numeric_prefix(index, positions: np.ndarray, sort: str, keep: int) 
     # At most keep-1 rows outrank the cutoff. The tie group may be huge (e.g.
     # many identical sizes); heap selection bounds the stored path keys.
     head = sorted(better.tolist(), key=key)
-    return head + nsmallest(keep - len(head), map(int, tied), key=index.path)
+    need = keep - len(head)
+    if os.environ.get("AUTOFIND_NATIVE_LISTING", "0") == "1" and type(index) is nameindex.NameIndex:
+        from .native_listing import path_prefix_native
+        tail = path_prefix_native(index, tied, need, strict_utf8=True)
+        if tail is not None:
+            return head + tail
+    return head + nsmallest(need, map(int, tied), key=index.path)
 
 
 
@@ -849,6 +855,11 @@ def _listing_path_prefix(index, positions: np.ndarray, keep: int) -> list[int]:
     """Stable best-sort prefix for filter listings, whose scores are all zero."""
     if keep <= 0 or not len(positions):
         return []
+    if os.environ.get("AUTOFIND_NATIVE_LISTING", "0") == "1" and type(index) is nameindex.NameIndex:
+        from .native_listing import path_prefix_native
+        selected = path_prefix_native(index, positions, keep)
+        if selected is not None:
+            return selected
     paths = memoryview(index.path_blob_array)
     # Packed sidecars put native int64 offsets after variable-length blobs.
     # NumPy exposes unaligned native arrays as PEP 3118 "=q", which Python
