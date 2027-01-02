@@ -559,16 +559,18 @@ kbd {
   color: #f4f4f6;
   box-shadow: 0 18px 44px rgba(0, 0, 0, .55);
 }
+.progress-right { min-width: 0; }
+.progress:has(.progress-cancel:not([hidden])) .progress-right { padding-inline-end: 36px; }
 .progress-cancel {
-  grid-column: 1 / -1;
-  justify-self: center;
+  position: absolute;
+  top: 8px;
+  right: 8px;
   display: grid;
   place-items: center;
-  width: 36px;
-  height: 32px;
-  margin-top: -6px;
+  width: 30px;
+  height: 30px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 9px;
   background: var(--surface-hover);
   color: var(--text);
 }
