@@ -2932,6 +2932,13 @@ class Store:
         request thread is the only alternative, and at 763k chunks that turned
         the first search after any index change into a 60+ second hang. The
         boot warm-up passes wait=0 and only starts the build."""
+        # Shared rankers are built through a different SQLite connection. A
+        # writer can see a future revision and a pinned reader an old snapshot;
+        # neither can safely label that background connection's rows. Keep
+        # private transactions on their local FTS path rather than publishing
+        # a process-wide ranker with the wrong fingerprint.
+        if getattr(getattr(self, "conn", None), "in_transaction", False) is True:
+            return None
         sealed = self.sealed
         clock = self.generation_token("content") if not sealed else None
         if not sealed and clock is None and store_generation.enabled() and hasattr(self, "conn") and store_generation.tracking_present(self.conn):

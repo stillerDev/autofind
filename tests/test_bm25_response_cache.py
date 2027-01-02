@@ -176,3 +176,84 @@ def test_content_revision_increases_when_wall_clock_repeats(tmp_path,monkeypatch
         assert after[3]>before[3]
         writer.drop_file(fid)
         assert writer._chunks_fingerprint()[3]>after[3]
+
+
+@pytest.mark.parametrize("batched", ["0", "1"])
+def test_uncommitted_writer_does_not_publish_committed_text_under_future_revision(tmp_path, monkeypatch, batched):
+    monkeypatch.setenv("AUTOFIND_GENERATION_CLOCK", "0")
+    monkeypatch.setenv("AUTOFIND_BATCH_CONTENT_REVISION", batched)
+    monkeypatch.setattr(store, "INRAM_BM25_MIN_CHUNKS", 1)
+    monkeypatch.setattr(store.Store, "_stamps", lambda self: (1, 1))
+    store.clear_bm25_cache()
+    e = HashingEmbedder()
+    db = tmp_path / "fixture.db"
+
+    def await_index(reader):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            index = reader.inram_bm25(wait=0)
+            if index is not None:
+                return index
+            time.sleep(.01)
+        pytest.fail("fixture BM25 did not finish")
+
+    try:
+        with store.Store(db, e.name, e.dim, ram_bm25=True) as writer:
+            fid = writer.upsert_file(str(tmp_path / "doc"), 10, 1, "fixture", "text")
+            writer.replace_chunks(fid, "olderword")
+            writer.commit()
+            writer.replace_chunks(fid, "newerword")
+            # The worker builds via another, read-only SQLite connection, so
+            # it must not label committed old text with a future revision.
+            writer.inram_bm25(wait=0)
+            deadline = time.monotonic() + 5
+            while store._BM25.get("building_fp") is not None and time.monotonic() < deadline:
+                if store._BM25.get("index") is not None:
+                    break
+                time.sleep(.01)
+            # The normal lexical candidate adapter still reads current
+            # uncommitted content from the writer's local FTS table.
+            from core.search_candidates import bm25_candidates
+            assert bm25_candidates(writer, "newerword", 3, "newerword", lambda text: text)
+            assert not bm25_candidates(writer, "olderword", 3, "olderword", lambda text: text)
+            writer.commit()
+            with store.Store(db, e.name, e.dim, readonly=True, ram_bm25=True) as reader:
+                index = await_index(reader)
+                assert index.search("newerword", 3)
+                assert not index.search("olderword", 3)
+    finally:
+        store.clear_bm25_cache()
+
+
+def test_pinned_read_snapshot_does_not_build_ranker_from_later_commit(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOFIND_GENERATION_CLOCK", "0")
+    monkeypatch.setattr(store, "INRAM_BM25_MIN_CHUNKS", 1)
+    store.clear_bm25_cache()
+    e = HashingEmbedder()
+    db = tmp_path / "fixture.db"
+    try:
+        with store.Store(db, e.name, e.dim, ram_bm25=True) as writer:
+            fid = writer.upsert_file(str(tmp_path / "doc"), 10, 1, "fixture", "text")
+            writer.replace_chunks(fid, "olderword")
+            writer.commit()
+            with store.Store(db, e.name, e.dim, readonly=True, ram_bm25=True) as reader:
+                reader.conn.execute("BEGIN")
+                assert reader.file_text(fid) == "olderword"
+                writer.replace_chunks(fid, "newerword")
+                writer.commit()
+                assert reader.file_text(fid) == "olderword"
+                # A shared background ranker would read the later committed
+                # rows, not the snapshot held by this reader.
+                reader.inram_bm25(wait=0)
+                deadline = time.monotonic() + 5
+                while store._BM25.get("building_fp") is not None and time.monotonic() < deadline:
+                    if store._BM25.get("index") is not None:
+                        break
+                    time.sleep(.01)
+                assert store._BM25.get("index") is None
+                assert reader.bm25("olderword", 3)
+                assert not reader.bm25("newerword", 3)
+                reader.conn.rollback()
+                assert reader.file_text(fid) == "newerword"
+    finally:
+        store.clear_bm25_cache()
