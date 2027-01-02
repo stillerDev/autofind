@@ -188,6 +188,7 @@ def _store_prepared(
         file_id, chunks, spans, vector, packed, fresh=actually_fresh,
         reference_prepared=actually_fresh and reference is not None,
         retain_identical_text=not force and entry.kind == "text",
+        retain_verified_blob=not force and entry.kind not in ("text", "image"),
         **prepared_kwargs,
     )
     if not actually_fresh and "doc_date" not in prepared:

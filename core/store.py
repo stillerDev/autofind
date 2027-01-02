@@ -1356,6 +1356,7 @@ class Store:
         # fresh index, which measured as the largest single wall cost.
         self._new_paths: set[str] = set()
         self._raw_new_path = os.environ.get("AUTOFIND_RAW_NEW_PATH", "0") == "1"
+        self._retain_verified_blob = os.environ.get("AUTOFIND_RETAIN_VERIFIED_BLOB", "0") == "1"
         self._batch_content_revision = os.environ.get("AUTOFIND_BATCH_CONTENT_REVISION", "0") == "1"
         self._content_revision_dirty = False
         self._pending_fts_rows: list[tuple[int, str | tuple[str, int, int]]] = []
@@ -2046,6 +2047,7 @@ class Store:
         *, doc_date: str | object | None = _DOC_DATE_UNKNOWN,
         reference_prepared: bool = False,
         retain_identical_text: bool = False,
+        retain_verified_blob: bool = False,
         prepared_vector_bits: tuple[int, bytes] | None = None,
     ) -> int:
         """Write one document: its text once, its chunk spans, its vector.
@@ -2061,8 +2063,10 @@ class Store:
         omitting doc_date leaves it unknown for compatibility backfill.
         `reference_prepared` is only for the paired fresh insert within the
         same savepoint, where the packed digest and date receipt were set.
-        `retain_identical_text` is only for ordinary prepared updates; force
-        reindex and sealed indexes preserve their existing rewrite behavior.
+        `retain_identical_text` is only for ordinary prepared text updates;
+        `retain_verified_blob` additionally requires exact packed row equality
+        before keeping a prepared non-text document. Force reindex and sealed
+        indexes preserve their existing rewrite behavior.
         `prepared_vector_bits` is an alternative to float vectors for a worker
         that already packed exactly the same file-level sign bits.
         """
@@ -2100,7 +2104,11 @@ class Store:
             # retain their original repack/re-encryption semantics.
             retained = packed[0] if (retain_identical_text and packed is not None
                                      and document and spans and not self.sealed) else None
-            self._drop_chunks_of(file_id, retain_hash=retained)
+            # For sub-page blobs the extra equality read can cost more than
+            # the avoided rewrite. Keep the optional proof to large payloads.
+            verified = packed if (self._retain_verified_blob and retain_verified_blob and packed is not None
+                                  and len(packed[4]) >= 4096 and document and spans and not self.sealed) else None
+            self._drop_chunks_of(file_id, retain_hash=retained, retain_packed=verified)
         self._advance_bm25_content_revision()
         if not document or not spans:
             self._set_text_reference(file_id, None, doc_date)
@@ -2180,7 +2188,10 @@ class Store:
         self._invalidate_vectors()
         return len(chunk_ids)
 
-    def _drop_chunks_of(self, file_id: int, *, retain_hash: bytes | None = None) -> None:
+    def _drop_chunks_of(
+        self, file_id: int, *, retain_hash: bytes | None = None,
+        retain_packed: tuple[bytes, int, int, bytes, bytes] | None = None,
+    ) -> None:
         file_id = int(file_id)
         row = self.conn.execute(
             "SELECT text_hash FROM files WHERE id = ?", (file_id,)
@@ -2232,6 +2243,14 @@ class Store:
             self.conn.execute("DELETE FROM chunks WHERE file_id = ?", (file_id,))
         self.conn.execute("DELETE FROM file_vectors WHERE file_id = ?", (file_id,))
         if old_hash and old_hash != retain_hash:
+            # Compare immediately before GC, under the same file savepoint.
+            # Only an exact layout and payload match may remain for a prepared
+            # non-text rewrite: a legacy/corrupt blob still follows normal GC.
+            if retain_packed is not None and old_hash == retain_packed[0] and self.conn.execute(
+                "SELECT 1 FROM file_texts WHERE hash=? AND raw_len=? AND block_size=? "
+                "AND offsets=? AND data=?", retain_packed,
+            ).fetchone() is not None:
+                return
             still = self.conn.execute(
                 "SELECT 1 FROM files WHERE text_hash = ? AND id <> ? LIMIT 1",
                 (old_hash, file_id),
