@@ -80,11 +80,11 @@ def _rgb_for_read(image: Image.Image) -> Image.Image:
     return image.convert("RGB")
 
 
-def _shallow_rgb(image: Image.Image) -> Image.Image | None:
+def _shallow_rgb(image: Image.Image, *, borrow: bool | None = None) -> Image.Image | None:
     # Pillow's copy() creates a detached wrapper and copies its full core.
-    # Here the wrapper may share the existing core because our only operation
-    # replaces the wrapper's core with a resized image, never writes pixels.
-    if not _borrow_rgb_enabled() or image.mode != "RGB":
+    # Callers must never write shared pixels: they can encode them or replace
+    # the detached wrapper's core with a resized image.
+    if not (_borrow_rgb_enabled() if borrow is None else borrow) or image.mode != "RGB":
         return None
     image.load()
     if getattr(image, "map", None) is not None:

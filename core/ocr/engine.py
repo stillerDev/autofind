@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
 import shutil
 import subprocess
 import sys
@@ -32,8 +33,24 @@ from typing import Any, Protocol
 from PIL import Image
 
 from ..embed.devices import gpu_provider
+from ..images import _shallow_rgb
 from . import languages
 from .script import CJK_TAGS
+
+
+def _borrow_windows_rgb(image: Image.Image) -> Image.Image | None:
+    """Detached wrapper for a verified, decoded base RGB image read by WinRT.
+
+    Pillow save only encodes these pixels. The detached wrapper keeps its
+    encoder state separate and the pinned Pillow build is covered by parity
+    tests; all other runtimes and decoder subclasses use RGB conversion.
+    """
+    if (os.environ.get("AUTOFIND_BORROW_WINDOWS_OCR_RGB", "0") != "1"
+            or getattr(Image, "__version__", None) != "12.0.0"
+            or type(image) is not Image.Image or image.mode != "RGB"
+            or "transparency" in image.info or image.width * image.height < 1_000_000):
+        return None
+    return _shallow_rgb(image, borrow=True)
 
 
 @dataclass(slots=True)
@@ -124,7 +141,8 @@ class WindowsOcr:
         if engine is None:
             raise RuntimeError(f"windows-ocr unavailable: {self._error}")
         buffer = io.BytesIO()
-        image.convert("RGB").save(buffer, format="PNG")
+        rgb = _borrow_windows_rgb(image)
+        (rgb if rgb is not None else image.convert("RGB")).save(buffer, format="PNG")
         text, boxes = _run_async(_recognize_bytes(engine, buffer.getvalue()))
         lines = [line for line in text.splitlines() if line.strip()]
         return OcrResult(text=text.strip(), engine=self.name, confidence=0.0, lines=lines, boxes=boxes)

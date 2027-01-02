@@ -23,12 +23,13 @@ import threading
 from dataclasses import asdict
 from pathlib import Path
 
-from ..images import load_image, preprocess_for_ocr
+from ..images import MAX_PIXELS, SMALL_TEXT_WIDTH, load_image, preprocess_for_ocr
 from . import script
 from .engine import (
     OcrEngine,
     OcrResult,
     WindowsOcr,
+    _borrow_windows_rgb,
     available_engines,
     cjk_coverage,
     cjk_engines,
@@ -263,11 +264,20 @@ def _first_pass(image, languages_hint: str, preferred: str | None, invert_dark: 
 def _run(engine: OcrEngine | None, image, invert_dark: bool) -> OcrResult | None:
     if engine is None:
         return None
-    prepared = preprocess_for_ocr(
-        image,
-        mode=getattr(engine, "preprocess_mode", "rgb"),
-        invert_dark=invert_dark,
-    )
+    # WindowsOcr encodes a detached wrapper and never mutates source pixels.
+    # Preserve the independent preprocessing contract for every other engine,
+    # and keep the standard resizing path when the dimensions would change.
+    prepared = None
+    if (type(engine) is WindowsOcr and engine.preprocess_mode == "rgb"
+            and image.width >= SMALL_TEXT_WIDTH
+            and image.width * image.height <= MAX_PIXELS):
+        prepared = _borrow_windows_rgb(image)
+    if prepared is None:
+        prepared = preprocess_for_ocr(
+            image,
+            mode=getattr(engine, "preprocess_mode", "rgb"),
+            invert_dark=invert_dark,
+        )
     try:
         return engine.recognize(prepared)
     except Exception:
