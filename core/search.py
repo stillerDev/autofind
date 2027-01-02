@@ -40,8 +40,9 @@ from unicodedata import unidata_version
 from . import cjk, nameindex, search_plan
 from .cjk import cjk_query_phrase
 from .config import MAX_TEXT_FIELD_CHARS
-from .group import group_hits, hamming
+from .group import Group, hamming
 from .lazynp import np
+from .listing_page import ListingSelection, group_with_hashes, select_visible
 
 # Re-exported here: tests and older callers import it from core.search.
 from .nameindex import subsequence_score  # noqa: F401
@@ -218,8 +219,8 @@ class _BoundedRankHits(list[Hit]):
 
 def _listing_hits_for_positions(
     store, index, positions, matched_total: int, skip: tuple[int, int] | None = None,
-) -> _ListingHits:
-    """Materialize the preordered grouping anchors and potentially visible rows."""
+) -> _ListingHits | ListingSelection:
+    """Materialize the ordered prefix, or defer a grouped read-only page."""
     skipped = 0
     if skip is not None:
         head, offset = skip
@@ -230,6 +231,18 @@ def _listing_hits_for_positions(
             # visible. Keep enough tail for the worst possible collapse.
             skipped = stop - head
             positions = [*positions[:head], *positions[stop:]]
+    if (os.environ.get("AUTOFIND_LAZY_LISTING_PAGE", "0") == "1"
+            and skip is not None and skip[0] == GROUP_WINDOW and skip[1] >= 0
+            and len(positions) >= 128 and type(index) is nameindex.NameIndex
+            and store.readonly and not store.sealed):
+        return ListingSelection(index, positions, matched_total, skipped)
+    return _materialize_listing_hits(store, index, positions, matched_total, skipped)
+
+
+def _materialize_listing_hits(
+    store, index, positions, matched_total: int, skipped: int,
+    known_image_meta: dict[int, tuple[int, int, int]] | None = None,
+) -> _ListingHits:
     sizes = index.sizes
     mtimes = index.mtimes
     ids = index.ids
@@ -253,15 +266,41 @@ def _listing_hits_for_positions(
         hit.opens, hit.last_open = usage.get(hit.file_id, (0, 0.0))
     image_hits = [hit for hit in hits if hit.is_image]
     if image_hits:
-        meta = store.image_meta([hit.file_id for hit in image_hits])
+        known = known_image_meta or {}
+        missing = [hit.file_id for hit in image_hits if hit.file_id not in known]
+        meta = store.image_meta(missing) if missing else {}
         for hit in image_hits:
-            values = meta.get(hit.file_id)
+            values = known.get(hit.file_id, meta.get(hit.file_id))
             if values is not None:
                 hit.width, hit.height, hit.phash = values
     pins = store.pinned_ids({hit.file_id for hit in hits}) if len(hits) <= 4096 else store.pinned_ids()
     for hit in hits:
         hit.pinned = hit.file_id in pins
     return _ListingHits(hits, matched_total, skipped)
+
+
+def _apply_group(lead: Hit, item: Group) -> None:
+    if item.members:
+        lead.group_size = item.size
+        lead.group_reason = item.reason
+        lead.group_members = tuple(member.file_id for member in item.members)
+
+
+def _materialize_listing_page(
+    store: Store, selection: ListingSelection, offset: int, limit: int,
+) -> tuple[list[Hit], int, int]:
+    window = _grouping_window(offset, limit, selection.matched_total)
+    rows, collapsed, meta = select_visible(
+        store, selection, window, offset - selection.skipped, limit,
+    )
+    visible = _materialize_listing_hits(
+        store, selection.index, [position for position, _ in rows],
+        selection.matched_total, selection.skipped, meta,
+    )
+    for hit, (_, item) in zip(visible, rows):
+        if item is not None:
+            _apply_group(hit, item)
+    return visible, selection.matched_total - collapsed, collapsed
 
 
 def phrase_words_in_order(haystack: str, phrase: str) -> bool:
@@ -920,7 +959,7 @@ def _listing(
     since: float | None = None,
     keep: int | None = None,
     skip: tuple[int, int] | None = None,
-) -> tuple[list[Hit], dict[str, int]]:
+) -> tuple[list[Hit] | ListingSelection, dict[str, int]]:
     """Filter-only queries: `type:image`, `modified:<7d`, `mode:exhaustive`.
 
     Runs against the in-memory name index rather than a fresh `SELECT`, so a
@@ -1555,7 +1594,7 @@ def _rank(
     _disable_bounded_plan: bool = False,
     load_usage: bool = False,
     deferred_image_ids: set[int] | None = None,
-) -> tuple[list[Hit], dict[str, int]]:
+) -> tuple[list[Hit] | ListingSelection, dict[str, int]]:
     """Rank every matching file. Callers slice; `search_page` needs the total."""
     parsed = parsed or (query if isinstance(query, ParsedQuery) else understand(query))
     if kinds:
@@ -2065,6 +2104,9 @@ def hybrid_search(
         since=since, channels=channels, weights=weights, sort=sort, parsed=parsed, usage=usage,
         fuzzy_fast=fuzzy_fast,
     )
+    # The deferred selection requires an explicit page grouping window, which
+    # the unsliced hybrid rank call above never passes.
+    assert not isinstance(hits, ListingSelection)
     return hits[offset:offset + limit]
 
 
@@ -2319,46 +2361,36 @@ def search_page(
         ) if listing and resolved in ("name", "newest", "oldest", "largest", "best") else None,
         listing_skip=(GROUP_WINDOW if group else 0, offset),
     )
-    bounded_universe = isinstance(hits, _BoundedRankHits)
-    hits, facets = _supplement_exact_content(store, parsed, hits, facets, resolved, usage, doc_dates=doc_dates)
-    total = getattr(hits, "matched_total", len(hits))
-    # The skipped raw rows are never grouping anchors and never visible.
-    # Metadata and next_offset still use the original public offset/total.
-    page_offset = offset - getattr(hits, "skipped", 0)
+    if isinstance(hits, ListingSelection):
+        # Only compact filter-only grouped pages can reach this path. Exact
+        # content/ranked pages still use their established full Hit lists.
+        visible, total, collapsed = _materialize_listing_page(store, hits, offset, limit)
+    else:
+        bounded_universe = isinstance(hits, _BoundedRankHits)
+        hits, facets = _supplement_exact_content(store, parsed, hits, facets, resolved, usage, doc_dates=doc_dates)
+        total = getattr(hits, "matched_total", len(hits))
+        # The skipped raw rows are never grouping anchors and never visible.
+        # Metadata and next_offset still use the original public offset/total.
+        page_offset = offset - getattr(hits, "skipped", 0)
 
-    collapsed = 0
-    if group and hits:
-        window = len(hits) if bounded_universe else _grouping_window(offset, limit, total)
-        prefix, tail = hits[:window], hits[window:]
-        if deferred_image_ids:
-            text = " ".join(part for part in (parsed.text, parsed.content_text) if part)
-            _fill_pending_images(store, prefix, deferred_image_ids, deferred_snippets, _snippet_terms(text))
-        # Copies can only collapse when their names also match. Avoid a DB
-        # lookup for the common case where every visible result has a unique
-        # name; when names repeat, hash just those candidates.
-        lower_names = [hit.name.lower() for hit in prefix]
-        repeated_names = Counter(lower_names)
-        copy_candidates = [
-            hit.file_id for hit, name in zip(prefix, lower_names) if repeated_names[name] > 1
-        ]
-        grouped = group_hits(
-            prefix, hashes=store.sha256_for(copy_candidates)
-        )
-        collapsed = len(prefix) - len(grouped)
-        hits = []
-        for item in grouped:
-            lead = cast(Hit, item.representative)
-            if item.members:
-                lead.group_size = item.size
-                lead.group_reason = item.reason
-                lead.group_members = tuple(
-                    member.file_id for member in cast(list[Hit], item.members)
-                )
-            hits.append(lead)
-        hits.extend(tail)
-        total -= collapsed
+        collapsed = 0
+        if group and hits:
+            window = len(hits) if bounded_universe else _grouping_window(offset, limit, total)
+            prefix, tail = hits[:window], hits[window:]
+            if deferred_image_ids:
+                text = " ".join(part for part in (parsed.text, parsed.content_text) if part)
+                _fill_pending_images(store, prefix, deferred_image_ids, deferred_snippets, _snippet_terms(text))
+            grouped = group_with_hashes(store, prefix)
+            collapsed = len(prefix) - len(grouped)
+            hits = []
+            for item in grouped:
+                lead = cast(Hit, item.representative)
+                _apply_group(lead, item)
+                hits.append(lead)
+            hits.extend(tail)
+            total -= collapsed
 
-    visible = hits[page_offset:page_offset + limit]
+        visible = hits[page_offset:page_offset + limit]
     if deferred_image_ids:
         text = " ".join(part for part in (parsed.text, parsed.content_text) if part)
         _fill_pending_images(store, visible, deferred_image_ids, deferred_snippets, _snippet_terms(text))
