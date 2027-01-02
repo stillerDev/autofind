@@ -3581,13 +3581,30 @@ class Store:
             if original:
                 self.conn.execute(f"PRAGMA mmap_size={original}")
 
-    def seal_index(self, progress=None) -> None:
-        """Encrypt content and prevent detached BM25 builders publishing plaintext."""
+    @contextmanager
+    def _vault_transition(self) -> Iterator[None]:
+        """Retire caches and roll back only an unfinished logical transition."""
         with _BM25_LOCK, packed_content.LOCK:
             clear_bm25_cache()
-            packed_content.clear()
-            with self._vault_maintenance_resources():
-                self._seal_index_locked(progress)
+            clear_text_caches()
+            try:
+                with self._vault_maintenance_resources():
+                    yield
+            except BaseException:
+                if self.conn.in_transaction:
+                    self.rollback()
+                # A failed post-commit VACUUM/reseal cannot undo the already
+                # committed mode. Cached mode flags are published at commit.
+                clear_bm25_cache()
+                raise
+            finally:
+                # The FTS/BM25 rebuild can itself decode content blocks.
+                clear_text_caches()
+
+    def seal_index(self, progress=None) -> None:
+        """Encrypt content and prevent detached BM25 builders publishing plaintext."""
+        with self._vault_transition():
+            self._seal_index_locked(progress)
 
     def _seal_index_locked(self, progress=None) -> None:
         """Encrypt every content blob at rest and drop FTS from disk."""
@@ -3672,15 +3689,24 @@ class Store:
                 "UPDATE symbols SET text = ? WHERE rowid = ?",
                 (vault.seal(text.encode("utf-8")), int(row["_rid"])),
             )
+        # Ciphertext, mode and removal of the plaintext vocabulary must
+        # become visible in the SAME commit. A failed DROP must never leave
+        # the persisted index advertising sealed mode with live FTS postings.
         _set_meta(self.conn, "sealed", "1")
-        self._sealed = True
-        self._commit_transaction()
-        # No postings on disk: the vocabulary would reconstruct the texts.
+        vocab = self.conn.execute(
+            "SELECT type FROM sqlite_master WHERE name='chunks_vocab'"
+        ).fetchone()
+        if vocab is not None and vocab[0] == "view":
+            self.conn.execute("DROP VIEW chunks_vocab")
+        else:
+            self.conn.execute("DROP TABLE IF EXISTS chunks_vocab")
         self.conn.execute("DROP TABLE IF EXISTS chunks_fts")
-        # `chunks_vocab` is an fts5vocab *table* in v9 (a view in older layouts).
-        self.conn.execute("DROP TABLE IF EXISTS chunks_vocab")
-        self.conn.execute("DROP VIEW IF EXISTS chunks_vocab")
+        # Fail before committing if a plaintext companion cannot be removed.
+        # The post-VACUUM recheck below still catches an external publisher.
+        self._evict_name_sidecars(strict=True)
         self._commit_transaction()
+        self._sealed = True
+        self._pending_fts_rows.clear()  # no plaintext postings remain pending
         _tick(rows_total, total, "reseal")
         self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         self.conn.execute("VACUUM")
@@ -3708,11 +3734,8 @@ class Store:
 
     def unseal_index(self, progress=None) -> None:
         """Decrypt everything back and rebuild FTS (paranoid mode off)."""
-        with _BM25_LOCK, packed_content.LOCK:
-            clear_bm25_cache()
-            packed_content.clear()
-            with self._vault_maintenance_resources():
-                self._unseal_index_locked(progress)
+        with self._vault_transition():
+            self._unseal_index_locked(progress)
 
     def _unseal_index_locked(self, progress=None) -> None:
         vault = vault_mod.current()
@@ -3781,13 +3804,16 @@ class Store:
                     "UPDATE symbols SET text = ? WHERE rowid = ?",
                     (vault.open_bytes(bytes(text)).decode("utf-8", "replace"), int(row["_rid"])),
                 )
+        # Decrypted bodies and the rebuilt FTS must likewise commit together.
+        # A failed rebuild leaves the old ciphertext and sealed mode intact.
         _set_meta(self.conn, "sealed", "0")
-        self._sealed = False
-        self._commit_transaction()
         _tick(rows_total, total, "fts")
         _rebuild_fts(self.conn)
-        _tick(total, total, "fts")
+        fts_delete = self._meta_flag("fts_delete", True)
         self._commit_transaction()
+        self._sealed = False
+        self._fts_delete = fts_delete
+        _tick(total, total, "fts")
         self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         self.conn.execute("VACUUM")
         self._commit_transaction()
