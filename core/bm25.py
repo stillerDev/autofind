@@ -322,7 +322,7 @@ class InRamBM25:
         return self.flat_pos[lo:hi], self.flat_tfs[lo:hi]
 
     def search(self, text: str, limit: int, *, allowed_chunks: list[int] | None = None,
-               allow_native: bool = False) -> list[tuple[int, float]]:
+               allow_native: bool = False, allow_native_scope: bool = False) -> list[tuple[int, float]]:
         """Rank chunks for free text; returns (chunk_id, score) best first.
 
         Every query token matches its exact term plus every vocabulary term
@@ -336,6 +336,12 @@ class InRamBM25:
             sparse = self._single_sparse_term(tokens[0], limit, allowed_chunks)
             if sparse is not None:
                 return sparse
+        if allow_native_scope and allowed_chunks is not None and type(self) is InRamBM25:
+            from .bm25_scoped import search as scoped_search
+
+            scoped_result = scoped_search(self, tokens, limit, allowed_chunks)
+            if scoped_result is not None:
+                return scoped_result
         scores = np.zeros(count, dtype=np.float32)
         # One token, one score. Prefix expansion matches `shift`, `shifting`,
         # `shifted` and `shiftless` for the query "shift"; summing them made a

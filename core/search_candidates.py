@@ -30,11 +30,17 @@ def bm25_candidates(
     scoped = scope_ids is not None and len(scope_ids) <= 20_000
     index = store.inram_bm25()
     if index is not None:
-        use_native = (type(index) is bm25.InRamBM25
-                      and os.environ.get("AUTOFIND_NATIVE_BM25_SCORE") == "1" and not store.sealed)
+        regular = type(index) is bm25.InRamBM25
+        use_native = regular and os.environ.get("AUTOFIND_NATIVE_BM25_SCORE") == "1"
+        use_scope = regular and scoped and os.environ.get("AUTOFIND_NATIVE_BM25_SCOPE") == "1"
+        if (use_native or use_scope) and store.sealed:
+            use_native = use_scope = False
         if scoped and scope_ids is not None:
             chunks = store.scoped_chunk_ids(scope_ids)
             if chunks is not None:
+                if use_scope:
+                    return index.search(text, limit, allowed_chunks=chunks,
+                                        allow_native=use_native, allow_native_scope=True)
                 if use_native:
                     return index.search(text, limit, allowed_chunks=chunks, allow_native=True)
                 return index.search(text, limit, allowed_chunks=chunks)
