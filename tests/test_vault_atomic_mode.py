@@ -206,3 +206,49 @@ def test_seal_handles_legacy_vocab_view(profile):
     result = switch(profile.base, "off")
     assert not result["sealed"] and result["error"] is None
     assert persisted(db) == (False, False, True, 1)
+
+
+@pytest.mark.parametrize("bounded", ["0", "1"])
+def test_direct_store_pending_postings_and_revision_survive_mode_cycle(tmp_path, monkeypatch, bounded):
+    monkeypatch.setenv("AUTOFIND_BOUNDED_VAULT_MAINTENANCE", bounded)
+    monkeypatch.setenv("AUTOFIND_BATCH_CONTENT_REVISION", "1")
+    monkeypatch.setenv("AUTOFIND_GENERATION_CLOCK", "1")
+    db = tmp_path / "direct.db"
+    embed = HashingEmbedder()
+    vault.install(vault.Vault(b"p" * 32))
+    try:
+        with Store(db, embed.name, embed.dim) as store:
+            fid = store.upsert_file(str(tmp_path / "pending.txt"), 20, 1, "ab" * 32, "text")
+            text = "pendingvaulttoken from an uncommitted document"
+            store.replace_chunks(fid, text)
+            assert store.conn.in_transaction and store._pending_fts_rows
+            assert store._content_revision_dirty
+
+            # Seal owns the transaction containing the pending content.
+            # Old FTS descriptors are unnecessary once its authoritative
+            # chunk/text rows have been committed as sealed.
+            store.seal_index()
+            assert store.sealed and not store._pending_fts_rows
+            assert not store.conn.in_transaction and not store._content_revision_dirty
+            store.commit()  # must not try to flush postings into dropped FTS
+            assert store.conn.execute(
+                "SELECT value FROM meta WHERE key='bm25_content_revision'"
+            ).fetchone()[0]
+            assert store.file_text(fid) == text
+            with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as reader:
+                assert vault.Vault.is_sealed(reader.execute("SELECT data FROM file_texts").fetchone()[0])
+                assert not reader.execute("SELECT 1 FROM sqlite_master WHERE name='chunks_fts'").fetchone()
+
+            # Unseal reconstructs the pending document's postings from its
+            # committed spans rather than replaying stale pending descriptors.
+            store.unseal_index()
+            assert not store.sealed and not store._pending_fts_rows
+            store.commit()
+            assert not store.conn.in_transaction
+            assert store.bm25("pendingvaulttoken", 10)
+            assert store.file_text(fid) == text
+            assert store.conn.execute("SELECT COUNT(*) FROM chunks_fts").fetchone()[0] == 1
+    finally:
+        storage.clear_bm25_cache()
+        storage.clear_text_caches()
+        vault.install(None)
