@@ -321,7 +321,8 @@ class InRamBM25:
         lo, hi = self.indptr[index], self.indptr[index + 1]
         return self.flat_pos[lo:hi], self.flat_tfs[lo:hi]
 
-    def search(self, text: str, limit: int, *, allowed_chunks: list[int] | None = None) -> list[tuple[int, float]]:
+    def search(self, text: str, limit: int, *, allowed_chunks: list[int] | None = None,
+               allow_native: bool = False) -> list[tuple[int, float]]:
         """Rank chunks for free text; returns (chunk_id, score) best first.
 
         Every query token matches its exact term plus every vocabulary term
@@ -370,12 +371,12 @@ class InRamBM25:
             if matched:
                 if not self._score_prefix_batch(lo, index, token_best):
                     for term_index in range(lo, index):
-                        self._score_index(term_index, token_best)
+                        self._score_index(term_index, token_best, allow_native=allow_native)
                 matched_any = True
             if matched == 0 and lo > 0 and self._term(lo - 1) == token:
                 # an exact term can sit just before the insertion point when
                 # the prefix scan started past it
-                self._score_index(lo - 1, token_best)
+                self._score_index(lo - 1, token_best, allow_native=allow_native)
                 matched_any = True
             if token_best is not scores:
                 scores += token_best
@@ -529,7 +530,7 @@ class InRamBM25:
             top = top[np.argsort(-scores[top])]
         return [(int(self.ids[positions[i]]), float(scores[i])) for i in top]
 
-    def _score_index(self, index: int, scores: np.ndarray) -> None:
+    def _score_index(self, index: int, scores: np.ndarray, *, allow_native: bool = False) -> None:
         """Merge this term's BM25 contribution into `scores`, keeping the best.
 
         `positions` are unique inside one term, so the read-modify-write on a
@@ -540,6 +541,13 @@ class InRamBM25:
         if not df:
             return
         idf = math.log((len(self.ids) - df + 0.5) / (df + 0.5) + 1.0)
+        # Borrow the same immutable postings and query-private score array.
+        # Never change token aggregation or the NumPy top-k tie policy.
+        if allow_native and type(self) is InRamBM25 and K1 == 1.2 and B == 0.75:
+            from .native_bm25 import MIN_POSTINGS, score_postings
+
+            if df >= MIN_POSTINGS and score_postings(positions, tfs, self.doc_len, scores, self.avgdl, idf):
+                return
         # Very broad ordinary postings benefit from cache-sized arithmetic
         # even without the low-memory profile. The lower opt-in threshold and
         # segmented encrypted-reader policy retain their existing behavior.

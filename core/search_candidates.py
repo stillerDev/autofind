@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from collections.abc import Callable
 from typing import Any
 
-from . import nameindex
+from . import bm25, nameindex
 from .store import Store
 
 
@@ -29,10 +30,16 @@ def bm25_candidates(
     scoped = scope_ids is not None and len(scope_ids) <= 20_000
     index = store.inram_bm25()
     if index is not None:
+        use_native = (type(index) is bm25.InRamBM25
+                      and os.environ.get("AUTOFIND_NATIVE_BM25_SCORE") == "1" and not store.sealed)
         if scoped and scope_ids is not None:
             chunks = store.scoped_chunk_ids(scope_ids)
             if chunks is not None:
+                if use_native:
+                    return index.search(text, limit, allowed_chunks=chunks, allow_native=True)
                 return index.search(text, limit, allowed_chunks=chunks)
+        if use_native:
+            return index.search(text, limit, allow_native=True)
         return index.search(text, limit)
     if not strict_query:
         return []
