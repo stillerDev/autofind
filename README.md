@@ -121,11 +121,22 @@ settings directly.
 | `AutoFind.bat` | Regular application and normal profile. |
 | `AutoFind-Turbo-Design.cmd` | Balanced experimental profile: Rust fuzzy/hashing, scoped names, content recall and bounded query plan. |
 | `AutoFind-Turbo-Design-Max.cmd` | Additional experimental RAM filter, header slicing, weighted batches, generation clock/batching and connection-local WAL tuning. |
-| `AutoFind-RND-RAM.cmd` | W112 low-memory research profile. Enables bounded Indra CJK OCR sub-batches alongside the existing opt-in memory controls. |
+| `AutoFind-RND-RAM.cmd` | W128 low-memory research profile with bounded OCR, compact native scanner and fused fuzzy search. Opens the regular window. |
+| `AutoFind-RND-Background-RAM.cmd` | Explicit hidden/tray profile; defers eligible rank-cache warmup. |
+| `AutoFind-RND-Speed.cmd` | Experimental speed profile with native listing and fuzzy search. |
+| `AutoFind-RND-SQLite.cmd` | Optional app-local SQLite 3.55.0 in a separate test profile. |
 
 Both Turbo scripts use port 18981, a separate `.qa-user-home` profile and no tray or global hotkey. Close one before opening the other. They do not reuse the normal index; compare quality, latency, memory and writes on the same corpus before choosing Max.
 
 The W112 RAM launcher uses port 18982 and a separate `.qa-rnd-user-home` profile. The CJK batch option is off in other launchers. In a Windows CPU run on a mixed 4400×3400 screenshot, peak working set fell from 1710.2 to 578.6 MiB (−66%); persisted OCR text, thumbnail, hashes, chunk spans and vectors matched. This is a workload-specific result, not a general process-memory cap or a guarantee for other model/runtime builds. The same W112 verification run passed 2,460 Python tests, 312 JavaScript tests, 1,445 RAM-profile tests and 39 native checks.
+
+### W128 research update
+
+- On a synthetic 20,480-file flat directory, the Rust scanner's native enumeration improved from 22.36 to 7.79 ms; the complete scan improved 15.3%, first indexing 7.3%, and repeat indexing 9.0%. The ordered metadata, persisted index and checked search payloads matched.
+- Exact ASCII fuzzy search on 100,000 mapped names improved from 17.15 to 6.06 ms over HTTP on a dense query; traced temporary scorer allocations fell from 7.06 MB to 4.65 KB. Requires `AUTOFIND_NATIVE_FUZZY=1` and `AUTOFIND_FUSED_FUZZY_MASK=1`; enabled in explicit R&D launchers, with canonical fallback.
+- The separate hidden RAM launcher reduced whole process-tree working set from 91.65 to 78.18 MiB (100,000 synthetic names). The first MCP search cost about 96 ms more; repeated searches were effectively unchanged. The open WebView window still used about 450 MiB. No global memory cap is claimed.
+- Vault mode, content and full-text index now commit together, and restore rejects a database path that does not match the selected profile before altering files. Default UI and existing index schema are unchanged.
+- See [ROADMAP](ROADMAP.md) and [scanner](docs/decisions/native-scanner-basic.md), [fuzzy](native/fuzzy/README.md), [hidden warmup](docs/decisions/defer-hidden-prewarm.md) for reproducible measurements and limitations. The ephemeral file-vector mapping prototype was rejected because working set did not improve and search was slower.
 
 ### Building from source
 

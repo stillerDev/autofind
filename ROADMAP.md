@@ -467,3 +467,12 @@ cd shell-app && cargo check --locked
 - Fixed HTTP rejected POST framing: never process rejected body as next request, bound discard of small frame and close connection, reject ambiguous/unsupported/truncated body. Four deterministic defects reproduced on both SQLite versions and fixed; 61 focused cases passed on each.
 - FTS idle-merge strategy rejected: total process writes including final compaction +1.06%; no runtime change. [ADR](docs/decisions/fts-idle-merge-rejected.md). Further independent research [backlog](docs/decisions/rd-exploration-2027-01-02-wave127.md).
 - Validation: default full suite 2712 passed/3 skipped before HTTP-fix commit, then targeted 61 passed on both runtimes after fix; final patched-runtime full suite 2724 passed/3 skipped; 317 JS, 63 combined search/OCR flag tests, Ruff/mypy, independently rebuilt exact scope DLL, five native notification lifecycle tests and real WebView behavior.
+
+
+## W128 (2027-01-02)
+
+- Native directory enumeration using FindExInfoBasic on the existing opt-in Windows wide-folder path: 20,480-file synthetic run, raw 22.36 to 7.79 ms (2.87x), full walk -15.3%, first IndexJob -7.3%, no-op -9.0%, neutral working set. Exact persisted data and checked queries. [ADR](docs/decisions/native-scanner-basic.md).
+- Exact fused fuzzy mask/exclusion on the real unaligned name-index mmap: 100k synthetic records, dense HTTP query 17.154 to 6.060 ms, single-letter 10.500 to 4.410 ms, traced scorer scratch 7,061,428 to 4,652 bytes. Aligned old-native control 1.739 to 1.233 ms on dense query; sparse queries can be slightly slower. [Details](native/fuzzy/README.md).
+- Explicit hidden startup: whole-tree working set 91.65 to 78.18 MiB, first MCP 53.24 to 149.48 ms, repetition ~40 ms. Real shell, exact HTTP/MCP/GUI payloads, including indexed generation change. Open GUI still ~450 MiB. [ADR](docs/decisions/defer-hidden-prewarm.md).
+- Atomic vault mode/content/FTS commit on stock SQLite and optional SQLite 3.55.0, rollback tests, pending postings and postcommit cleanup status; reject restore path mismatch before mutation.
+- Research rejected: ephemeral file-vector mmap reduced warm private bytes by 5.62 MB but left physical working set flat; cold/steady HTTP latency +42.5%/+37%, additional 5.6 MB writes per generation. No production integration. [Further research](docs/decisions/rd-exploration-2027-01-02-wave128.md).
