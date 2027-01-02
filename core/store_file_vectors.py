@@ -17,6 +17,7 @@ from .lazynp import np
 CACHE: dict[str, Any] = {"key": None, "ids": None, "bits": None}
 LOCK = threading.Lock()
 _STREAM_AUTO_ROWS = 16_384
+_STALE_EVICT_MIN_BYTES = 8 * 1024 * 1024
 
 
 REVISION_KEY = "file_vector_revision"
@@ -99,6 +100,37 @@ def clear() -> None:
         CACHE.update(key=None, ids=None, bits=None)
 
 
+def _supersedes_vector_key(old: tuple, new: tuple) -> bool:
+    """Prove this is a newer committed generation of the same scoped cache.
+
+    Different readers/profiles, schema or epoch changes, and opaque/unverified
+    keys retain the existing replacement path. Never regress to an older token.
+    """
+    if len(old) == len(new) == 7 and old[0] == new[0] == "filevec-revision":
+        return old[:-1] == new[:-1] and type(old[-1]) is type(new[-1]) is int and new[-1] > old[-1]
+    if len(old) == len(new) == 6 and old[0] == new[0] == "filevec-reader":
+        return (old[:4] == new[:4] and all(type(n) is int for n in (*old[4:], *new[4:]))
+                and all(a <= b for a, b in zip(old[4:], new[4:])) and old[4:] != new[4:])
+    if len(old) == len(new) == 3 and old[:2] == new[:2] and old[0] == "filevec-clock":
+        before, after = old[2], new[2]
+        if (isinstance(before, tuple) and isinstance(after, tuple)
+                and len(before) == len(after) == 7 and before[:6] == after[:6]
+                and before[4] is False and before[5] == "vectors"
+                and type(before[6]) is type(after[6]) is int):
+            return after[6] > before[6]
+    return False
+
+
+def _evict_superseded_vector_cache(key: tuple | None) -> None:
+    """Drop only the cache's old ownership, never another query's arrays."""
+    old = CACHE["key"]
+    if (os.environ.get("AUTOFIND_EVICT_STALE_FILEVECS", "0") == "1"
+            and key is not None and isinstance(old, tuple)
+            and CACHE["bits"] is not None and CACHE["bits"].nbytes >= _STALE_EVICT_MIN_BYTES
+            and _supersedes_vector_key(old, key)):
+        CACHE.update(key=None, ids=None, bits=None)
+
+
 def load_file_vectors(
     conn: sqlite3.Connection,
     key: tuple | None,
@@ -109,6 +141,12 @@ def load_file_vectors(
     with LOCK:
         if key is not None and CACHE["key"] == key and CACHE["bits"] is not None:
             return CACHE["ids"], CACHE["bits"], False
+        # An immutable old array can overlap a complete new allocation. A
+        # proven newer committed generation cannot use it; concurrent callers
+        # keep their own references until they finish. Publication below still
+        # rechecks the supplied token exactly as before.
+        if verify is not None:
+            _evict_superseded_vector_cache(key)
         cursor = conn.cursor()
         try:
             # These rows use positional access only. Avoid allocating 100k
