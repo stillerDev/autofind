@@ -2,6 +2,8 @@
 
 See ../../docs/decisions/native-directory-scanner.md. Default off:
 AUTOFIND_NATIVE_SCANNER=1 enables the verified wide directory route.
+The current native build uses FindFirstFileExW Basic with a FindFirstFileW
+opening fallback; see ../../docs/decisions/native-scanner-basic.md.
 
 Build from repository root (local Windows MSVC Rust toolchain):
 

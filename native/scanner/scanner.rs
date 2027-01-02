@@ -71,6 +71,14 @@ const _: () = assert!(size_of::<Record>() == 24);
 #[link(name = "kernel32")]
 extern "system" {
     fn FindFirstFileW(pattern: *const u16, data: *mut FindData) -> Handle;
+    fn FindFirstFileExW(
+        pattern: *const u16,
+        info: u32,
+        data: *mut FindData,
+        search: u32,
+        filter: *mut c_void,
+        flags: u32,
+    ) -> Handle;
     fn FindNextFileW(handle: Handle, data: *mut FindData) -> i32;
     fn FindClose(handle: Handle) -> i32;
     fn GetLastError() -> u32;
@@ -211,7 +219,15 @@ pub unsafe extern "C" fn af_scan_open(path: *const u16) -> *mut Scan {
     // Same wildcard and FindFirst/FindNext interface as CPython scandir.
     pattern.extend([42, 46, 42, 0]);
     let mut data: FindData = zeroed();
-    let handle = FindFirstFileW(pattern.as_ptr(), &mut data);
+    // FindExInfoBasic omits the unused DOS alternate name. The wildcard,
+    // find-data layout and search operation remain the same. LARGE_FETCH did
+    // not help on the measured host. On unsupported/failed opens rerun the
+    // preceding FindFirstFileW path before any metadata has been accepted.
+    let mut handle = FindFirstFileExW(pattern.as_ptr(), 1, &mut data, 0, ptr::null_mut(), 0);
+    if handle == INVALID_HANDLE {
+        data = zeroed();
+        handle = FindFirstFileW(pattern.as_ptr(), &mut data);
+    }
     if handle == INVALID_HANDLE {
         return ptr::null_mut();
     }

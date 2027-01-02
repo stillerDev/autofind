@@ -1,7 +1,9 @@
 # Optional packed Windows directory scanner (ABI 1)
 
 AUTOFIND_NATIVE_SCANNER=1 enables this experimental path; default off.
-The engine uses standard FindFirstFileW / FindNextFileW with the process's
+The original engine used standard FindFirstFileW / FindNextFileW; the
+subsequent Basic-only optimization and its measurements are documented in
+[native-scanner-basic.md](native-scanner-basic.md). Both use the process's
 normal Windows access checks (no raw volume reads, MFT, USN, driver,
 administrator access, remote service, or content extraction).
 
