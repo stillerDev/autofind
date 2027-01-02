@@ -156,6 +156,48 @@ def test_health_does_not_open_store_during_exclusive_maintenance(tmp_path):
         t.join(5)
 
 
+def test_startup_integrity_check_respects_exclusive_maintenance(tmp_path):
+    cfg = profile(tmp_path, "profile-alpha", 1)
+    server, _url = api.start_server(cfg.db_path, cfg, port=0)
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_check(path):
+        assert path == cfg.db_path
+        entered.set()
+        if not release.wait(5):
+            raise TimeoutError("test did not release integrity check")
+        return {"ok": True}
+
+    try:
+        # A scheduled startup check must not open even a read-only Store
+        # while seal, purge or another exclusive reservation is active.
+        with patch("core.doctor.self_test", return_value={"ok": True}) as check:
+            with api._reserve_seal(require_idle=True) as reserved:
+                assert reserved
+                api._startup_self_test(cfg.db_path)
+                check.assert_not_called()
+
+        with patch("core.doctor.self_test", side_effect=slow_check) as check:
+            # A check that began first must keep the reservation unavailable
+            # until its Store has been closed.
+            worker = server.lifetime.spawn("test-doctor", api._startup_self_test, (cfg.db_path,))
+            assert worker is not None
+            try:
+                assert entered.wait(5)
+                with api._reserve_seal(require_idle=True) as reserved:
+                    assert not reserved
+            finally:
+                release.set()
+                worker.join(5)
+            assert not worker.is_alive()
+            check.assert_called_once_with(cfg.db_path)
+            with api._reserve_seal(require_idle=True) as reserved:
+                assert reserved
+    finally:
+        release.set()
+        server.server_close()
+
+
 def test_profile_logs_tokens_and_vault_do_not_survive_restart(tmp_path):
     a = profile(tmp_path, "profile-alpha", 1)
     b = profile(tmp_path, "profile-beta", 1)

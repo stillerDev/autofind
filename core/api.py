@@ -3383,25 +3383,30 @@ def _startup_self_test(db_path: Path) -> None:
     Problems are printed once: a corrupted index should be noticed the day it
     happens, not when a user searches for something and gets nothing.
     """
-    try:
-        from .doctor import self_test
+    # Like the startup migration and ordinary search, diagnostics must not
+    # open the index during exclusive seal, restore or purge operations.
+    with _index_access() as allowed:
+        if not allowed:
+            return
+        try:
+            from .doctor import self_test
 
-        result = self_test(db_path)
-        if not result["ok"]:
-            for problem in result["problems"]:
-                print(f"index self-test: {problem}", flush=True)
-                STATE.log.write(f"index self-test: {problem}", level="error")
-            print(
-                "run `autofind doctor` for the full report; "
-                "re-index (`autofind index <folder> --prune`) to rebuild",
-                flush=True,
-            )
-    except Exception:
-        pass  # the self-test must never block the app from starting
+            result = self_test(db_path)
+            if not result["ok"]:
+                for problem in result["problems"]:
+                    print(f"index self-test: {problem}", flush=True)
+                    STATE.log.write(f"index self-test: {problem}", level="error")
+                print(
+                    "run `autofind doctor` for the full report; "
+                    "re-index (`autofind index <folder> --prune`) to rebuild",
+                    flush=True,
+                )
+        except Exception:
+            pass  # the self-test must never block the app from starting
 
 
 # Importing the self-test's doctor/OCR stack competes with the first search.
-# Keep the check on every launch, but let startup and the first request finish.
+# Schedule on startup, after the first request; skip during exclusive maintenance.
 STARTUP_SELF_TEST_DELAY_S = 1.0
 
 
