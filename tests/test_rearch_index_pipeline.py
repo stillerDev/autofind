@@ -100,7 +100,9 @@ def test_parent_rejects_file_changed_after_worker_prepared(tmp_path):
         assert "final content" in store.file_text(old_id)
 
 
-def test_cancel_after_checkpoint_retains_files_and_suppresses_prune(tmp_path):
+@pytest.mark.parametrize("batched", ["0", "1"])
+def test_cancel_after_checkpoint_retains_files_and_suppresses_prune(tmp_path, monkeypatch, batched):
+    monkeypatch.setenv("AUTOFIND_BATCH_FILE_WRITES", batched)
     e = HashingEmbedder()
     c = config_for(tmp_path)
     root = tmp_path / "corpus"
@@ -156,7 +158,9 @@ def test_submit_crash_budget_and_short_result_do_not_lose_jobs(tmp_path):
         assert not store._new_paths
 
 
-def test_real_pool_cancel_and_resume(tmp_path):
+@pytest.mark.parametrize("batched", ["0", "1"])
+def test_real_pool_cancel_and_resume(tmp_path, monkeypatch, batched):
+    monkeypatch.setenv("AUTOFIND_BATCH_FILE_WRITES", batched)
     e = HashingEmbedder()
     c = config_for(tmp_path)
     root = tmp_path / "corpus"

@@ -436,7 +436,11 @@ def _run_extraction_stream(
         stats.timings["store"] = stats.timings.get("store", 0.0) + time.perf_counter() - mark
         report(entry, status)
 
-    batch_file_writes = os.environ.get("AUTOFIND_BATCH_FILE_WRITES", "0") == "1"
+    # Batch persistence writes ahead of individual progress/checkpoint calls.
+    # Observable or cancellable runs must retain the per-file boundary: a
+    # callback can interrupt after one report, not after an unseen group.
+    batch_file_writes = (os.environ.get("AUTOFIND_BATCH_FILE_WRITES", "0") == "1"
+                         and not interactive and progress is None and cancel_check is None)
     stat_counters = ("indexed", "skipped", "chunks", "images", "symbols",
                      "duplicates", "ocr_empty", "failed")
 
@@ -445,10 +449,11 @@ def _run_extraction_stream(
 
         One SQLite SAVEPOINT/RELEASE pair per file costs more than the rows
         themselves on a fresh index. A batch shares one savepoint; if any
-        file raises (a rejected insert, a stale reuse hint, cancellation),
-        the batch savepoint is rolled back and the same items are replayed
-        through `store_result`, whose per-file savepoint isolates exactly the
-        failing file as before. Default off: `AUTOFIND_BATCH_FILE_WRITES=1`.
+        file raises (a rejected insert or stale reuse hint), the batch is
+        rolled back and the same items are replayed through `store_result`,
+        whose per-file savepoint isolates exactly the failing file as before.
+        An interrupt is rolled back and propagated, never retried. Default
+        off: `AUTOFIND_BATCH_FILE_WRITES=1` for quiet offline runs.
         """
         items = list(items)
         if len(items) <= 1 or not batch_file_writes:
@@ -479,7 +484,7 @@ def _run_extraction_stream(
                 stats.timings["store"] = stats.timings.get("store", 0.0) + time.perf_counter() - mark
                 statuses.append((entry, status))
             store.conn.execute("RELEASE autofind_file_batch")
-        except BaseException:
+        except BaseException as exc:
             try:
                 store.conn.execute("ROLLBACK TO autofind_file_batch")
                 store.conn.execute("RELEASE autofind_file_batch")
@@ -503,6 +508,9 @@ def _run_extraction_stream(
                     store.mark_new(path)
                 else:
                     store.end_new(path)
+            if (not isinstance(exc, Exception)
+                    or isinstance(exc, (IndexCancelled, FileWriteTransactionLost))):
+                raise
             for entry, result in items:
                 store_result(entry, result)
             return

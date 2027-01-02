@@ -794,7 +794,7 @@ Environment variables:
 | `AUTOFIND_FAST_NAME_SLICE=1` | opt-in cached `memoryview` reads of name-index name/path records (same results; faster listing/filter queries) |
 | `AUTOFIND_DEFER_SMALL_SNIPPETS=1` | opt-in decoding of snippet text only for the visible rows of small-pool queries (same result payload) |
 | `AUTOFIND_RAW_NEW_PATH=1` | opt-in exact-path keys for the fresh-index new-path marker; a miss falls back to the database conflict check |
-| `AUTOFIND_BATCH_FILE_WRITES=1` | opt-in single SQLite savepoint per prepared batch, replaying per file on failure (same rows, faster fresh index) |
+| `AUTOFIND_BATCH_FILE_WRITES=1` | opt-in single SQLite savepoint per prepared batch for quiet offline indexing (`index --quiet`); observable/cancellable runs keep per-file writes |
 | `AUTOFIND_BATCH_CONTENT_REVISION=1` | opt-in one `bm25_content_revision` marker write per transaction; Store readers flush it before reading, raw SQL sees it at commit |
 | `AUTOFIND_SHOW_TIMINGS` | `autofind index` prints the per-stage timings |
 | `AUTOFIND_KEEP_TEMP_MAX_AGE` | seconds before an abandoned updater staging directory counts as stale (default 86400) |

@@ -2,7 +2,9 @@
 
 Set `AUTOFIND_BATCH_FILE_WRITES=1` before indexing to persist each prepared
 batch of files (up to 64 files for text batches) under one SQLite savepoint
-instead of one `SAVEPOINT`/`RELEASE` pair per file. Default is off.
+instead of one `SAVEPOINT`/`RELEASE` pair per file. Default is off. This is
+limited to quiet offline runs (`index --quiet`, or direct `run_index` with no
+progress/cancellation callbacks and `interactive=False`).
 
 ## Hypothesis and baseline
 
@@ -25,14 +27,18 @@ and calls `store_prepared(..., atomic=False)` for every item without a nested
 per-file savepoint. On success the savepoint is released and each item is
 reported (progress, checkpoint cadence) exactly as before.
 
-If any item raises (a rejected insert, a stale reuse hint, cancellation), the
+If any item raises (a rejected insert or stale reuse hint), the
 batch savepoint is rolled back, the Python-side snapshots are restored
 (including the pending FTS rows and vector caches), and the same items are
 replayed through the original per-file `store_result()` path. The replay gives
 every file its own savepoint and the original error handling, so the final
 database state, stats counters, errors and progress reporting match the
 default mode; only a failing batch pays for the extra replay. A rollback
-failure still raises `FileWriteTransactionLost`.
+failure still raises `FileWriteTransactionLost`. Interrupts, explicit
+cancellation and transaction-loss exceptions are propagated rather than
+replayed. Callback-bearing and interactive runs retain the per-file path:
+otherwise an early progress callback could commit a whole unreported batch
+before cancellation, rather than only the last reported checkpoint.
 
 No schema, SQL text, ranking, extraction or result-format change. The flag is
 the rollback switch.

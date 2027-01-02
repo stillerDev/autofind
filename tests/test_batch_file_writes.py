@@ -220,3 +220,77 @@ def test_rejected_batch_restores_pending_revision_and_fts_of_earlier_batch(tmp_p
             assert len(reader.bm25("alpha", 100)) == 64
             assert len(reader.bm25("original", 100)) == 1
             assert reader.conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
+@pytest.mark.parametrize("mode", ["quiet", "progress", "cancel", "interactive"])
+def test_only_quiet_offline_run_uses_batch_savepoint(tmp_path, monkeypatch, mode):
+    monkeypatch.setenv("AUTOFIND_BATCH_FILE_WRITES", "1")
+    root = tmp_path / "tree"
+    write_tree(root, 6, "alpha")
+    config = IndexConfig(home=tmp_path / "home", ocr_enabled=False)
+    embedder = HashingEmbedder()
+    options = {
+        "quiet": {}, "progress": {"progress": lambda *args: None},
+        "cancel": {"cancel_check": lambda: False}, "interactive": {"interactive": True},
+    }[mode]
+    with Store(config.db_path, embedder.name, embedder.dim) as writer:
+        statements = []
+        writer.conn.set_trace_callback(statements.append)
+        stats = run_index([root], config, writer, embedder, workers=1, **options)
+        writer.conn.set_trace_callback(None)
+        assert (stats.indexed, stats.failed) == (6, 0)
+        batches = statements.count("SAVEPOINT autofind_file_batch")
+        files = statements.count("SAVEPOINT autofind_file_write")
+        assert (batches, files) == ((1, 0) if mode == "quiet" else (0, 6))
+
+
+def test_progress_exception_can_only_commit_reported_checkpoint(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOFIND_BATCH_FILE_WRITES", "1")
+    root = tmp_path / "tree"
+    write_tree(root, 6, "alpha")
+    config = IndexConfig(home=tmp_path / "home", ocr_enabled=False)
+    embedder = HashingEmbedder()
+    reported = []
+
+    def progress(done, total, status, path):
+        if total and status not in ("scan", "finalize"):
+            reported.append((done, path))
+            raise RuntimeError("synthetic callback failure")
+
+    with Store(config.db_path, embedder.name, embedder.dim) as writer:
+        with pytest.raises(RuntimeError, match="synthetic callback failure"):
+            run_index([root], config, writer, embedder, workers=1, commit_every=1, progress=progress)
+        assert len(reported) == 1 and reported[0][0] == 1
+        assert not writer.conn.in_transaction and not writer._new_paths
+    with Store(config.db_path, embedder.name, embedder.dim, readonly=True) as reader:
+        assert reader.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 1
+        assert reader.get_file(reported[0][1]) is not None
+        assert len(reader.bm25("alpha", 10)) == 1
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit, indexer_mod.IndexCancelled])
+def test_batch_interrupt_is_not_replayed(tmp_path, monkeypatch, interrupt):
+    monkeypatch.setenv("AUTOFIND_BATCH_FILE_WRITES", "1")
+    root = tmp_path / "tree"
+    write_tree(root, 6, "alpha")
+    config = IndexConfig(home=tmp_path / "home", ocr_enabled=False)
+    embedder = HashingEmbedder()
+    original = indexer_mod._store_prepared
+    calls = []
+
+    def stop_second(entry, prepared, store, stats, *args, atomic=True, **kwargs):
+        calls.append(atomic)
+        if len(calls) == 2:
+            raise interrupt("synthetic interruption")
+        return original(entry, prepared, store, stats, *args, atomic=atomic, **kwargs)
+
+    monkeypatch.setattr(indexer_mod, "_store_prepared", stop_second)
+    with Store(config.db_path, embedder.name, embedder.dim) as writer:
+        with pytest.raises(interrupt, match="synthetic interruption"):
+            run_index([root], config, writer, embedder, workers=1)
+        assert calls == [False, False]
+        assert not writer.conn.in_transaction and not writer._new_paths
+        assert not writer._pending_fts_rows
+    with Store(config.db_path, embedder.name, embedder.dim, readonly=True) as reader:
+        assert reader.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] == 0
+        assert not reader.bm25("alpha", 10)
