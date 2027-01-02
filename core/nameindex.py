@@ -1633,6 +1633,7 @@ class _NameCache:
         self._index: NameIndex | None = None
         self._verified_fp: tuple | None = None
         self._epoch = 0
+        self._last_used = 0.0
 
     def get(self, store, loader) -> NameIndex:
         clock = store.generation_token("names") if hasattr(store, "generation_token") else None
@@ -1640,6 +1641,7 @@ class _NameCache:
             key = (str(store.path), "clock", clock)
             with self._lock:
                 if key == self._key and self._index is not None:
+                    self._last_used = time.monotonic()
                     return self._index
                 epoch = self._epoch
             index = loader()
@@ -1650,6 +1652,7 @@ class _NameCache:
                     if self._epoch == epoch:
                         self._key, self._index = key, index
                         self._verified_fp = None
+                        self._last_used = time.monotonic()
             return index
         if store_generation.enabled() and hasattr(store, "conn") and store_generation.tracking_present(store.conn):
             # A tracked DB whose proof failed is not the same as a legacy DB.
@@ -1676,6 +1679,7 @@ class _NameCache:
         key = key_now()
         with self._lock:
             if key == self._key and self._index is not None:
+                self._last_used = time.monotonic()
                 return self._index
             old_key, old_index, old_fp = self._key, self._index, self._verified_fp
             epoch = self._epoch
@@ -1696,6 +1700,7 @@ class _NameCache:
                     with self._lock:
                         if self._epoch == epoch and self._index is old_index and self._key == old_key:
                             self._key = key
+                            self._last_used = time.monotonic()
                             return old_index
 
         index = loader()
@@ -1716,19 +1721,35 @@ class _NameCache:
                     if self._epoch == epoch:
                         self._key, self._index = publication_key, index
                         self._verified_fp = verified_fp
+                        self._last_used = time.monotonic()
                 return index
         with self._lock:
             if self._epoch == epoch:
                 self._key, self._index = publication_key, index
                 self._verified_fp = None
+                self._last_used = time.monotonic()
         return index
+
+    def _clear_locked(self) -> None:
+        self._key = None
+        self._index = None
+        self._verified_fp = None
+        self._epoch += 1
+        self._last_used = 0.0
 
     def clear(self) -> None:
         with self._lock:
-            self._key = None
-            self._index = None
-            self._verified_fp = None
-            self._epoch += 1
+            self._clear_locked()
+
+    def expire_idle_mapped(self, seconds: float) -> bool:
+        """Release cache ownership of an idle verified mmap, never unmap a reader."""
+        with self._lock:
+            if (self._index is None or seconds <= 0 or not self._last_used
+                    or time.monotonic() - self._last_used < seconds
+                    or not isinstance(self._index.blob_array, np.memmap)):
+                return False
+            self._clear_locked()
+            return True
 
 
 NAME_CACHE = _NameCache()

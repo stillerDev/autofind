@@ -3323,6 +3323,12 @@ def start_server(
             ThreadingHTTPServer.server_close(server)
             raise
         bound_port = retire_port = server.server_address[1]
+        idle_name_seconds = _idle_name_cache_seconds()
+        if idle_name_seconds:
+            try:
+                lifetime.spawn("autofind-idle-name-cache", _idle_name_cache_loop, (lifetime, idle_name_seconds))
+            except RuntimeError:
+                pass  # a failed optional worker must not block a bound listener
         return server, f"http://{host}:{bound_port}/"
 
 
@@ -3539,6 +3545,30 @@ def _serve_locked(
             print("\nstopping")
     finally:
         server.server_close()
+
+
+def _idle_name_cache_seconds() -> int:
+    try:
+        seconds = int(os.environ.get("AUTOFIND_NAME_CACHE_IDLE_SECONDS", "0"))
+    except ValueError:
+        return 0
+    return seconds if 5 <= seconds <= 3600 else 0
+
+
+def _expire_idle_name_cache(seconds: int) -> bool:
+    """Only a quiescent server may release its rebuildable name-cache ownership."""
+    from .nameindex import NAME_CACHE
+
+    with _INDEX_ACCESS_LOCK, _SEAL_LOCK:
+        if _active_index_accesses or _seal_reserved or _SEAL["working"] or STATE.job.running:
+            return False
+        return NAME_CACHE.expire_idle_mapped(seconds)
+
+
+def _idle_name_cache_loop(lifetime: ServerLifetime, seconds: int) -> None:
+    poll_seconds = min(seconds, max(5, seconds // 3))
+    while not lifetime.stop.wait(poll_seconds):
+        _expire_idle_name_cache(seconds)
 
 
 def _prewarm(db_path: Path, config: IndexConfig) -> None:
