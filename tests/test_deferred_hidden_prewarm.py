@@ -36,6 +36,7 @@ def test_hidden_request_requires_actual_parent_and_window(tmp_path, monkeypatch)
 
 
 def test_tiny_rankers_eligible_but_invalid_large_name_sidecar_is_not(tmp_path, monkeypatch):
+    nameindex.NAME_CACHE.clear()
     e = HashingEmbedder()
     db = tmp_path/"index.db"
     try:
