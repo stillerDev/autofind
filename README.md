@@ -808,6 +808,7 @@ Environment variables:
 | `AUTOFIND_SIDECAR_MAX_AGE` | seconds before old migration copies and superseded vector packs count as stale (default 259200) |
 | `AUTOFIND_VERBOSE` | log every request to the console |
 | `AUTOFIND_HIDDEN=1` | native shell: start in the tray with no window (the launcher sets it from `--hidden`) |
+| `AUTOFIND_LAZY_WEBVIEW=1` | Windows native shell: defer WebView2 until the first open when launched hidden; the backend/tray stay alive, and the opened document stays resident to preserve state ([measurements](docs/decisions/lazy-hidden-webview.md)) |
 | `AUTOFIND_WINDOWED=1` | native shell: framed, resizable window with the saved geometry |
 | `AUTOFIND_NO_TRAY=1` | native shell: no tray icon, and closing the window exits |
 | `AUTOFIND_NO_HOTKEY=1` | native shell: do not register the show/hide chord |

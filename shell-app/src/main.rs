@@ -1360,6 +1360,53 @@ fn parse_hotkey(value: &str) -> Option<HotKey> {
     key.map(|code| HotKey::new(Some(mods), code))
 }
 
+/// Build the main document on the UI thread, either as the startup splash or
+/// directly from the ready backend. A hidden lazy-start shell owns no WebView.
+fn build_main_webview(
+    window: &tao::window::Window,
+    proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
+    port: u16,
+    url: &str,
+    splash: bool,
+) -> Option<wry::WebView> {
+    let ipc_proxy = proxy.clone();
+    let allowed_origin = format!("http://127.0.0.1:{port}/");
+    let mut builder = WebViewBuilder::new()
+        .with_url(if splash { "about:blank" } else { url })
+        // Never allow an indexed document to navigate the trusted IPC bridge
+        // to an external origin.
+        .with_navigation_handler(move |target: String| {
+            target == "about:blank" || target.starts_with(&allowed_origin)
+        })
+        .with_initialization_script(INIT)
+        .with_ipc_handler(move |request: wry::http::Request<String>| {
+            let event = match request.body().as_str() {
+                "hide" => UserEvent::Hide,
+                "quit" => UserEvent::Quit,
+                "window-mode" => UserEvent::CloseMode(true),
+                "launcher-mode" => UserEvent::CloseMode(false),
+                "drag" => UserEvent::Drag,
+                "always-on-top" => UserEvent::AlwaysOnTop,
+                "page-ready" => UserEvent::Ready,
+                _ => return,
+            };
+            let _ = ipc_proxy.send_event(event);
+        });
+    if splash {
+        builder = builder.with_initialization_script(SPLASH_JS);
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "ios", target_os = "android"))]
+    {
+        builder.build(window).ok()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios", target_os = "android")))]
+    {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        window.default_vbox().and_then(|vbox| builder.build_gtk(vbox).ok())
+    }
+}
+
 fn main() -> wry::Result<()> {
     let debug = env::var_os("AUTOFIND_SHELL_DEBUG").is_some();
     if debug {
@@ -1401,6 +1448,9 @@ fn main() -> wry::Result<()> {
     }
     let (sx, sy, sw, sh) = initial_rect;
     let start_hidden = env_flag("AUTOFIND_HIDDEN");
+    // Opt-in Windows idle profile: the native tray and backend are useful
+    // before the rich window is requested. Never delay a visible launch.
+    let lazy_hidden = cfg!(target_os = "windows") && env_flag("AUTOFIND_LAZY_WEBVIEW");
     let windowed = env_flag("AUTOFIND_WINDOWED");
     let window = WindowBuilder::new()
         .with_title("AutoFind")
@@ -1633,6 +1683,7 @@ fn main() -> wry::Result<()> {
     let child_for_loop = backend_child.clone();
 
     let mut _webview: Option<wry::WebView> = None;
+    let mut backend_ready = false;
     let _hotkeys_manager = hotkeys_manager; // registered hotkeys live for the process
     let mut palette_mode = false;
     let mut quit_on_close = false;
@@ -1655,41 +1706,10 @@ fn main() -> wry::Result<()> {
         match event {
             Event::NewEvents(StartCause::Init) => {
                 mark("init-enter", t0);
-                // Build the WebView before the backend exists. WebView2 takes
-                // ~100-200 ms to create on this machine; doing it while Python
-                // imports removes that from the time-to-first-paint. The page
-                // is about:blank with a local splash, so no server is needed.
-                if _webview.is_none() {
-                    let splash_origin = format!("http://127.0.0.1:{port}/");
-                    let splash_proxy = proxy.clone();
-                    let splash = WebViewBuilder::new()
-                        .with_url("about:blank")
-                        .with_navigation_handler(move |target: String| {
-                            target == "about:blank" || target.starts_with(&splash_origin)
-                        })
-                        .with_ipc_handler(move |request: wry::http::Request<String>| {
-                            match request.body().as_str() {
-                                "hide" => { let _ = splash_proxy.send_event(UserEvent::Hide); }
-                                "quit" => { let _ = splash_proxy.send_event(UserEvent::Quit); }
-                                "window-mode" => { let _ = splash_proxy.send_event(UserEvent::CloseMode(true)); }
-                                "launcher-mode" => { let _ = splash_proxy.send_event(UserEvent::CloseMode(false)); }
-                                "drag" => { let _ = splash_proxy.send_event(UserEvent::Drag); }
-                                "page-ready" => { let _ = splash_proxy.send_event(UserEvent::Ready); }
-                                _ => {}
-                            }
-                        })
-                        .with_initialization_script(INIT)
-                        .with_initialization_script(SPLASH_JS);
-                    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "ios", target_os = "android"))]
-                    {
-                        _webview = splash.build(&window).ok();
-                    }
-                    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios", target_os = "android")))]
-                    {
-                        use tao::platform::unix::WindowExtUnix;
-                        use wry::WebViewBuilderExtUnix;
-                        _webview = window.default_vbox().and_then(|vbox| splash.build_gtk(vbox).ok());
-                    }
+                // Keep the eager splash for visible launches. An opted-in
+                // hidden native shell does not pay any WebView2 process cost.
+                if _webview.is_none() && (!lazy_hidden || window.is_visible()) {
+                    _webview = build_main_webview(&window, &proxy, port, &url, true);
                     mark("splash", t0);
                 }
             }
@@ -1697,59 +1717,16 @@ fn main() -> wry::Result<()> {
                 mark("page-ready", t0);
             }
             Event::UserEvent(UserEvent::BackendUp) => {
+                backend_ready = true;
                 if debug {
                     eprintln!("[shell] backend-up {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
                 }
                 if let Some(web) = _webview.as_ref() {
-                    // The splash WebView was built on the first loop tick,
-                    // overlapping the interpreter start. Only the navigation
-                    // is left now instead of a whole WebView2 controller.
+                    // The splash was already created while Python imported.
                     let _ = web.load_url(&url);
                     mark("navigate", t0);
-                    return;
-                }
-                let ipc_proxy = proxy.clone();
-                let allowed_origin = format!("http://127.0.0.1:{port}/");
-                let builder = WebViewBuilder::new()
-                    .with_url(&url)
-                    // The webview must not navigate away from our own server:
-                    // a link in an indexed document could otherwise turn the
-                    // trusted IPC bridge into a page of the attacker's choice.
-                    .with_navigation_handler(move |target: String| {
-                        target == "about:blank" || target.starts_with(&allowed_origin)
-                    })
-                    .with_initialization_script(INIT)
-                    .with_ipc_handler(move |request: wry::http::Request<String>| {
-                        match request.body().as_str() {
-                            "hide" => {
-                                let _ = ipc_proxy.send_event(UserEvent::Hide);
-                            }
-                            "quit" => {
-                                let _ = ipc_proxy.send_event(UserEvent::Quit);
-                            }
-                            "window-mode" => { let _ = ipc_proxy.send_event(UserEvent::CloseMode(true)); }
-                            "launcher-mode" => { let _ = ipc_proxy.send_event(UserEvent::CloseMode(false)); }
-                            "drag" => {
-                                let _ = ipc_proxy.send_event(UserEvent::Drag);
-                            }
-                            "always-on-top" => {
-                                let _ = ipc_proxy.send_event(UserEvent::AlwaysOnTop);
-                            }
-                            "page-ready" => {
-                                let _ = ipc_proxy.send_event(UserEvent::Ready);
-                            }
-                            _ => {}
-                        }
-                    });
-                #[cfg(any(target_os = "windows", target_os = "macos", target_os = "ios", target_os = "android"))]
-                {
-                    _webview = builder.build(&window).ok();
-                }
-                #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios", target_os = "android")))]
-                {
-                    use tao::platform::unix::WindowExtUnix;
-                    use wry::WebViewBuilderExtUnix;
-                    _webview = window.default_vbox().and_then(|vbox| builder.build_gtk(vbox).ok());
+                } else if !lazy_hidden || window.is_visible() {
+                    _webview = build_main_webview(&window, &proxy, port, &url, false);
                 }
             }
             Event::UserEvent(UserEvent::Drag) => {
@@ -1779,6 +1756,10 @@ fn main() -> wry::Result<()> {
                         animation = collapse_animation(hwnd, rect, &mut saved_rect, palette_mode, &proxy);
                     } else {
                         palette_mode = false;
+                        if lazy_hidden && _webview.is_none() {
+                            _webview = build_main_webview(&window, &proxy, port, &url, !backend_ready);
+                            mark("lazy-webview", t0);
+                        }
                         let rect = tray.as_ref().and_then(|t| t.rect());
                         animation = Some(restore_animation(hwnd, saved_rect, rect, &proxy));
                         window.set_visible(true);
@@ -1813,6 +1794,10 @@ fn main() -> wry::Result<()> {
                                 AnimKind::Restore, from, target, target, false, &proxy,
                             ));
                         } else {
+                            if lazy_hidden && _webview.is_none() {
+                                _webview = build_main_webview(&window, &proxy, port, &url, !backend_ready);
+                                mark("lazy-webview", t0);
+                            }
                             let rect = tray.as_ref().and_then(|t| t.rect());
                             animation = Some(restore_animation(hwnd, target, rect, &proxy));
                             window.set_visible(true);
@@ -1959,6 +1944,10 @@ fn main() -> wry::Result<()> {
                 {
                     if let Some((popup, _)) = notify.as_ref() {
                         native::hide_popup(popup.hwnd() as native::Hwnd);
+                    }
+                    if lazy_hidden && _webview.is_none() {
+                        _webview = build_main_webview(&window, &proxy, port, &url, !backend_ready);
+                        mark("lazy-webview", t0);
                     }
                     match plan_show(animation, window.is_visible(), palette_mode, saved_rect) {
                         ShowAction::Wait => {}
