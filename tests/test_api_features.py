@@ -420,6 +420,57 @@ class HttpFeatureTests(unittest.TestCase):
                 self.assertEqual(body, {"error": message})
                 start.assert_not_called()
 
+    def test_onboarding_handles_missing_default_folders(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            existing = home / "Downloads"
+            existing.mkdir()
+            with patch.object(api, "_known_folder_path", return_value=None), \
+                 patch.object(api.Path, "home", return_value=home), \
+                 patch.object(api.autostart, "status", return_value=False):
+                status, body = self._request("GET", "/api/onboarding")
+            self.assertEqual(status, 200)
+            self.assertEqual(body["roots"], [str(existing.resolve())])
+            existing.rmdir()
+            with patch.object(api, "_known_folder_path", return_value=None), \
+                 patch.object(api.Path, "home", return_value=home), \
+                 patch.object(api.autostart, "status", return_value=False):
+                status, body = self._request("GET", "/api/onboarding")
+            self.assertEqual(status, 200)
+            self.assertEqual(body["roots"], [])
+
+    def test_index_rejects_malformed_roots_and_prune_before_job_start(self):
+        root = str(Path(self.tmp.name).resolve())
+        for payload in (
+            {"roots": root}, {"roots": {root: True}}, {"roots": [False]}, {"roots": None},
+            {"roots": [" "]}, {"roots": [root, 123]},
+            {"roots": [root], "prune": "false"},
+        ):
+            with self.subTest(payload=payload), patch.object(api.STATE.job, "start", return_value=True) as start:
+                status, body = self._request("POST", "/api/index", payload)
+                self.assertEqual(status, 400, body)
+                start.assert_not_called()
+
+    def test_reindex_folder_rejects_string_prune_before_job_start(self):
+        root = str(Path(self.tmp.name).resolve())
+        with patch.object(api.STATE.job, "start", return_value=True) as start:
+            status, body = self._request("POST", "/api/reindex/folder", {
+                "folders": [root], "prune": "false",
+            })
+            self.assertEqual(status, 400, body)
+            start.assert_not_called()
+
+    def test_watch_rejects_malformed_roots_without_starting_or_defaulting(self):
+        root = str(Path(self.tmp.name).resolve())
+        for raw in (root, {root: True}, False, None, [root, 17], [""]):
+            with self.subTest(raw=raw), \
+                 patch.object(api, "_default_roots", return_value=[root]) as defaults, \
+                 patch("core.watch.Watcher.start") as start:
+                status, body = self._request("POST", "/api/watch", {"enabled": True, "roots": raw})
+                self.assertEqual(status, 400, body)
+                defaults.assert_not_called()
+                start.assert_not_called()
+
     def test_watch_route_keeps_empty_root_and_disable_responses(self):
         with patch.object(api, "_default_roots", return_value=[]):
             status, body = self._request("POST", "/api/watch", {"enabled": True, "roots": []})

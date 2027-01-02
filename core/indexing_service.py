@@ -10,8 +10,20 @@ from .config import MAX_FILE_BYTES, IndexConfig, rules_for_roots
 from .scanner import dedupe_roots
 
 
+def _valid_roots(value: object) -> bool:
+    # A JSON string is iterable (by character), and a mapping is iterable
+    # (by key). Neither is a list of folders the caller actually selected.
+    return isinstance(value, list) and all(isinstance(item, str) and item.strip() for item in value)
+
+
 def start_index(payload: dict, config: IndexConfig, db_path: Path, job) -> dict:
-    roots = dedupe_roots(payload.get("roots") or [])
+    raw = payload.get("roots", [])
+    if not _valid_roots(raw):
+        return {"started": False, "roots": [], "error": "roots must be a list of non-empty strings", "status": 400}
+    prune = payload.get("prune", False)
+    if type(prune) is not bool:
+        return {"started": False, "roots": [], "error": "prune must be a boolean", "status": 400}
+    roots = dedupe_roots(raw or [])
     if not roots:
         return {"started": False, "roots": [], "error": "roots required", "status": 400}
 
@@ -34,13 +46,17 @@ def start_index(payload: dict, config: IndexConfig, db_path: Path, job) -> dict:
         config, excluded_dirs=config.excluded_dirs | frozenset(extra_dirs)
     ) if extra_dirs else config
 
-    started = job.start(roots, job_config, db_path, bool(payload.get("prune")))
+    started = job.start(roots, job_config, db_path, prune)
     return {"started": started, "roots": roots}
 
 
 def start_folder_reindex(payload: dict, config: IndexConfig, db_path: Path, job) -> dict:
     if job.running:
         return {"error": "indexing is running; try again when it finishes", "status": 409}
+
+    prune = payload.get("prune", False)
+    if type(prune) is not bool:
+        return {"error": "prune must be a boolean", "status": 400}
 
     raw = payload.get("folders")
     if raw is None:
@@ -59,7 +75,7 @@ def start_folder_reindex(payload: dict, config: IndexConfig, db_path: Path, job)
         roots.append(str(folder))
 
     roots = dedupe_roots(roots)
-    started = job.start(roots, config, db_path, bool(payload.get("prune")))
+    started = job.start(roots, config, db_path, prune)
     return {"started": started, "roots": roots, "status": 202 if started else 409}
 
 
@@ -76,7 +92,10 @@ def configure_watcher(payload: dict, config: IndexConfig, db_path: Path, state, 
                 state.watcher = None
         return {"running": False, "roots": []}, None
 
-    roots = [str(root) for root in (payload.get("roots") or []) if str(root).strip()]
+    raw = payload.get("roots", [])
+    if not _valid_roots(raw):
+        return None, "roots must be a list of non-empty strings"
+    roots = raw or []
     if not roots:
         roots = default_roots()
     if not roots:

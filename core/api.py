@@ -3244,7 +3244,7 @@ def _default_roots() -> list[str]:
                     found[key] = candidate
                     break
     pictures = found.get("Pictures", home / "Pictures")
-    candidates = [found[key] for key in ("Documents", "Downloads", "Desktop")]
+    candidates = [found[key] for key in ("Documents", "Downloads", "Desktop") if key in found]
     candidates += [pictures / "Screenshots", pictures / "Скриншоты", pictures]
     # Screenshots already sits inside Pictures: listing both made the panel's
     # folder list show the same tree twice and walk every screenshot twice.
