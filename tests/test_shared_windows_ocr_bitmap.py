@@ -59,9 +59,10 @@ def test_no_bitmap_or_single_engine_keeps_legacy_route(monkeypatch, bitmap_faile
     configure(monkeypatch, engines)
     failure = RuntimeError("unsupported projection") if bitmap_failed else None
     with (patch.object(ocr, "_direct_ocr_bitmap", return_value=None, side_effect=failure) as direct,
-          patch.object(ocr, "_run", return_value=OcrResult("", "windows-ocr")) as old):
+          patch.object(ocr, "_prepare", wraps=ocr._prepare) as prep,
+          patch.object(WindowsOcr, "recognize", return_value=OcrResult("", "windows-ocr")) as old):
         ocr.ocr_page(Image.new("RGB", (900, 600)), cjk=False)
-    assert direct.call_count == 1 and old.call_count == 2
+    assert direct.call_count == 1 and old.call_count == 2 and prep.call_count == 2
     configure(monkeypatch, engines[:1])
     with (patch.object(ocr, "_direct_ocr_bitmap", side_effect=AssertionError("unnecessary prepare")),
           patch.object(ocr, "_run", return_value=OcrResult("", "windows-ocr")) as old):

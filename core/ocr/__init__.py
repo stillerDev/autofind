@@ -267,11 +267,13 @@ def _first_pass(image, languages_hint: str, preferred: str | None, invert_dark: 
                         bitmap = _direct_ocr_bitmap(prepared)
                     except Exception:
                         bitmap = None
-                    finally:
-                        del prepared
-                    # No valid direct representation: leave the old per-engine
-                    # PNG/decode fallback intact for the rest of this page.
+                    # No valid direct representation: reuse the already prepared
+                    # PIL image for this recognizer and keep the old route for
+                    # every later engine. Do not copy a metadata-bearing page twice.
                     share = bitmap is not None
+                    if bitmap is None:
+                        result = _recognize_prepared(engine, prepared)
+                    del prepared
                 if bitmap is not None:
                     try:
                         result = engine._recognize_shared_bitmap(bitmap)
@@ -282,8 +284,6 @@ def _first_pass(image, languages_hint: str, preferred: str | None, invert_dark: 
                         bitmap = None
                         share = False
                         result = None
-                else:
-                    result = _run(engine, image, invert_dark)
             else:
                 if bitmap is not None:
                     _close_shared_bitmap(bitmap)
@@ -332,7 +332,10 @@ def _prepare(engine: OcrEngine, image, invert_dark: bool):
 def _run(engine: OcrEngine | None, image, invert_dark: bool) -> OcrResult | None:
     if engine is None:
         return None
-    prepared = _prepare(engine, image, invert_dark)
+    return _recognize_prepared(engine, _prepare(engine, image, invert_dark))
+
+
+def _recognize_prepared(engine: OcrEngine, prepared) -> OcrResult | None:
     try:
         return engine.recognize(prepared)
     except Exception:
