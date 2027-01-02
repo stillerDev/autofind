@@ -128,9 +128,11 @@ settings directly.
 
 Both Turbo scripts use port 18981, a separate `.qa-user-home` profile and no tray or global hotkey. Close one before opening the other. They do not reuse the normal index; compare quality, latency, memory and writes on the same corpus before choosing Max.
 
-The W112 RAM launcher uses port 18982 and a separate `.qa-rnd-user-home` profile. The CJK batch option is off in other launchers. In a Windows CPU run on a mixed 4400×3400 screenshot, peak working set fell from 1710.2 to 578.6 MiB (−66%); persisted OCR text, thumbnail, hashes, chunk spans and vectors matched. This is a workload-specific result, not a general process-memory cap or a guarantee for other model/runtime builds. The same W112 verification run passed 2,460 Python tests, 312 JavaScript tests, 1,445 RAM-profile tests and 39 native checks.
+The RAM launcher uses port 18982 and a separate `.qa-rnd-user-home` profile. The CJK batch option is off in other launchers. In a Windows CPU run on a mixed 4400×3400 screenshot, peak working set fell from 1710.2 to 578.6 MiB (−66%); persisted OCR text, thumbnail, hashes, chunk spans and vectors matched. This is a workload-specific result, not a general process-memory cap or a guarantee for other model/runtime builds. The historical W112 verification run passed 2,460 Python tests, 312 JavaScript tests, 1,445 RAM-profile tests and 39 native checks.
 
 ### W128 research update
+
+Verification: 2,791 Python tests passed (3 skipped), 317 JavaScript tests passed, 81 focused regressions passed, and 16 SQLite 3.55.0 focused tests passed. Ruff and mypy are clean.
 
 - On a synthetic 20,480-file flat directory, the Rust scanner's native enumeration improved from 22.36 to 7.79 ms; the complete scan improved 15.3%, first indexing 7.3%, and repeat indexing 9.0%. The ordered metadata, persisted index and checked search payloads matched.
 - Exact ASCII fuzzy search on 100,000 mapped names improved from 17.15 to 6.06 ms over HTTP on a dense query; traced temporary scorer allocations fell from 7.06 MB to 4.65 KB. Requires `AUTOFIND_NATIVE_FUZZY=1` and `AUTOFIND_FUSED_FUZZY_MASK=1`; enabled in explicit R&D launchers, with canonical fallback.

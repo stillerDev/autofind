@@ -425,7 +425,7 @@ cd shell-app && cargo check --locked
 - **W112:** отдельный opt-in RAM-профиль с bounded CJK OCR batching; точный паритет зафиксирован для проверенного CPU-пака и конкретного смешанного скриншота, более широкие исследования продолжаются.
 
 
-## Local R&D W123 (2027-01-02; not published to main)
+## Local R&D W123 (2027-01-02; initially developed in local R&D branches)
 
 - Native filename masks: 28.17 to 7.02 ms for `photo_*.png` (24,576 synthetic rows, 96 exact HTTP comparisons); narrow/unsupported and sealed cases retain existing search. Opt-in listing profiles. [ADR](docs/decisions/native-tab-masks.md)
 - First-index privacy scanning: 626.8 to 587.7 ms on 4,096 generated files; 592.5 to 538.7 ms with 96 exclusions, exact index/search parity. Directory-resolved rules are reused per sibling listing. [ADR](docs/decisions/sibling-privacy-scan.md)
@@ -433,7 +433,7 @@ cd shell-app && cargo check --locked
 - Validation: 2,611 Python tests passed/3 skipped; 317 JS tests passed; Ruff, mypy and independent Rust DLL rebuild passed.
 
 
-## Local R&D W124 (2027-01-02; not published to main)
+## Local R&D W124 (2027-01-02; initially developed in local R&D branches)
 
 - Exact Rust BM25 scoring: 120k postings 2.304 to 0.471 ms, traced scratch allocations 2.95 MB to 1.1 KB; 80 exact HTTP payloads on synthetic 24k rows (typical broad text examples 14–26% faster, other queries flat). Enabled in R&D launchers, guarded fallback. [ADR](docs/decisions/native-bm25-score.md)
 - Metadata-only indexing opt-in: bounded proof of an exhausted queue, 4096 generated media files 685.8 to 376.8 ms and peak indexing tree 162.2 to 59.2 MiB. Mixed queues keep old worker policy; the baseline has tie variance on independently built indexes. [ADR](docs/decisions/local-name-only-batches.md)
@@ -442,7 +442,7 @@ cd shell-app && cargo check --locked
 - Full suite 2635 Python passed/3 skipped, 317 JS, 11 native shell tests, Ruff/mypy clean, independent native BM25 rebuild byte-identical.
 
 
-## Local R&D W125 (2027-01-02; not published to main)
+## Local R&D W125 (2027-01-02; initially developed in local R&D branches)
 
 - Two independent exact Rust kernels for Indra. Thumbnail deskew isolated full OCR 8.230→2.130 s; adaptive line reduction 7.119→2.433 ms and 48% lower traced scratch. No model or ranking change. [Deskew](native/indra_deskew/README.md), [line decoder](docs/decisions/native-indra-lines.md).
 - Verified lazy recognizers: one synthetic Latin/Cyrillic image indexed 1.802→1.510 s, peak WS 157.09→123.65 MiB, peak USS 121.02→87.65 MiB. Full multilingual workload flat; manual RAM profile. [ADR](docs/decisions/indra-lazy-recognizers.md)
@@ -452,13 +452,13 @@ cd shell-app && cargo check --locked
 - Validation: 2676 Python tests passed/3 skipped; 317 JS; Ruff/mypy; 81 combined opt-in tests; independent SHA-identical builds of both DLLs.
 
 
-## Local R&D W126 (2027-01-02; not published to main)
+## Local R&D W126 (2027-01-02; initially developed in local R&D branches)
 
 - Independent dependency-free Rust Win32 directory reader (ordinary wide local directories only, compact metadata, all-or-none fallback, no MFT or admin requirement). Threshold 512 retains normal small-folder path. Synthetic flat 8192-files ABBA: scan 54.18→55.45 ms (no speedup); Python allocation peak 8.86→1.95 MiB; first IndexJob tree WS 69.76→61.69 MiB, USS 48.88→40.64 MiB. First wall 892.17→789.95 ms, not attributable solely to scanner; nested 32×256 neutral. Exact ordered manifest, persisted rows/search payloads and no-op skip. Enabled in local RAM profile only. [ADR](docs/decisions/native-directory-scanner.md)
 - Validation: 2684 Python passed/3 skipped; 317 JS; Ruff/mypy; 44 combined RAM tests; independent DLL build matched.
 
 
-## Local R&D W127 (2027-01-02; not published to main)
+## Local R&D W127 (2027-01-02; initially developed in local R&D branches)
 
 - Exact narrow scoped BM25: 120k synthetic rows, actual HTTP 9.494→6.506ms and 12.110→7.702ms for verified narrow cases; scoped scratch 1.11MB→16–48KB, 208 exact warm +32 cold FTS comparisons. [ADR](docs/decisions/native-bm25-scope.md).
 - Host/runtime-qualified mapped ORT weights: two isolated OCR workers loaded WS 225.92→172.60 MiB, USS161.29→105.54; peak USS232.10→181.24. 72 exact OCR/graph comparisons; retained converted artifact verified, actual indexing parity including lazy mode. No original model or visible-app RAM claim. [ADR](docs/decisions/indra-ort-mmap.md).
@@ -476,3 +476,5 @@ cd shell-app && cargo check --locked
 - Explicit hidden startup: whole-tree working set 91.65 to 78.18 MiB, first MCP 53.24 to 149.48 ms, repetition ~40 ms. Real shell, exact HTTP/MCP/GUI payloads, including indexed generation change. Open GUI still ~450 MiB. [ADR](docs/decisions/defer-hidden-prewarm.md).
 - Atomic vault mode/content/FTS commit on stock SQLite and optional SQLite 3.55.0, rollback tests, pending postings and postcommit cleanup status; reject restore path mismatch before mutation.
 - Research rejected: ephemeral file-vector mmap reduced warm private bytes by 5.62 MB but left physical working set flat; cold/steady HTTP latency +42.5%/+37%, additional 5.6 MB writes per generation. No production integration. [Further research](docs/decisions/rd-exploration-2027-01-02-wave128.md).
+
+- Final integrated verification: 2,791 Python passed / 3 skipped; 317 JS passed; Ruff/mypy clean; 81 focused tests and 16 focused SQLite 3.55.0 tests passed after standalone-handler and test-cache isolation corrections.
