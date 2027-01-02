@@ -116,8 +116,10 @@ def test_response_token_does_not_wait_behind_ranker_write():
     assert store.bm25_response_token() is not None
 
 
-def test_legacy_warm_bm25_rejects_replaced_content_at_same_file_stamp(tmp_path,monkeypatch):
+@pytest.mark.parametrize("flush_rollback", [False, True])
+def test_legacy_warm_bm25_rejects_replaced_content_at_same_file_stamp(tmp_path,monkeypatch,flush_rollback):
     monkeypatch.setenv("AUTOFIND_GENERATION_CLOCK","0")
+    monkeypatch.setenv("AUTOFIND_BATCH_CONTENT_REVISION", "1" if flush_rollback else "0")
     monkeypatch.setattr(store,"INRAM_BM25_MIN_CHUNKS",1)
     monkeypatch.setattr(store.Store,"_stamps",lambda self:(1,1))
     e=HashingEmbedder()
@@ -140,6 +142,13 @@ def test_legacy_warm_bm25_rejects_replaced_content_at_same_file_stamp(tmp_path,m
                 old=await_index(reader)
                 assert old.search("olderword",3)
                 writer.replace_chunks(fid,"newerword")
+                if flush_rollback:
+                    with pytest.raises(RuntimeError, match="abort"):
+                        with writer.file_savepoint():
+                            # Read flushes the pending revision, then rollback
+                            # removes the SQL write but not the surviving file.
+                            writer.get_meta("bm25_content_revision")
+                            raise RuntimeError("abort")
                 writer.commit()
                 reader._ram_bm25=False
                 # A CLI-style reader must not return the old, cached ranker.

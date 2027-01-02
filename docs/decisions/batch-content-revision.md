@@ -27,6 +27,11 @@ dirty flag, so a rolled-back transaction leaves the marker unchanged. A
 savepoint rollback inside a committed transaction may advance the marker
 without a surviving chunk change; the marker is only a change token, so an
 extra advance invalidates caches but cannot make stale data look current.
+If a read flushes an earlier file's pending revision inside a later rejected
+savepoint, both per-file and batched rollback retain that earlier obligation;
+otherwise the rolled-back SQL marker could leave a committed content change
+with the old cache key. A failed marker UPSERT also leaves the obligation set
+until a retry succeeds or the transaction is rolled back.
 `_refresh_empty_name_only` keeps its immediate write, and the default
 (flag-off) path is unchanged.
 

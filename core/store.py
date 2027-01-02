@@ -1613,6 +1613,7 @@ class Store:
         # buffer and trim rows from the failed file. No per-file list copy.
         pending = self._pending_fts_rows
         pending_count = len(pending)
+        revision_dirty = self._content_revision_dirty
         self.conn.execute("SAVEPOINT autofind_file_write")
         try:
             yield
@@ -1628,6 +1629,10 @@ class Store:
                 raise FileWriteTransactionLost("SQLite lost the indexing batch") from rollback_error
             del pending[pending_count:]
             self._pending_fts_rows = pending
+            # A Store read can flush an earlier file's pending revision inside
+            # this savepoint. SQLite rolled that write back; keep the obligation
+            # to publish the surviving transaction's revision on commit.
+            self._content_revision_dirty |= revision_dirty
             self._invalidate_vectors()
             raise
 
@@ -3231,9 +3236,9 @@ class Store:
     def _flush_content_revision(self) -> None:
         if not self._content_revision_dirty:
             return
-        self._content_revision_dirty = False
         if self.conn.in_transaction:
             self._write_content_revision()
+        self._content_revision_dirty = False
 
     def _content_revision(self) -> str | None:
         self._flush_content_revision()

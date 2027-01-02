@@ -457,6 +457,7 @@ def _run_extraction_stream(
             return
         pending = store._pending_fts_rows
         pending_count = len(pending)
+        revision_dirty = store._content_revision_dirty
         new_flags = [(entry.path, store.is_new(entry.path)) for entry, _ in items]
         counters = {name: getattr(stats, name) for name in stat_counters}
         errors_len = len(stats.errors)
@@ -488,6 +489,9 @@ def _run_extraction_stream(
                 raise FileWriteTransactionLost("SQLite lost the indexing batch") from rollback_error
             del pending[pending_count:]
             store._pending_fts_rows = pending
+            # Mirror Store.file_savepoint: a revision flush inside the rejected
+            # batch must not consume the earlier transaction's dirty marker.
+            store._content_revision_dirty |= revision_dirty
             store._invalidate_vectors()
             for name, value in counters.items():
                 setattr(stats, name, value)

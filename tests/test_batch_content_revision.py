@@ -161,3 +161,51 @@ def test_batched_revision_index_matches_per_change_index(tmp_path, monkeypatch):
     assert results["on"][3] < results["off"][3]
     assert results["on"][3] == 1
     assert results["on"][4] and results["off"][4]
+
+
+@pytest.mark.parametrize("batched", ["0", "1"])
+def test_savepoint_rollback_cannot_lose_pending_revision_from_earlier_file(tmp_path, monkeypatch, batched):
+    monkeypatch.setenv("AUTOFIND_BATCH_CONTENT_REVISION", batched)
+    with Store(tmp_path / "index.db") as writer:
+        fid = writer.upsert_file(str(tmp_path / "a.txt"), 10, 1, b"a", "text")
+        writer.replace_chunks(fid, "original body")
+        writer.commit()
+        with Store(writer.path, readonly=True) as reader:
+            before = reader._chunks_fingerprint()
+            with writer.file_savepoint():
+                writer.replace_chunks(fid, "surviving body")
+            with pytest.raises(RuntimeError, match="abort"):
+                with writer.file_savepoint():
+                    # A Store read flushes the revision inside this savepoint.
+                    assert int(writer.get_meta("bm25_content_revision")) > before[3]
+                    raise RuntimeError("abort")
+            assert reader._chunks_fingerprint() == before
+            writer.commit()
+            after = reader._chunks_fingerprint()
+            assert reader.file_text(fid) == "surviving body"
+            assert before[:3] == after[:3]
+            assert after[3] > before[3]
+
+
+def test_failed_revision_flush_can_be_retried(tmp_path, monkeypatch):
+    import sqlite3
+
+    monkeypatch.setenv("AUTOFIND_BATCH_CONTENT_REVISION", "1")
+    with Store(tmp_path / "index.db") as writer:
+        fid = writer.upsert_file(str(tmp_path / "a.txt"), 10, 1, b"a", "text")
+        writer.replace_chunks(fid, "original body")
+        writer.commit()
+        before = int(writer.get_meta("bm25_content_revision"))
+        writer.conn.execute(
+            "CREATE TRIGGER reject_revision BEFORE INSERT ON meta "
+            "WHEN NEW.key='bm25_content_revision' BEGIN SELECT RAISE(ABORT, 'revision unavailable'); END"
+        )
+        writer.replace_chunks(fid, "surviving body")
+        with pytest.raises(sqlite3.IntegrityError, match="revision unavailable"):
+            writer.get_meta("bm25_content_revision")
+        assert writer.conn.in_transaction
+        writer.conn.execute("DROP TRIGGER reject_revision")
+        writer.commit()
+        with Store(writer.path, readonly=True) as reader:
+            assert reader.file_text(fid) == "surviving body"
+            assert int(reader.get_meta("bm25_content_revision")) > before

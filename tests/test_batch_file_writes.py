@@ -174,3 +174,49 @@ def test_stale_reuse_hint_inside_batch_replays_without_claiming_skip(tmp_path, m
     assert batched["stats"] == baseline["stats"]
     assert batched["stats"][1] == 4 and batched["stats"][3] == 0
     assert batched["fingerprint"] == baseline["fingerprint"]
+
+
+def test_rejected_batch_restores_pending_revision_and_fts_of_earlier_batch(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("AUTOFIND_BATCH_FILE_WRITES", "1")
+    monkeypatch.setenv("AUTOFIND_BATCH_CONTENT_REVISION", "1")
+    # Keep both groups in one real writer transaction independently of machine
+    # load; checkpoint by count, not the elapsed-time fallback.
+    monkeypatch.setattr(indexer_mod, "time", SimpleNamespace(
+        perf_counter=indexer_mod.time.perf_counter, monotonic=lambda: 0.0,
+    ))
+    root = tmp_path / "tree"
+    write_tree(root, 66, "alpha")
+    config = IndexConfig(home=tmp_path / "home", ocr_enabled=False)
+    embedder = HashingEmbedder()
+    original = indexer_mod._store_prepared
+    successes = []
+    rejected = []
+
+    with Store(config.db_path, embedder.name, embedder.dim) as writer:
+        fid = writer.upsert_file(str(tmp_path / "seed.txt"), 13, 1, "seed", "text")
+        writer.replace_chunks(fid, "original body")
+        writer.commit()
+        before = int(writer.get_meta("bm25_content_revision"))
+
+        def fail_second_group(entry, prepared, store, stats, *args, atomic=True, **kwargs):
+            if len(successes) == 64:
+                if not atomic:
+                    assert int(store.get_meta("bm25_content_revision")) > before
+                    assert store.bm25("alpha", 100)  # flushes prior group's FTS
+                rejected.append(atomic)
+                raise RuntimeError("rejected synthetic group")
+            status = original(entry, prepared, store, stats, *args, atomic=atomic, **kwargs)
+            successes.append(entry.path)
+            return status
+
+        monkeypatch.setattr(indexer_mod, "_store_prepared", fail_second_group)
+        stats = run_index([root], config, writer, embedder, workers=1)
+        assert (stats.indexed, stats.failed) == (64, 2)
+        assert rejected == [False, True, True]
+        with Store(writer.path, embedder.name, embedder.dim, readonly=True) as reader:
+            assert int(reader.get_meta("bm25_content_revision")) > before
+            assert len(reader.bm25("alpha", 100)) == 64
+            assert len(reader.bm25("original", 100)) == 1
+            assert reader.conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
