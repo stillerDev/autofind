@@ -1,3 +1,5 @@
+mod masks;
+
 use std::collections::BinaryHeap;
 
 #[no_mangle]

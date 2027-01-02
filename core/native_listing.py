@@ -13,8 +13,7 @@ _DLL_DIR = Path(__file__).resolve().parent.parent / "native" / "listing"
 MIN_ROWS = 4096
 
 
-@lru_cache(maxsize=1)
-def _load_prefix():
+def _checked_library():
     if sys.platform != "win32":
         return None
     path = (_DLL_DIR / "af_listing.dll").resolve()
@@ -27,6 +26,17 @@ def _load_prefix():
         library.af_listing_abi.restype = C.c_uint32
         if library.af_listing_abi() != 1:
             return None
+        return library
+    except (OSError, ValueError, AttributeError, UnicodeError):
+        return None
+
+
+@lru_cache(maxsize=1)
+def _load_prefix():
+    library = _checked_library()
+    if library is None:
+        return None
+    try:
         prefix = library.af_listing_prefix
         prefix.argtypes = [C.c_void_p, C.c_size_t, C.c_void_p, C.c_size_t,
                            C.c_void_p, C.c_size_t, C.c_void_p, C.c_size_t, C.c_uint8]

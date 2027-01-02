@@ -787,8 +787,14 @@ def _basename_glob_mask(index, masks: Sequence[str]) -> np.ndarray:
     return found
 
 
-def _match_glob_candidates(index, matched: np.ndarray, masks: Sequence[str]) -> None:
+def _match_glob_candidates(index, matched: np.ndarray, masks: Sequence[str], *, allow_native: bool = False) -> None:
     """Filter eligible packed rows using exact fnmatchcase semantics."""
+    if allow_native:
+        from .native_tab_masks import filter_name_tab
+
+        if filter_name_tab(index, matched, masks):
+            return
+
     from fnmatch import translate
 
     positions = np.flatnonzero(matched)
@@ -1092,7 +1098,9 @@ def _listing(
         if since is not None:
             matched &= index.mtimes >= since
         if parsed.masks:
-            _match_glob_candidates(index, matched, parsed.masks)
+            _match_glob_candidates(index, matched, parsed.masks, allow_native=(
+                os.environ.get("AUTOFIND_NATIVE_TAB_MASKS") == "1" and not store.sealed
+            ))
         _filter_basename_fragments(index, matched, parsed.names, parsed.not_names)
         matched_positions = np.nonzero(matched)[0]
         if parsed.not_paths and len(matched_positions):

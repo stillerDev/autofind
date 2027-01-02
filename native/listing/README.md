@@ -1,5 +1,7 @@
 # Optional native packed listing selector (ABI 1)
 
+The same library also exports an independently gated [filename-tab matcher](../../docs/decisions/native-tab-masks.md).
+
 Default OFF. Set AUTOFIND_NATIVE_LISTING=1 to enable the exact Rust selector
 for broad filter-only best-sort pages and large size/date cutoff-tie groups.
 No migration, persistent index, cache or scoring change is introduced. It
