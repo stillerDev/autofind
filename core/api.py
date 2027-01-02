@@ -180,6 +180,8 @@ CSP = (
 # A wallpaper data URL is ~1.4x the decoded size; 32 MB still bounds a hostile
 # body while leaving the 12 MB image cap enforced by the handler itself.
 MAX_POST_BYTES = 32 * 1024 * 1024
+REJECT_DRAIN_BYTES = 8 * 1024
+REJECT_DRAIN_SECONDS = 0.1
 WAL_CHECKPOINT_INTERVAL_S = 300  # a passive checkpoint every five minutes bounds WAL growth
 KIND_MAP = {
     "docs": ("text", "code", "pdf", "docx", "pptx", "xlsx", "epub", "odt", "rtf"),
@@ -1224,15 +1226,16 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return supplied.isascii() and hmac.compare_digest(supplied, STATE.session_token)
 
-    def _api_gate(self, route: str) -> bool:
+    def _api_gate(self, route: str, *, unread_post: bool = False) -> bool:
         """One gate for every /api and /mcp request. True means "carry on"."""
+        reject = self._reject_unread_post if unread_post else self._error
         if self._cross_site():
-            self._error("cross-site request refused", 403)
+            reject("cross-site request refused", 403)
             return False
         if route in TOKEN_EXEMPT_ROUTES:
             return True
         if self._browser_request() and not self._token_ok():
-            self._error("missing or stale session token — reload the page", 403)
+            reject("missing or stale session token — reload the page", 403)
             return False
         return True
 
@@ -2858,15 +2861,49 @@ class Handler(BaseHTTPRequestHandler):
             if not self._replied:
                 self._error(f"{type(exc).__name__}: {exc}", 500)
 
+    def _reject_unread_post(self, message: str, status: int = 400) -> None:
+        """Close a denied POST without mistaking its body for another request.
+
+        Windows can reset the response if a small, separately-arriving body
+        is still unread when the socket closes. Discard only an unambiguous,
+        bounded frame, under one absolute deadline (not a timeout per byte).
+        Never parse or dispatch any of its content.
+        """
+        self.close_connection = True
+        lengths = self.headers.get_all("Content-Length") or []
+        if (self.headers.get("Transfer-Encoding") is None and len(lengths) == 1
+                and re.fullmatch(r"[0-9]{1,8}", lengths[0].strip())):
+            length = int(lengths[0])
+            if 0 < length <= REJECT_DRAIN_BYTES:
+                previous = self.connection.gettimeout()
+                deadline = time.monotonic() + REJECT_DRAIN_SECONDS
+                try:
+                    reader = cast(io.BufferedReader, self.rfile)
+                    while length:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self.connection.settimeout(remaining)
+                        block = reader.read1(length)
+                        if not block:
+                            break
+                        length -= len(block)
+                except (OSError, ValueError):
+                    pass  # a slow/disconnected peer must not delay rejection
+                finally:
+                    self.connection.settimeout(previous)
+        self._json({"error": message}, status, {"Connection": "close"})
+
     def _do_post(self) -> None:
         if not self._host_ok():
-            self._error("bad host", 403)
+            self._reject_unread_post("bad host", 403)
             return
-        parsed = urlparse(self.path)
-        if not self._api_gate(parsed.path):
-            # The body is still unread; close so keep-alive does not parse the
-            # next request out of these bytes.
-            self.close_connection = True
+        try:
+            parsed = urlparse(self.path)
+        except ValueError:
+            self._reject_unread_post("invalid request target")
+            return
+        if not self._api_gate(parsed.path, unread_post=True):
             return
         content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
         if content_type != "application/json" and not self.headers.get("Origin"):
@@ -2875,22 +2912,35 @@ class Handler(BaseHTTPRequestHandler):
             # exact host:port, so same-origin UI calls that post `{}` without a
             # Content-Type keep working while a cross-site form cannot reach
             # any write route.
-            self.close_connection = True
-            self._error("Content-Type must be application/json", 415)
+            self._reject_unread_post("Content-Type must be application/json", 415)
+            return
+        # The stdlib handler does not decode a chunked request body. Refuse
+        # transfer coding and ambiguous framing rather than parse leftovers.
+        lengths = self.headers.get_all("Content-Length") or []
+        if self.headers.get("Transfer-Encoding") is not None:
+            self._reject_unread_post("Transfer-Encoding is not supported")
+            return
+        if len(lengths) > 1:
+            self._reject_unread_post("invalid content length")
             return
         try:
-            length = int(self.headers.get("Content-Length") or 0)
+            raw_length = lengths[0].strip() if lengths else "0"
+            if not re.fullmatch(r"-?[0-9]+", raw_length):
+                raise ValueError("invalid length")
+            length = int(raw_length)
         except (TypeError, ValueError):
-            # The body is still unread; a keep-alive peer would otherwise have
-            # its next request parsed from the leftover bytes.
-            self.close_connection = True
-            self._error("invalid content length")
+            self._reject_unread_post("invalid content length")
             return
         if length < 0 or length > MAX_POST_BYTES:
-            self.close_connection = True
-            self._error("payload too large", 413)
+            self._reject_unread_post("payload too large", 413)
             return
         raw = self.rfile.read(length) if length else b"{}"
+        if length and len(raw) != length:
+            # EOF before the declared frame: even valid-looking partial JSON
+            # is not an authorized complete request.
+            self.close_connection = True
+            self._json({"error": "incomplete request body"}, 400, {"Connection": "close"})
+            return
         try:
             payload = json.loads(raw or b"{}")
         except (json.JSONDecodeError, UnicodeDecodeError):
