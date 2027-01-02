@@ -802,6 +802,7 @@ Environment variables:
 | `AUTOFIND_SHARE_WINDOWS_OCR_BITMAP=1` | opt-in reuse one verified direct Windows bitmap between language packs, without changing OCR output; [measurements](docs/decisions/shared-windows-ocr-bitmap.md) |
 | `AUTOFIND_NATIVE_INDRA_DESKEW=1` | optional fused Rust thumbnail angle scorer, exact NumPy fallback; [measurements and build recipe](native/indra_deskew/README.md) |
 | `AUTOFIND_NATIVE_INDRA_LINES=1` | optional exact Rust reduction of existing detector labels, no model change; [measurements](docs/decisions/native-indra-lines.md) |
+| `AUTOFIND_LAZY_INDRA_RECOGNIZERS=1` | opt-in lazy verified recognizer graph initialization, with eager fallback for custom or unverified packs; [measurements and limitations](docs/decisions/indra-lazy-recognizers.md) |
 | `AUTOFIND_WEBVIEW_IDLE_MEMORY=1` | manual Windows experiment: ask WebView2 for lower memory and suspend the hidden main page after collapse; restores the same page; [measured limits](docs/decisions/idle-webview-memory.md) |
 | `AUTOFIND_LOCAL_NAME_ONLY_BATCHES=1` | opt-in bounded local preparation only when the entire pending queue is proven metadata-only; mixed queues retain workers; [measurements and limitations](docs/decisions/local-name-only-batches.md) |
 | `AUTOFIND_LAZY_LISTING_PAGE=1` | opt-in hydrate only visible hits for grouped read-only metadata listings; [benchmarks and guards](docs/decisions/lazy-listing-page.md) |
