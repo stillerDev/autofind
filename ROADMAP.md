@@ -450,3 +450,9 @@ cd shell-app && cargo check --locked
 - Shared Windows OCR bitmap: sparse primary-tier work 889.59→796.40 ms, all 192 results exact. [ADR](docs/decisions/shared-windows-ocr-bitmap.md)
 - Independent technology search: eight actionable hypotheses, source links, rollback and measurements in [R&D backlog](docs/decisions/rd-exploration-2027-01-02.md). Native scanner is a separate next wave.
 - Validation: 2676 Python tests passed/3 skipped; 317 JS; Ruff/mypy; 81 combined opt-in tests; independent SHA-identical builds of both DLLs.
+
+
+## Local R&D W126 (2027-01-02; not published to main)
+
+- Independent dependency-free Rust Win32 directory reader (ordinary wide local directories only, compact metadata, all-or-none fallback, no MFT or admin requirement). Threshold 512 retains normal small-folder path. Synthetic flat 8192-files ABBA: scan 54.18→55.45 ms (no speedup); Python allocation peak 8.86→1.95 MiB; first IndexJob tree WS 69.76→61.69 MiB, USS 48.88→40.64 MiB. First wall 892.17→789.95 ms, not attributable solely to scanner; nested 32×256 neutral. Exact ordered manifest, persisted rows/search payloads and no-op skip. Enabled in local RAM profile only. [ADR](docs/decisions/native-directory-scanner.md)
+- Validation: 2684 Python passed/3 skipped; 317 JS; Ruff/mypy; 44 combined RAM tests; independent DLL build matched.
