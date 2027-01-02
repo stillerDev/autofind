@@ -2,6 +2,14 @@
 setlocal
 cd /d "%~dp0"
 set "AUTOFIND_HOME=%~dp0.qa-rnd-user-home"
+if /i not "%~1"=="continue-w121" goto ram_profile
+for %%I in ("%~dp0..\AutoFind-RND-Verified-W121\.qa-rnd-user-home") do set "AUTOFIND_HOME=%%~fI"
+if not exist "%AUTOFIND_HOME%\index.db" (
+  echo Existing W121 profile was not found. Use AutoFind-RND-RAM.cmd for a new index.
+  pause
+  exit /b 1
+)
+:ram_profile
 set "AUTOFIND_NATIVE_FUZZY=1"
 set "AUTOFIND_NATIVE_BM25_SCORE=1"
 set "AUTOFIND_LOCAL_NAME_ONLY_BATCHES=1"

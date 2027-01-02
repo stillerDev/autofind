@@ -440,3 +440,13 @@ cd shell-app && cargo check --locked
 - Optional hidden WebView2 memory policy: 449.61 to 398.01 MiB summed WS and 132.71 to 121.83 MiB USS with quiet notifications; same page/document restored. Visible memory is unchanged and 50–100 MiB whole-app target is still open. [ADR](docs/decisions/idle-webview-memory.md)
 - Startup doctor streaming: identical integrity report; 127.07 to 85.22 ms, process peak WS 62.85 to 51.22 MiB in isolated test. Startup diagnostics own the index-access reservation; watcher stop cannot apply a partial snapshot; speculative queries yield to indexing. [ADR](docs/decisions/doctor-streamed-sample.md)
 - Full suite 2635 Python passed/3 skipped, 317 JS, 11 native shell tests, Ruff/mypy clean, independent native BM25 rebuild byte-identical.
+
+
+## Local R&D W125 (2027-01-02; not published to main)
+
+- Two independent exact Rust kernels for Indra. Thumbnail deskew isolated full OCR 8.230→2.130 s; adaptive line reduction 7.119→2.433 ms and 48% lower traced scratch. No model or ranking change. [Deskew](native/indra_deskew/README.md), [line decoder](docs/decisions/native-indra-lines.md).
+- Verified lazy recognizers: one synthetic Latin/Cyrillic image indexed 1.802→1.510 s, peak WS 157.09→123.65 MiB, peak USS 121.02→87.65 MiB. Full multilingual workload flat; manual RAM profile. [ADR](docs/decisions/indra-lazy-recognizers.md)
+- Combined three-page OCR ABBA 8.072→2.133 s, 208.15→179.37 MiB peak process WS, all 298 scores/boxes/text exactly equal. [Combined result](docs/decisions/indra-combined-w125.md)
+- Shared Windows OCR bitmap: sparse primary-tier work 889.59→796.40 ms, all 192 results exact. [ADR](docs/decisions/shared-windows-ocr-bitmap.md)
+- Independent technology search: eight actionable hypotheses, source links, rollback and measurements in [R&D backlog](docs/decisions/rd-exploration-2027-01-02.md). Native scanner is a separate next wave.
+- Validation: 2676 Python tests passed/3 skipped; 317 JS; Ruff/mypy; 81 combined opt-in tests; independent SHA-identical builds of both DLLs.
