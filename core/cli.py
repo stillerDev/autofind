@@ -1510,6 +1510,19 @@ def _cmd_restore(args, config: IndexConfig) -> int:
     from .applock import release, try_acquire
     from .transfer import import_index, import_status
 
+    # Restore stages an entire profile under AUTOFIND_HOME, including its
+    # index.db sidecars. Do not silently overwrite that database when the
+    # global --db flag names a different one.
+    requested_db = getattr(args, "db", None)
+    if requested_db is not None:
+        try:
+            same_index = Path(requested_db).expanduser().resolve() == config.db_path.resolve()
+        except (OSError, RuntimeError):
+            same_index = False
+        if not same_index:
+            print("restore targets AUTOFIND_HOME/index.db; --db must match that profile", file=sys.stderr)
+            return 2
+
     archive = Path(args.archive).expanduser()
     if not archive.is_file():
         print(f"no archive at {archive}", file=sys.stderr)
