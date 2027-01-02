@@ -1,12 +1,10 @@
-"""Draw the app icon: a magnifier on the same near-black the UI uses.
+"""Render AutoFind's selected Index brand mark for Windows and the web.
 
     python tools/make_icon.py
 
-Writes `web/icon.png` (512) and `web/icon.ico` (16-256, for the window, the
-tray and the shortcut). The dot inside the lens is the same white as the
-launcher mark in the header, so the icon and the app look like one thing.
+The three layers and search point match web/welcome-files.svg. The tray,
+shortcut and window share this 512 px PNG and multi-resolution ICO.
 """
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -14,48 +12,38 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 SIZE = 512
-BACKGROUND = (18, 22, 26, 255)
-RING = (231, 233, 235, 255)
-DOT = (231, 233, 235, 255)
+BACKGROUND = "#101113"
+EDGE = "#34383D"
+ACCENT = "#ABD1F6"
+HIGHLIGHT = "#E6F3FF"
+MID = "#55748D"
 
 
 def draw(size: int = SIZE) -> Image.Image:
-    scale = size / 512
-    image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    # Draw at a supersampled size, then downsize with antialiasing so that
+    # the small tray frames remain crisp and the tile has transparent edges.
+    work = max(512, size * 2)
+    image = Image.new("RGBA", (work, work), (0, 0, 0, 0))
     canvas = ImageDraw.Draw(image)
-
-    def s(value: float) -> float:
-        return value * scale
-
-    canvas.rounded_rectangle(
-        (s(8), s(8), s(504), s(504)), radius=s(104), fill=BACKGROUND,
-        outline=(42, 47, 53, 255), width=max(1, int(s(4))),
-    )
-    # Lens ring, then the handle as a thick round-capped line. The handle has
-    # to start inside the ring's outer edge (224 + 112/√2 ≈ 303 at 45°) or the
-    # icon reads as a circle with a stick next to it.
-    canvas.ellipse(
-        (s(112), s(112), s(336), s(336)),
-        outline=RING, width=max(2, int(s(38))),
-    )
-    canvas.line(
-        [(s(300), s(300)), (s(402), s(402))], fill=RING, width=max(2, int(s(44))),
-    )
-    canvas.ellipse((s(210), s(210), s(238), s(238)), fill=DOT)
-    return image
+    scale = work / 128
+    def s(value: float) -> int:
+        return round(value * scale)
+    def poly(points: list[tuple[int, int]], color: str) -> None:
+        canvas.polygon([(s(x), s(y)) for x, y in points], fill=color)
+    canvas.rounded_rectangle((s(2), s(2), s(126), s(126)), radius=s(26), fill=BACKGROUND,
+                             outline=EDGE, width=max(1, s(0.9)))
+    poly([(64, 16), (108, 41), (64, 66), (20, 41)], HIGHLIGHT)
+    poly([(20, 55), (64, 80), (108, 55), (108, 70), (64, 95), (20, 70)], ACCENT)
+    poly([(20, 83), (64, 108), (108, 83), (108, 71), (64, 96), (20, 71)], MID)
+    canvas.ellipse((s(89), s(22), s(103), s(36)), fill=ACCENT, outline=BACKGROUND, width=max(1, s(3)))
+    return image.resize((size, size), Image.Resampling.LANCZOS)
 
 
 def main() -> int:
-    root = Path(__file__).resolve().parent.parent
-    web = root / "web"
-    web.mkdir(exist_ok=True)
-
+    web = Path(__file__).resolve().parent.parent / "web"
     image = draw()
     image.save(web / "icon.png")
-    # One .ico carrying every size Windows asks for: 16 in the tray, 32 in the
-    # title bar, 256 in the task switcher.
-    image.save(web / "icon.ico", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
-    print(f"wrote {web / 'icon.png'} and {web / 'icon.ico'}")
+    image.save(web / "icon.ico", sizes=[(i, i) for i in (16, 24, 32, 48, 64, 128, 256)])
     return 0
 
 
