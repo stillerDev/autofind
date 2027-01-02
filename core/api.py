@@ -3696,7 +3696,7 @@ def _prewarm(db_path: Path, config: IndexConfig) -> None:
 
 def _activate_deferred_rank_cache() -> None:
     state = STATE
-    policy = state.deferred_warm
+    policy = getattr(state, "deferred_warm", None)
     lifetime = _active_lifetime
     if policy is not None and lifetime is not None:
         policy.activate(state, lifetime.stop.is_set, _warm_rank_caches)
