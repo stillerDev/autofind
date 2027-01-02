@@ -14,12 +14,15 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol, TypeVar
 
 from .compact_paths import CompactPathSet
 from .config import MAX_FILE_BYTES
 from .ignore import IGNORE_FILES, IgnoreSet
 from .privacy import child_privacy_matcher, match_reason, sensitive_dirs
+
+if TYPE_CHECKING:
+    from .native_scanner import NativeRow
 
 TEXT_EXT = {
     ".txt", ".md", ".markdown", ".rst", ".log", ".csv", ".tsv", ".json",
@@ -256,7 +259,10 @@ class SkippedPaths(Protocol):
     def append(self, item: tuple[str, str], /) -> None: ...
 
 
-def _polled_entries(entries: Iterable[os.DirEntry[str]], checkpoint: Callable[[], None]) -> Iterator[os.DirEntry[str]]:
+_Entry = TypeVar("_Entry")
+
+
+def _polled_entries(entries: Iterable[_Entry], checkpoint: Callable[[], None]) -> Iterator[_Entry]:
     """Check once per group of raw entries, even if none will be indexed."""
     source = iter(entries)
     while True:
@@ -307,6 +313,11 @@ def iter_entries(
         CompactPathSet() if os.environ.get("AUTOFIND_COMPACT_SCAN_PATHS", "0") == "1" else set()
     )
     blocked = sensitive_dirs(categories) if privacy else frozenset()
+    native_scan = None
+    if os.name == "nt" and os.environ.get("AUTOFIND_NATIVE_SCANNER", "0") == "1":
+        from .native_scanner import list_directory
+
+        native_scan = list_directory
     for root in roots:
         if checkpoint is not None:
             checkpoint()
@@ -335,9 +346,25 @@ def iter_entries(
             if checkpoint is not None:
                 checkpoint()
             dirpath = stack.pop()
+            native_listing = None
             try:
                 with os.scandir(dirpath) as discovered:
-                    listing = list(discovered if checkpoint is None else _polled_entries(discovered, checkpoint))
+                    raw = discovered if checkpoint is None else _polled_entries(discovered, checkpoint)
+                    if native_scan is None:
+                        listing = list(raw)
+                    else:
+                        # Keep the original cursor intact. Small directories
+                        # need no extra Win32 enumeration at all. For a wide
+                        # directory, retain only this bounded Python prefix;
+                        # the packed reader must finish before we discard it.
+                        listing = list(islice(raw, 512))
+                        if len(listing) == 512:
+                            native_listing = native_scan(dirpath, checkpoint)
+                            if native_listing is not None and native_listing.matches_prefix(listing, checkpoint):
+                                listing.clear()
+                            else:
+                                native_listing = None
+                                listing.extend(raw)
             except OSError as exc:
                 if scan_errors is not None:
                     scan_errors.append((dirpath, f"{type(exc).__name__}: {exc}"))
@@ -346,28 +373,37 @@ def iter_entries(
             # Most folders contain none: avoid three negative filesystem probes
             # per directory. Windows case variants still take the normal loader.
             if respect_ignore:
-                manifests = listing if checkpoint is None else _polled_entries(listing, checkpoint)
-                if any(entry.name.lower() in IGNORE_FILES for entry in manifests):
+                if native_listing is not None:
+                    has_ignore = native_listing.has_manifest(IGNORE_FILES, checkpoint)
+                else:
+                    manifests = listing if checkpoint is None else _polled_entries(listing, checkpoint)
+                    has_ignore = any(entry.name.lower() in IGNORE_FILES for entry in manifests)
+                if has_ignore:
                     ignore.add_directory(dirpath)
             local_ignored = ignore.child_matcher(dirpath) if respect_ignore else None
             extra_ignored = extra_ignore.child_matcher(dirpath) if extra_ignore else None
             dir_resolved: str | None = None  # resolved once per directory
             child_privacy = None
-            for entry in listing if checkpoint is None else _polled_entries(listing, checkpoint):
-                name = entry.name
+            # Native rows are transient tuples; don't materialize an object
+            # or a full path for every child in the directory.
+            selected: Iterable[NativeRow | os.DirEntry[str]] = native_listing if native_listing is not None else listing
+            prefix = os.path.join(dirpath, "x")[:-1] if native_listing is not None else ""
+            for entry in selected if checkpoint is None else _polled_entries(selected, checkpoint):
+                name = entry[0] if isinstance(entry, tuple) else entry.name
                 # Dotfiles such as .env, .bashrc and .dockerignore are text and
                 # indexed by design; only the ignore manifests themselves are
                 # skipped here (their rules are applied by IgnoreSet above).
                 if name in IGNORE_FILES:
                     continue
-                if entry.is_dir(follow_symlinks=False):
+                is_dir = bool(entry[1] & 0x10) if isinstance(entry, tuple) else entry.is_dir(follow_symlinks=False)
+                if is_dir:
                     # Windows junctions may report as directories while
                     # redirecting back up the tree or to sensitive locations.
-                    if getattr(entry, "is_junction", lambda: False)():
+                    if not isinstance(entry, tuple) and getattr(entry, "is_junction", lambda: False)():
                         continue
                     if name in excluded_dirs:
                         continue
-                    subdir = entry.path
+                    subdir = prefix + name if isinstance(entry, tuple) else entry.path
                     if extra_ignored is not None and extra_ignored(name, True):
                         continue
                     if privacy and name.lower() in blocked:
@@ -378,7 +414,7 @@ def iter_entries(
                         continue
                     stack.append(subdir)
                     continue
-                path = entry.path
+                path = prefix + name if isinstance(entry, tuple) else entry.path
                 if local_ignored is not None and local_ignored(name, False):
                     continue
                 if extra_ignored is not None and extra_ignored(name, False):
@@ -386,14 +422,18 @@ def iter_entries(
                 # Same classification as the single-file path: an unknown
                 # extension is sniffed here too, instead of being labelled
                 # "other" by the walk and "text" when passed in directly.
-                try:
-                    stat = entry.stat()
-                    if not entry.is_file():
+                if isinstance(entry, tuple):
+                    size, mtime = entry[2], entry[3]
+                else:
+                    try:
+                        stat = entry.stat()
+                        if not entry.is_file():
+                            continue
+                        size, mtime = stat.st_size, stat.st_mtime
+                    except OSError as exc:
+                        if scan_errors is not None:
+                            scan_errors.append((path, f"{type(exc).__name__}: {exc}"))
                         continue
-                except OSError as exc:
-                    if scan_errors is not None:
-                        scan_errors.append((path, f"{type(exc).__name__}: {exc}"))
-                    continue
                 if dir_resolved is None:
                     dir_resolved = str(Path(dirpath).resolve())
                     if privacy:
@@ -412,19 +452,20 @@ def iter_entries(
                         if skipped is not None:
                             skipped.append((full, reason))
                         continue
-                if entry.is_symlink() and not _passes_privacy(str(Path(full).resolve()), privacy, skipped, categories):
+                if (not isinstance(entry, tuple) and entry.is_symlink()
+                        and not _passes_privacy(str(Path(full).resolve()), privacy, skipped, categories)):
                     continue
-                if defer_unknown and min_bytes <= stat.st_size <= max_bytes:
+                if defer_unknown and min_bytes <= size <= max_bytes:
                     kind = _known_kind(path) or DEFERRED_TEXT_OR_OTHER
                 else:
                     kind = kind_for(path)
-                if kind != "other" and (stat.st_size < min_bytes or stat.st_size > max_bytes):
+                if kind != "other" and (size < min_bytes or size > max_bytes):
                     continue
                 if compact_prefix is not None and isinstance(seen, CompactPathSet):
                     seen.add_parts(full, compact_prefix, name)
                 else:
                     seen.add(full)
-                yield FileEntry(full, stat.st_size, stat.st_mtime, kind)
+                yield FileEntry(full, size, mtime, kind)
 
 
 def _passes_privacy(
