@@ -89,5 +89,12 @@ set "PYTHON=%LOCALAPPDATA%\Programs\Python\Python313\python.exe"
 if exist "%PYTHON%" goto launch
 set "PYTHON=python"
 :launch
+if /I "%~1"=="--background" goto background
 "%PYTHON%" run.py --port 18982 --no-hotkey --no-tray
+if errorlevel 1 pause
+goto :eof
+:background
+set "AUTOFIND_LAZY_WEBVIEW=1"
+set "AUTOFIND_DEFER_HIDDEN_PREWARM=1"
+"%PYTHON%" run.py --port 18982 --hidden --no-hotkey
 if errorlevel 1 pause

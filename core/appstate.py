@@ -39,6 +39,7 @@ class AppState:
     mcp_token: str = ""
     session_token: str = ""
     reader: Any = None
+    deferred_warm: Any = None
     vault_tried: bool = False
     write_store: Any = None
     dup_cache: dict = field(default_factory=dict)

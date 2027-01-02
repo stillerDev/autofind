@@ -731,8 +731,9 @@ def _maybe_evict() -> None:
             except Exception:
                 pass  # a failed eviction must not fail the request that follows
 # What the boot screen polls. The server answers requests from the first
-# millisecond, but "ready" means the vector pack has been faulted in — that is
-# the difference between a window that opens and a window that can search.
+# millisecond. Normally "ready" follows speculative vector warm-up. For a
+# qualified hidden start, it means startup checks completed; the separate
+# rank_cache_warmup field tells the truth about deferred rank caches.
 SERVER_STARTED = time.time()
 
 # Set by serve(): the MCP handler keeps a warm Store between tool calls, and the
@@ -1351,10 +1352,13 @@ class Handler(BaseHTTPRequestHandler):
         self._json(STATE.job.snapshot())
 
     def _ready(self) -> None:
-        self._json({
+        payload = {
             **STATE.ready,
             "uptime_ms": round((time.time() - STATE.ready["started"]) * 1000.0, 1),
-        })
+        }
+        if STATE.deferred_warm is not None:
+            payload["rank_cache_warmup"] = STATE.deferred_warm.status
+        self._json(payload)
 
     def _ocr_report(self) -> None:
         from .ocr import engine_report
@@ -1794,6 +1798,8 @@ class Handler(BaseHTTPRequestHandler):
         text = (query.get("q") or [""])[0].strip()
         if not text:
             return {"text": "", "page": None, "images": [], "tags": {}, "elapsed": 0.0}
+        if (query.get("warmup") or [""])[0] not in ("1", "true", "True"):
+            _activate_deferred_rank_cache()
         page_limit = limit if limit is not None else _int_param(query, "limit", 12, 1, 50)
         offset = _int_param(query, "offset", 0, 0)
         kind_key = (query.get("kind") or [""])[0]
@@ -3094,7 +3100,11 @@ class Handler(BaseHTTPRequestHandler):
                     if STATE.mcp is None:
                         from .mcp import McpServer
 
-                        STATE.mcp = McpServer(self.db_path, self.config)
+                        if STATE.deferred_warm is not None:
+                            STATE.mcp = McpServer(self.db_path, self.config,
+                                                  before_search=_activate_deferred_rank_cache)
+                        else:
+                            STATE.mcp = McpServer(self.db_path, self.config)
                     response = STATE.mcp.handle(message)
             except Exception as exc:  # a bad call must not drop the session
                 response = {
@@ -3534,7 +3544,9 @@ def _prewarm_query_cache_after_ready(port: int, lifetime: ServerLifetime | None 
             return
     else:
         time.sleep(PREWARM_QUERY_CACHE_DELAY_S)
-    _prewarm_query_cache(port, lifetime)
+    policy = STATE.deferred_warm
+    if policy is None or not policy.accepted:
+        _prewarm_query_cache(port, lifetime)
 
 
 def _reclassify_kinds_quietly(db_path: Path) -> None:
@@ -3616,6 +3628,9 @@ def _serve_locked(
         print(f"AutoFind UI  ->  {url}", flush=True)
         print(f"index       ->  {db_path}", flush=True)
         print(f"mcp (http)  ->  {url}mcp  (bearer token in {config.home / 'mcp_token'})", flush=True)
+        from .deferred_prewarm import DeferredWarm, requested
+        if requested(config.home, open_browser):
+            STATE.deferred_warm = DeferredWarm()
         prewarm(db_path, config)
         lifetime.spawn("autofind-reclassify", _reclassify_kinds_quietly, (db_path,), STARTUP_RECLASSIFY_DELAY_S)
         lifetime.spawn("autofind-query-cache", _prewarm_query_cache_after_ready, (bound_port, lifetime))
@@ -3673,8 +3688,40 @@ def _prewarm(db_path: Path, config: IndexConfig) -> None:
     with _index_access() as allowed:
         if not allowed:
             STATE.ready.update({"ready": True, "stage": "ready", "at": time.time()})
+            if STATE.deferred_warm is not None:
+                STATE.deferred_warm.finish_startup(None)
             return
         _prewarm_index(db_path, config)
+
+
+def _activate_deferred_rank_cache() -> None:
+    state = STATE
+    policy = state.deferred_warm
+    lifetime = _active_lifetime
+    if policy is not None and lifetime is not None:
+        policy.activate(state, lifetime.stop.is_set, _warm_rank_caches)
+
+
+def _warm_rank_caches(store) -> None:
+    """Existing speculative rank warm-up, without startup migration or readiness."""
+    try:
+        if store.vector_backend == "pack":
+            pack = store.pack()
+            if pack is not None:
+                pack.search(np.zeros(store.dim, dtype=np.float32), 1)
+        else:
+            store.packed_index()
+        try:
+            from .nameindex import load as load_nameindex
+            load_nameindex(store).search("a", 1)
+        except Exception:
+            pass
+        try:
+            store.inram_bm25(wait=0)
+        except Exception:
+            pass
+    finally:
+        store.release_pack()
 
 
 def _prewarm_index(db_path: Path, config: IndexConfig) -> None:
@@ -3691,37 +3738,20 @@ def _prewarm_index(db_path: Path, config: IndexConfig) -> None:
     backfill_symbols_needed = True
     store = None
     retained = False
+    proof = None
+    policy = STATE.deferred_warm
     STATE.ready["stage"] = "vectors"
     try:
         embedder = get_embedder("auto", config.model_dir)
         store = Store(db_path, embedder.name, embedder.dim, readonly=True,
                       cache=STATE.cache, vector_backend=config.vector_backend)
-        if store.vector_backend == "pack":
-            pack = store.pack()
-            if pack is not None:
-                pack.search(np.zeros(store.dim, dtype=np.float32), 1)
+        if policy is not None:
+            from .deferred_prewarm import prove_reopenable
+            proof = prove_reopenable(store)
+        if proof is None:
+            _warm_rank_caches(store)
         else:
-            store.packed_index()
-        # The first query otherwise pays for the name index and the sealed
-        # BM25 header. Build both behind the boot screen, but do not materialise
-        # every lowered name: that view cost ~50-80 MiB at 1M files. A one-hit
-        # literal probe warms the blob and offsets without the Python strings.
-        try:
-            from .nameindex import load as load_nameindex
-            load_nameindex(store).search("a", 1)
-        except Exception:
-            pass
-        try:
-            # wait=0: start the build, do not join it. Under seal this is a
-            # full re-tokenization (~85 s at 763k chunks) and joining it kept
-            # the boot screen up for the whole time.
-            store.inram_bm25(wait=0)
-        except Exception:
-            pass
-        # Warm pages faulted in; the checkout goes back so a future rebuild can
-        # replace the file. The pack itself stays cached and warm — the checkout
-        # only protected it from being closed mid-search.
-        store.release_pack()
+            store.release_pack()
         STATE.reader = store  # resident reader retired with the owning server
         retained = True
         try:
@@ -3734,8 +3764,11 @@ def _prewarm_index(db_path: Path, config: IndexConfig) -> None:
         if store is not None and not retained:
             store.close()
         STATE.ready["stage"] = "ready"
-        STATE.ready["warm_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
+        STATE.ready["warm_ms"] = None if proof is not None and retained else round(
+            (time.perf_counter() - started) * 1000.0, 1)
         STATE.ready["at"] = time.time()
+        if policy is not None:
+            policy.finish_startup(proof if retained else None)
         STATE.ready["ready"] = True
 
     # After STATE.ready, not before: the window opens on time and this runs behind it.

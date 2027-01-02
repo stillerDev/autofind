@@ -936,9 +936,10 @@ def _bad_params(request_id, message: str) -> dict:
 
 
 class McpServer:
-    def __init__(self, db_path: Path, config: IndexConfig) -> None:
+    def __init__(self, db_path: Path, config: IndexConfig, *, before_search=None) -> None:
         self.db_path = Path(db_path)
         self.config = config
+        self._before_search = before_search
         self._store: Store | None = None
         # Short file IDs live for the life of this server, which is one agent
         # session. The map is sent only for IDs the agent has not seen yet.
@@ -1168,6 +1169,8 @@ class McpServer:
         offset = _decode_cursor(arguments.get("cursor"))
         sort = arguments.get("sort") or None
 
+        if self._before_search is not None:
+            self._before_search()
         store = self._open()
         embedder = get_embedder("auto", self.config.model_dir)
         # The dictionary is expanded before parsing, so an alias means the same
@@ -1249,6 +1252,8 @@ class McpServer:
         short = bool(arguments.get("short_paths"))
         fresh: dict[str, str] = {}
 
+        if self._before_search is not None:
+            self._before_search()
         store = self._open()
         embedder = get_embedder("auto", self.config.model_dir)
         query, applied = expand_aliases(store, query)
