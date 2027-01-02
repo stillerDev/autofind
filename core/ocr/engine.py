@@ -149,6 +149,17 @@ class WindowsOcr:
         else:
             with bitmap:
                 text, boxes = _run_async(_read_bitmap(engine, bitmap))
+        return self._result(text, boxes)
+
+    def _recognize_shared_bitmap(self, bitmap) -> OcrResult:
+        """Read an already prepared, caller-owned immutable WinRT bitmap."""
+        engine = self._get_engine()
+        if engine is None:
+            raise RuntimeError(f"windows-ocr unavailable: {self._error}")
+        text, boxes = _run_async(_read_bitmap(engine, bitmap))
+        return self._result(text, boxes)
+
+    def _result(self, text: str, boxes: list[dict]) -> OcrResult:
         lines = [line for line in text.splitlines() if line.strip()]
         return OcrResult(text=text.strip(), engine=self.name, confidence=0.0, lines=lines, boxes=boxes)
 

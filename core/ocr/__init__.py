@@ -19,6 +19,7 @@ See `script.py` for why the "did it fail" test is measured rather than guessed.
 
 from __future__ import annotations
 
+import os
 import threading
 from dataclasses import asdict
 from pathlib import Path
@@ -30,6 +31,7 @@ from .engine import (
     OcrResult,
     WindowsOcr,
     _borrow_windows_rgb,
+    _direct_ocr_bitmap,
     available_engines,
     cjk_coverage,
     cjk_engines,
@@ -248,22 +250,68 @@ def _first_pass(image, languages_hint: str, preferred: str | None, invert_dark: 
         f"primary:{languages_hint}", lambda: primary_engines(languages_hint)
     ) or []
     best: OcrResult | None = None
-    for engine in engines:
-        result = _run(engine, image, invert_dark)
-        if result is None:
-            continue
-        if best is None or script.text_score(result.text) > script.text_score(best.text):
-            best = result
-        # A Windows pack that read the image confidently does not need the other
-        # three packs, let alone a one-second model.
-        if not script.looks_unread(best.text, *image.size):
-            break
-    return best
+    # Several installed Windows language packs accept the same prepared RGB
+    # bitmap. Reuse it only for concrete WindowsOcr and the verified direct
+    # representation, never for third-party engines or fallback models.
+    share = (os.environ.get("AUTOFIND_SHARE_WINDOWS_OCR_BITMAP") == "1"
+             and os.environ.get("AUTOFIND_DIRECT_WINDOWS_OCR") == "1"
+             and sum(type(engine) is WindowsOcr and engine.preprocess_mode == "rgb"
+                     for engine in engines) >= 2)
+    bitmap = None
+    try:
+        for engine in engines:
+            if share and type(engine) is WindowsOcr and engine.preprocess_mode == "rgb":
+                if bitmap is None:
+                    prepared = _prepare(engine, image, invert_dark)
+                    try:
+                        bitmap = _direct_ocr_bitmap(prepared)
+                    except Exception:
+                        bitmap = None
+                    finally:
+                        del prepared
+                    # No valid direct representation: leave the old per-engine
+                    # PNG/decode fallback intact for the rest of this page.
+                    share = bitmap is not None
+                if bitmap is not None:
+                    try:
+                        result = engine._recognize_shared_bitmap(bitmap)
+                    except Exception:
+                        # Do not retry the same recognizer and never share a
+                        # buffer after a failed recognition.
+                        _close_shared_bitmap(bitmap)
+                        bitmap = None
+                        share = False
+                        result = None
+                else:
+                    result = _run(engine, image, invert_dark)
+            else:
+                if bitmap is not None:
+                    _close_shared_bitmap(bitmap)
+                    bitmap = None
+                share = False
+                result = _run(engine, image, invert_dark)
+            if result is None:
+                continue
+            if best is None or script.text_score(result.text) > script.text_score(best.text):
+                best = result
+            # A Windows pack that read the image confidently does not need the other
+            # three packs, let alone a one-second model.
+            if not script.looks_unread(best.text, *image.size):
+                break
+        return best
+    finally:
+        if bitmap is not None:
+            _close_shared_bitmap(bitmap)
 
 
-def _run(engine: OcrEngine | None, image, invert_dark: bool) -> OcrResult | None:
-    if engine is None:
-        return None
+def _close_shared_bitmap(bitmap) -> None:
+    try:
+        bitmap.close()
+    except Exception:
+        pass  # do not discard a recognized result if COM cleanup fails
+
+
+def _prepare(engine: OcrEngine, image, invert_dark: bool):
     # WindowsOcr encodes a detached wrapper and never mutates source pixels.
     # Preserve the independent preprocessing contract for every other engine,
     # and keep the standard resizing path when the dimensions would change.
@@ -278,6 +326,13 @@ def _run(engine: OcrEngine | None, image, invert_dark: bool) -> OcrResult | None
             mode=getattr(engine, "preprocess_mode", "rgb"),
             invert_dark=invert_dark,
         )
+    return prepared
+
+
+def _run(engine: OcrEngine | None, image, invert_dark: bool) -> OcrResult | None:
+    if engine is None:
+        return None
+    prepared = _prepare(engine, image, invert_dark)
     try:
         return engine.recognize(prepared)
     except Exception:
