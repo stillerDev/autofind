@@ -45,7 +45,7 @@ def test_watcher_does_not_treat_unreadable_as_deleted(tmp_path, monkeypatch, pha
                 watcher._drop_missing(store, {})
             else:
                 previous = dict.fromkeys((str(keep), str(gone)), (33, 1.0))
-                fs.setattr("core.watch.scan_entries", lambda *_: ([root], iter(())))
+                fs.setattr("core.watch.scan_entries", lambda *_, **_kwargs: ([root], iter(())))
                 changed, removed = watcher._diff(previous, watcher._snapshot(previous))
                 watcher._apply(store, embed, None, changed, removed)
 

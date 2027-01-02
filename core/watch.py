@@ -36,7 +36,7 @@ from .config import IndexConfig, eligible_roots
 from .embed import get_embedder, get_visual_embedder
 from .idle import IDLE_THRESHOLD_S, IdleGate
 from .index_scan import eligible_changed_paths, scan_entries
-from .indexer import run_index
+from .indexer import IndexCancelled, run_index
 from .store import Store
 from .store_metadata import iter_file_path_rows
 
@@ -249,6 +249,9 @@ class Watcher:
                 self._run_events(store, embedder, visual, fan, previous)
             else:
                 self._run_polling(store, embedder, visual, previous)
+        except IndexCancelled as exc:
+            if not self._stop.is_set():
+                self._note_error(f"{type(exc).__name__}: {exc}")
         except Exception as exc:
             self._note_error(f"{type(exc).__name__}: {exc}")
         finally:
@@ -275,6 +278,8 @@ class Watcher:
                     self._apply(store, embedder, visual, changed, removed)
                 previous = current
                 self.state.cycles += 1
+            except IndexCancelled:
+                raise  # normal stop is handled by the owner of the Watcher
             except Exception as exc:  # a broken batch must not kill the watcher
                 self._note_error(f"{type(exc).__name__}: {exc}")
 
@@ -332,6 +337,8 @@ class Watcher:
                 if now - last_cycle >= self.interval:
                     last_cycle = now
                     self.state.cycles += 1
+            except IndexCancelled:
+                raise  # normal stop is handled by the owner of the Watcher
             except Exception as exc:  # a broken batch must not kill the watcher
                 self._note_error(f"{type(exc).__name__}: {exc}")
             if fan.broken:
@@ -357,12 +364,19 @@ class Watcher:
 
     # ---------------------------------------------------------------- diffing
 
+    def _check_stop(self) -> None:
+        if self._stop.is_set():
+            raise IndexCancelled("watcher stopped")
+
     def _snapshot(self, previous: Snapshot | None = None) -> Snapshot:
+        self._check_stop()
         now = time.time()
         compact = os.environ.get("AUTOFIND_COMPACT_WATCH_SNAPSHOT", "0") == "1"
         state: Snapshot = _CompactSnapshot() if compact else {}
         errors: list[tuple[str, str]] = []
-        _roots, entries = scan_entries(self.roots, self.config, [], errors)
+        _roots, entries = scan_entries(
+            self.roots, self.config, [], errors, checkpoint=self._check_stop,
+        )
         for entry in entries:
             if not self._owns(entry.path):
                 continue
@@ -375,10 +389,11 @@ class Watcher:
                     state[path] = previous[path]
                 continue
             state[path] = (entry.size, entry.mtime)
-        self._scan_errors = errors
         if previous is not None:
             failed_roots = [root for root, _ in errors]
-            for path, stamp in previous.items():
+            for i, (path, stamp) in enumerate(previous.items()):
+                if i % 64 == 0:
+                    self._check_stop()
                 if path in state:
                     continue
                 if Store._within_roots(path, failed_roots):
@@ -394,6 +409,10 @@ class Watcher:
                     pass
                 except OSError:
                     state[path] = stamp  # unknown; retry without emitting a deletion
+        # A partial scan is never a snapshot: no diff or startup prune follows
+        # a stop, and the next start uses its ordinary complete scan.
+        self._check_stop()
+        self._scan_errors = errors
         return state
 
     def _owns(self, path: str) -> bool:

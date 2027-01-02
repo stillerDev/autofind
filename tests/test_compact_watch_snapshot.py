@@ -76,7 +76,7 @@ def test_compact_snapshot_retains_unsettled_failed_root_and_truncated_stamps(tmp
     compact = _CompactSnapshot()
     for key, stamp in previous.items():
         compact[key] = stamp
-    def scan(roots, cfg, blocked, errors):
+    def scan(roots, cfg, blocked, errors, **_kwargs):
         errors.append((str(failed), "offline"))
         return roots, iter([FileEntry(writing, 50, now, "text")])
     with patch("core.watch.scan_entries", side_effect=scan):
