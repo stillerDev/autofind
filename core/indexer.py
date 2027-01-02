@@ -23,6 +23,7 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import (
     FIRST_COMPLETED,
     BrokenExecutor,
+    Future,
     wait,
 )
 from pathlib import Path
@@ -54,6 +55,7 @@ from .index_persist import store_prepared as _store_prepared
 from .index_pool import (
     HEAVY_KINDS,
     MAX_POOL_RESTARTS,
+    _extend_name_only_preview,
     _job_batches,
     _log_index_crash,
     _open_pool,
@@ -332,6 +334,13 @@ def _run_extraction_stream(
         workers != 1 and preference is not None
         and (not auto or _worth_a_pool(preview, getattr(embedder, "semantic", False)))
     )
+    # Do not let a local batch overtake a content worker: fresh row IDs can
+    # participate in fuzzy tie-breaking. Prove the whole pending queue is
+    # name-only before choosing this route, with a bounded extension to the
+    # normal 1,000-entry scheduling preview. Use the original preview for
+    # worker allocation so encountering content does not change its policy.
+    local_name_only = (use_pool and os.environ.get("AUTOFIND_LOCAL_NAME_ONLY_BATCHES", "0") == "1"
+                       and _extend_name_only_preview(preview, source))
     pending = itertools.chain(preview, source)
     batches = iter(_job_batches(pending, byte_budget=2 * 1024**2))
     retries = deque()
@@ -588,7 +597,17 @@ def _run_extraction_stream(
                     break
                 staged = None
                 try:
-                    future = pool.submit(extract, argument, config)
+                    if local_name_only:
+                        # Name-only jobs do not open files or consult worker
+                        # state. A ready Future still uses the normal bounded
+                        # completion queue and per-file persistence steps.
+                        future = Future()
+                        try:
+                            future.set_result(extract(argument, config))
+                        except Exception as exc:
+                            future.set_exception(exc)
+                    else:
+                        future = pool.submit(extract, argument, config)
                 except Exception as exc:
                     # Even a failed submit has not modified persisted rows.
                     recover(exc, jobs)

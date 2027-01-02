@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import struct
+import sys
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import (
@@ -166,6 +167,39 @@ def _log_index_crash(config: IndexConfig, message: str) -> None:
             out.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message}\n")
     except Exception:
         pass  # diagnostics must never stop indexing
+
+
+def _extend_name_only_preview(
+    preview: list[tuple[int, FileEntry]],
+    source: Iterator[tuple[int, FileEntry]],
+    *, max_entries: int = 4096, byte_budget: int = 2 * 1024**2,
+) -> bool:
+    """Prove the entire queue is metadata-only without an unbounded scan buffer.
+
+    Every extra item, including the first disqualifier, stays in preview
+    for the ordinary scheduler on failure. The caller has already selected
+    its worker policy using the initial preview.
+    """
+    if any(entry.kind != "other" for _, entry in preview):
+        return False
+
+    def estimate(item: tuple[int, FileEntry]) -> int:
+        position, entry = item
+        # Include the payload and object overhead, not the physical file size.
+        return (sys.getsizeof(item) + sys.getsizeof(position) + sys.getsizeof(entry)
+                + sys.getsizeof(entry.path) + sys.getsizeof(entry.indexed_digest)
+                + sys.getsizeof(entry.size) + sys.getsizeof(entry.mtime) + 32)
+
+    remaining = byte_budget - sum(map(estimate, preview))
+    while remaining > 0 and len(preview) <= max_entries:
+        item = next(source, None)
+        if item is None:
+            return True
+        preview.append(item)
+        if item[1].kind != "other":
+            break
+        remaining -= estimate(item)
+    return False
 
 
 def _job_batches(
