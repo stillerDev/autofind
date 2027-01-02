@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import fnmatch
 import gc
+import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -244,15 +245,35 @@ class _MatchState:
     dirs: frozenset[str]
     files: tuple[tuple[Callable[[str], bool], str, bool], ...]
     fragments: tuple[str, ...]
+    filename_gate: Callable[[str], bool]
 
 
-@dataclass(frozen=True, slots=True)
-class _FileMatchers:
-    exact: dict[str, tuple[int, str, bool]]
-    suffixes: dict[str, tuple[tuple[int, str, str, bool], ...]]
-    prefixes: tuple[tuple[int, str, str, bool], ...]
-    substrings: tuple[tuple[int, str, str, bool], ...]
-    complex: tuple[tuple[int, Callable[[str], bool], str, bool], ...]
+def _filename_gate(patterns: tuple[str, ...]) -> Callable[[str], bool]:
+    """Fast negative filter; every possible hit still uses the ordered glob rules."""
+    exact = set()
+    prefixes, suffixes, needles = [], [], []
+    for pattern in patterns:
+        if "?" in pattern or "[" in pattern:
+            # Unknown glob shapes must never narrow the canonical matcher.
+            return lambda _name: True
+        stars = pattern.count("*")
+        if not stars:
+            exact.add(pattern)
+        elif stars == 1 and pattern.startswith("*"):
+            suffixes.append(pattern[1:])
+        elif stars == 1 and pattern.endswith("*"):
+            prefixes.append(pattern[:-1])
+        else:
+            # Every literal segment is necessary, even for an interior wildcard.
+            needles.append(max(pattern.split("*"), key=len))
+    starts, ends = tuple(prefixes), tuple(suffixes)
+    inside = re.compile("|".join(map(re.escape, needles))).search if needles else None
+
+    def possible(name: str) -> bool:
+        return (name in exact or name.endswith(ends) or name.startswith(starts)
+                or (inside is not None and inside(name) is not None))
+
+    return possible
 
 
 @lru_cache(maxsize=32)
@@ -269,39 +290,7 @@ def _build_match_state(categories: frozenset) -> _MatchState:
         fragment for category in CATEGORIES if category.id in active
         for fragment in category.fragments
     )
-    return _MatchState(dirs, files, fragments)
-
-
-@lru_cache(maxsize=32)
-def _build_file_matchers(categories: frozenset) -> _FileMatchers:
-    """Index simple filename globs so each path checks only plausible rules."""
-    state = _build_match_state(categories)
-    exact: dict[str, tuple[int, str, bool]] = {}
-    suffixes: dict[str, list[tuple[int, str, str, bool]]] = {}
-    prefixes: list[tuple[int, str, str, bool]] = []
-    substrings: list[tuple[int, str, str, bool]] = []
-    complex_patterns: list[tuple[int, Callable[[str], bool], str, bool]] = []
-    for ordinal, (predicate, pattern, broad) in enumerate(state.files):
-        stars = pattern.count("*")
-        simple = "?" not in pattern and "[" not in pattern
-        if simple and stars == 0:
-            exact[pattern] = (ordinal, pattern, broad)
-        elif simple and stars == 1 and pattern.startswith("*"):
-            suffix = pattern[1:]
-            suffixes.setdefault(suffix[-1:], []).append((ordinal, suffix, pattern, broad))
-        elif simple and stars == 1 and pattern.endswith("*"):
-            prefixes.append((ordinal, pattern[:-1], pattern, broad))
-        elif simple and stars == 2 and pattern.startswith("*") and pattern.endswith("*"):
-            substrings.append((ordinal, pattern[1:-1], pattern, broad))
-        else:
-            complex_patterns.append((ordinal, predicate, pattern, broad))
-    return _FileMatchers(
-        exact,
-        {last: tuple(items) for last, items in suffixes.items()},
-        tuple(prefixes),
-        tuple(substrings),
-        tuple(complex_patterns),
-    )
+    return _MatchState(dirs, files, fragments, _filename_gate(tuple(pattern for _, pattern, _ in files)))
 
 
 def match_reason(
@@ -328,47 +317,55 @@ def match_reason(
         if part in state.dirs:
             return f"directory '{part}'"
 
-    name = parts[-1]
+    reason = _filename_reason(parts[-1], state)
+    if reason is not None:
+        return reason
+    return next((f"path contains '{fragment}'" for fragment in state.fragments if fragment in text), None)
+
+
+def child_privacy_matcher(
+    directory: str, categories: frozenset[str] | set[str] | None = None,
+) -> Callable[[str], str | None]:
+    """Bind the canonical parent once, without caching filenames or scan state."""
+    active = _enabled(categories)
+    state = _build_match_state(active)
+    # Joining an empty tail can omit the separator on a Windows UNC share root.
+    prefix = _normalise(os.path.join(directory, "x")[:-1])
+    if prefix and not prefix.endswith("/"):
+        return lambda name: match_reason(os.path.join(directory, name), active)
+    parent_reason = next((f"directory '{part}'" for part in prefix.split("/") if part in state.dirs), None)
+
+    # A basename has no slash. A fragment with slashes must already occur in
+    # the parent, or its last slash must align with the parent's final slash.
+    # Preserve rule order: an earlier boundary match can beat a later parent match.
+    possible = tuple(fragment for fragment in state.fragments if "/" not in fragment
+                     or fragment in prefix or prefix.endswith(fragment[:fragment.rfind("/") + 1]))
+
+    def reason(name: str) -> str | None:
+        if not name or "/" in name or "\\" in name:
+            # POSIX permits literal backslashes in filenames. The canonical
+            # privacy policy treats them as separators on every platform.
+            return match_reason(os.path.join(directory, name), active)
+        if parent_reason is not None:
+            return parent_reason
+        name = name.lower()
+        matched = _filename_reason(name, state)
+        if matched is None and possible:
+            text = prefix + name
+            return next((f"path contains '{frag}'" for frag in possible if frag in text), None)
+        return matched
+
+    return reason
+
+
+def _filename_reason(name: str, state: _MatchState) -> str | None:
+    if not state.filename_gate(name):
+        return None
     dot = name.rfind(".")
-    suffix = name[dot:] if dot > 0 else ""
-    matchers = _build_file_matchers(active)
-    matches: list[tuple[int, str]] = []
-
-    exact = matchers.exact.get(name)
-    if exact is not None and not (exact[2] and suffix in CODE_SUFFIXES):
-        matches.append((exact[0], exact[1]))
-
-    # A dotted tail lookup handles both simple suffixes and compound ones
-    # such as *.sql.gz without trying every suffix pattern for every file.
-    start = 0
-    while True:
-        dot = name.find(".", start)
-        if dot < 0:
-            break
-        tail = name[dot:]
-        for ordinal, wanted, pattern, broad in matchers.suffixes.get(tail[-1:], ()):
-            if tail == wanted and not (broad and suffix in CODE_SUFFIXES):
-                matches.append((ordinal, pattern))
-        start = dot + 1
-
-    for ordinal, prefix, pattern, broad in matchers.prefixes:
-        if name.startswith(prefix) and not (broad and suffix in CODE_SUFFIXES):
-            matches.append((ordinal, pattern))
-    for ordinal, needle, pattern, broad in matchers.substrings:
-        if needle in name and not (broad and suffix in CODE_SUFFIXES):
-            matches.append((ordinal, pattern))
-    for ordinal, predicate, pattern, broad in matchers.complex:
-        if broad and suffix in CODE_SUFFIXES:
-            continue
-        if predicate(name):
-            matches.append((ordinal, pattern))
-    if matches:
-        _ordinal, pattern = min(matches, key=lambda item: item[0])
-        return f"filename matches '{pattern}'"
-
-    for fragment in state.fragments:
-        if fragment in text:
-            return f"path contains '{fragment}'"
+    code = dot > 0 and name[dot:] in CODE_SUFFIXES
+    for predicate, pattern, broad in state.files:
+        if not (broad and code) and predicate(name):
+            return f"filename matches '{pattern}'"
     return None
 
 

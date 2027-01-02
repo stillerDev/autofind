@@ -19,7 +19,7 @@ from typing import Protocol
 from .compact_paths import CompactPathSet
 from .config import MAX_FILE_BYTES
 from .ignore import IGNORE_FILES, IgnoreSet
-from .privacy import match_reason, sensitive_dirs
+from .privacy import child_privacy_matcher, match_reason, sensitive_dirs
 
 TEXT_EXT = {
     ".txt", ".md", ".markdown", ".rst", ".log", ".csv", ".tsv", ".json",
@@ -352,6 +352,7 @@ def iter_entries(
             local_ignored = ignore.child_matcher(dirpath) if respect_ignore else None
             extra_ignored = extra_ignore.child_matcher(dirpath) if extra_ignore else None
             dir_resolved: str | None = None  # resolved once per directory
+            child_privacy = None
             for entry in listing if checkpoint is None else _polled_entries(listing, checkpoint):
                 name = entry.name
                 # Dotfiles such as .env, .bashrc and .dockerignore are text and
@@ -395,6 +396,8 @@ def iter_entries(
                     continue
                 if dir_resolved is None:
                     dir_resolved = str(Path(dirpath).resolve())
+                    if privacy:
+                        child_privacy = child_privacy_matcher(dir_resolved, categories)
                 full = path if dir_resolved == dirpath else os.path.join(dir_resolved, name)
                 compact_prefix = (full[:-len(name)] if isinstance(seen, CompactPathSet)
                                   and name and "/" not in name and "\\" not in name else None)
@@ -403,8 +406,12 @@ def iter_entries(
                         continue
                 elif full in seen:
                     continue
-                if not _passes_privacy(full, privacy, skipped, categories):
-                    continue
+                if child_privacy is not None:
+                    reason = child_privacy(name)
+                    if reason is not None:
+                        if skipped is not None:
+                            skipped.append((full, reason))
+                        continue
                 if entry.is_symlink() and not _passes_privacy(str(Path(full).resolve()), privacy, skipped, categories):
                     continue
                 if defer_unknown and min_bytes <= stat.st_size <= max_bytes:
