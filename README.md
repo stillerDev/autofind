@@ -801,6 +801,7 @@ Environment variables:
 | `AUTOFIND_BORROW_WINDOWS_OCR_RGB=1` | opt-in lower peak memory for large decoded RGB images with built-in Windows OCR on verified Pillow 12.0.0; [decision and measurements](docs/decisions/borrow-windows-ocr-rgb.md) |
 | `AUTOFIND_RETAIN_VERIFIED_BLOB=1` | opt-in keep identical packed non-text blobs of at least 4 KiB only after byte-exact proof (less write amplification; sealed/force unchanged) |
 | `AUTOFIND_BOUNDED_SCAN_REPORT=1` | retain exactly the total sensitive-path refusal count and first five examples without keeping unused path names; [measurements](docs/decisions/bounded-scan-report.md) |
+| `AUTOFIND_EVICT_STALE_FILEVECS=1` | opt-in release superseded large vector cache ownership before verified same-scope refresh; [measurements and guards](docs/decisions/evict-stale-filevecs.md) |
 | `AUTOFIND_SHOW_TIMINGS` | `autofind index` prints the per-stage timings |
 | `AUTOFIND_KEEP_TEMP_MAX_AGE` | seconds before an abandoned updater staging directory counts as stale (default 86400) |
 | `AUTOFIND_GRACE_SECONDS` | seconds during which `.part` files are never removed (default 3600) |
