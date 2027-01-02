@@ -3426,13 +3426,22 @@ def _prewarm_query_cache(port: int, lifetime: ServerLifetime | None = None) -> N
     import urllib.parse
     import urllib.request
 
+    def superseded() -> bool:
+        return STATE.job.running or (lifetime is not None and lifetime.stop.is_set())
+
     try:
+        if superseded():
+            return
         base = f"http://127.0.0.1:{port}"
         with urllib.request.urlopen(f"{base}/api/stats", timeout=15) as response:
             stats = json.loads(response.read())
+        # An empty first-run index cannot supply a useful search result.
+        # Do not compete with the onboarding index job for CPU or memory.
+        if stats.get("files") == 0 or superseded():
+            return
         recent = [item.get("q") or "" for item in stats.get("recent_searches", [])[:PREWARM_RECENT_QUERIES]]
         for query in dict.fromkeys(list(PREWARM_COMMON_QUERIES) + recent):
-            if lifetime is not None and lifetime.stop.is_set():
+            if superseded():
                 return
             query = query.strip()
             if not query:
@@ -3447,7 +3456,7 @@ def _prewarm_query_cache(port: int, lifetime: ServerLifetime | None = None) -> N
         # Folder scope is a separate cache key. Use this machine's real roots
         # instead of a hardcoded developer path (which also leaked a username).
         for folder in _default_roots()[:2]:
-            if lifetime is not None and lifetime.stop.is_set():
+            if superseded():
                 return
             params = {"q": "report", "limit": "12", "folder": folder, "warmup": "1"}
             try:
