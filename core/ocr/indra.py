@@ -885,6 +885,12 @@ def _ink_thumb(gray: np.ndarray, side: int) -> np.ndarray:
 
 
 def _row_sharpness(ink: np.ndarray, degrees: float) -> float:
+    if os.environ.get("AUTOFIND_NATIVE_INDRA_DESKEW") == "1":
+        from .native_deskew import row_sharpness
+
+        score = row_sharpness(ink, degrees)
+        if score is not None:
+            return score
     turned = rotate(ink, degrees, False)
     rows = turned.astype(np.float64).sum(axis=1)
     diff = np.diff(rows)
