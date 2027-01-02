@@ -138,3 +138,27 @@ def test_missing_path_and_old_sqlite_still_use_existing_insert_update(tmp_path):
             with patch.object(store, "_refresh_empty_name_only", side_effect=AssertionError("unsupported RETURNING")):
                 assert store.record_name_only(path, 20, 2, "", "other") == fid
         assert store.get_file(path)["size"] == 20
+
+
+@pytest.mark.parametrize("batched", ["0", "1"])
+def test_name_only_refresh_cannot_regress_content_revision(tmp_path, monkeypatch, batched):
+    monkeypatch.setenv("AUTOFIND_BATCH_CONTENT_REVISION", batched)
+    monkeypatch.setattr("core.store.time.time_ns", lambda: 123456)
+    with Store(tmp_path / "index.db") as writer:
+        name_path = str(tmp_path / "asset.mp4")
+        writer.record_name_only(name_path, 10, 1, "", "other", expect_new=True)
+        fid = writer.upsert_file(str(tmp_path / "doc.txt"), 12, 1, b"text", "text")
+        writer.replace_chunks(fid, "original")
+        writer.commit()
+        before = writer._chunks_fingerprint()
+        writer.replace_chunks(fid, "changed")
+        # Flush even in deferred mode to exercise the fast name-only update
+        # after a content revision is already reserved in this transaction.
+        changed = writer._chunks_fingerprint()
+        writer.record_name_only(name_path, 20, 2, "", "other")
+        writer.commit()
+        with Store(writer.path, readonly=True) as reader:
+            assert reader.file_text(fid) == "changed"
+            after = reader._chunks_fingerprint()
+        assert before[:3] == changed[:3] == after[:3]
+        assert before[3] < changed[3] < after[3]

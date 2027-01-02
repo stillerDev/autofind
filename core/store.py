@@ -2272,9 +2272,10 @@ class Store:
         ).fetchone()
         if row is None:
             return None
-        # Preserve the old empty replacement's cache revision and local
-        # vector invalidation, even though no posting/vector changed.
-        _set_meta(self.conn, "bm25_content_revision", str(time.time_ns()))
+        # Preserve the old empty replacement's immediate cache revision and
+        # local vector invalidation. Use the same monotonic writer: a raw
+        # wall-clock value could undo an earlier content change's marker.
+        self._write_content_revision()
         self._invalidate_vectors()
         return int(row[0])
 
