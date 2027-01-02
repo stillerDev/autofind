@@ -374,10 +374,11 @@ class HttpFeatureTests(unittest.TestCase):
         extra = str(Path(self.tmp.name) / "excluded")
         rules = {"roots": {root: {"enabled": True, "excluded_dirs": [extra]}}}
         with patch.object(__import__("core.indexing_service", fromlist=["rules_for_roots"]), "rules_for_roots", return_value={root: rules["roots"][root]}), \
+             patch.object(api.STATE.job, "job_id", "1" * 32), \
              patch.object(api.STATE.job, "start", return_value=True) as start:
             status, body = self._request("POST", "/api/index", {"roots": [root], "prune": True})
         self.assertEqual(status, 202)
-        self.assertEqual(body, {"started": True, "roots": [root]})
+        self.assertEqual(body, {"started": True, "roots": [root], "job_id": "1" * 32})
         args = start.call_args.args
         self.assertEqual(args[0], [root])
         self.assertEqual(args[1].excluded_dirs, self.config.excluded_dirs | {extra})
