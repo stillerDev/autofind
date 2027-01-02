@@ -140,10 +140,15 @@ class WindowsOcr:
         engine = self._get_engine()
         if engine is None:
             raise RuntimeError(f"windows-ocr unavailable: {self._error}")
-        buffer = io.BytesIO()
-        rgb = _borrow_windows_rgb(image)
-        (rgb if rgb is not None else image.convert("RGB")).save(buffer, format="PNG")
-        text, boxes = _run_async(_recognize_bytes(engine, buffer.getvalue()))
+        bitmap = _direct_ocr_bitmap(image)
+        if bitmap is None:
+            buffer = io.BytesIO()
+            rgb = _borrow_windows_rgb(image)
+            (rgb if rgb is not None else image.convert("RGB")).save(buffer, format="PNG")
+            text, boxes = _run_async(_recognize_bytes(engine, buffer.getvalue()))
+        else:
+            with bitmap:
+                text, boxes = _run_async(_read_bitmap(engine, bitmap))
         lines = [line for line in text.splitlines() if line.strip()]
         return OcrResult(text=text.strip(), engine=self.name, confidence=0.0, lines=lines, boxes=boxes)
 
@@ -189,6 +194,55 @@ def windows_engines(limit: int = 4) -> list[OcrEngine]:
     return found
 
 
+def _direct_ocr_bitmap(image: Image.Image):
+    """Match the Windows PNG decoder for ordinary opaque RGB screenshots.
+
+    Leave metadata-bearing PNGs on the established decoder: profiles, EXIF
+    and transparency can change its output. Never change which OCR engine,
+    language, preprocessing or recognition settings the caller selected.
+    """
+    if (os.environ.get("AUTOFIND_DIRECT_WINDOWS_OCR", "0") != "1"
+            or type(image) is not Image.Image or image.mode != "RGB" or image.info
+            or not (0 < image.width <= 65536 and image.height > 0)):
+        return None
+    bitmap = None
+    try:
+        from winrt.windows.graphics.imaging import (
+            BitmapAlphaMode,
+            BitmapBufferAccessMode,
+            BitmapPixelFormat,
+            SoftwareBitmap,
+        )
+
+        width, height = image.size
+        # The built-in 24-bit RGB PNG decoder produces straight BGRA8,
+        # opaque alpha and 96 DPI. Fill the actual bitmap, not a second
+        # full-size staging buffer. Lock and references close before await.
+        bitmap = SoftwareBitmap(BitmapPixelFormat.BGRA8, width, height, BitmapAlphaMode.STRAIGHT)
+        bitmap.dpi_x = bitmap.dpi_y = 96.0
+        with bitmap.lock_buffer(BitmapBufferAccessMode.WRITE) as lock:
+            plane = lock.get_plane_description(0)
+            if (plane.width != width or plane.height != height or plane.stride != width * 4
+                    or plane.start_index < 0):
+                raise ValueError("unsupported bitmap layout")
+            with lock.create_reference() as ref, memoryview(ref) as dest:
+                if plane.start_index + height * plane.stride > dest.nbytes:
+                    raise ValueError("incomplete bitmap buffer")
+                # Keep temporary Pillow wrappers / packed bytes to a narrow strip.
+                rows = max(1, 65536 // width)
+                for top in range(0, height, rows):
+                    bottom = min(height, top + rows)
+                    with image.crop((0, top, width, bottom)) as strip, strip.convert("RGBA") as rgba:
+                        dest[plane.start_index + top * plane.stride:
+                             plane.start_index + bottom * plane.stride] = rgba.tobytes("raw", "BGRA")
+        return bitmap
+    except (ImportError, AttributeError, BufferError, OSError, TypeError, ValueError, RuntimeError):
+        # Older projections may lack a writable memoryview. Preserve OCR.
+        if bitmap is not None:
+            bitmap.close()
+        return None
+
+
 async def _recognize_bytes(engine, png: bytes) -> tuple[str, list[dict]]:
     """Returns (text, boxes) where boxes = [{text, x, y, w, h}] per line."""
     from winrt.windows.graphics.imaging import BitmapDecoder
@@ -203,8 +257,8 @@ async def _recognize_bytes(engine, png: bytes) -> tuple[str, list[dict]]:
         stream.seek(0)
         decoder = await BitmapDecoder.create_async(stream)
         bitmap = await decoder.get_software_bitmap_async()
-        result = await engine.recognize_async(bitmap)
-        text = result.text
+        with bitmap:
+            return await _read_bitmap(engine, bitmap)
     finally:
         # WinRT stream/writer are COM objects: without an explicit close the
         # PNG buffer stays pinned until the GC gets around to it, and a folder
@@ -214,6 +268,11 @@ async def _recognize_bytes(engine, png: bytes) -> tuple[str, list[dict]]:
                 resource.close()
             except Exception:
                 pass
+
+
+async def _read_bitmap(engine, bitmap) -> tuple[str, list[dict]]:
+    result = await engine.recognize_async(bitmap)
+    text = result.text
     boxes = []
     for line in result.lines:
         if not line.words:

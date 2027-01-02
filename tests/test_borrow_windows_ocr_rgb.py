@@ -91,6 +91,7 @@ def test_custom_engine_keeps_independent_pixels(monkeypatch):
 
 @pytest.mark.skipif(Image.__version__ != "12.0.0", reason="pinned Pillow path")
 def test_failed_winrt_recognition_leaves_original_usable(monkeypatch):
+    monkeypatch.setenv("AUTOFIND_DIRECT_WINDOWS_OCR", "0")  # exercise the legacy encoded transfer
     monkeypatch.setenv("AUTOFIND_BORROW_WINDOWS_OCR_RGB", "1")
     image = Image.new("RGB", (1400, 900), "white")
     original = image.tobytes()
