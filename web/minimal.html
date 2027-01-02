@@ -7,6 +7,7 @@
   <link rel="icon" href="/icon.png">
   <link rel="stylesheet" href="/minimal.css">
   <link rel="stylesheet" href="/minimal-screens.css">
+  <link rel="stylesheet" href="/welcome.css">
 </head>
 <body>
 <div class="detailed-bg" aria-hidden="true"></div>
@@ -451,7 +452,7 @@
 </section>
 
 <section class="screen" id="setup-screen" hidden aria-label="Первый запуск"
-         data-i18n-aria="setup.title">
+         role="dialog" aria-modal="true" aria-labelledby="welcome-title">
   <div class="ln-shell">
     <div class="ln-head">
       <span class="ln-brand"><img class="brand-icon" src="/icon.png" alt="" width="22" height="22">AutoFind</span>
@@ -461,27 +462,22 @@
         <button type="button" data-lang="ru" role="radio" aria-checked="false">Русский</button>
         <button type="button" data-lang="zh" role="radio" aria-checked="false">中文</button>
       </div>
-      <button type="button" id="setup-skip" class="text-btn"
-              data-i18n="setup.skip">Пропустить</button>
     </div>
     <div class="set-page ln-page setup-page">
-      <h1 data-i18n="setup.title">Первый запуск</h1>
-      <p class="lead" data-i18n="setup.lead">Перенеси поиск, выбери папки и реши, как открывается AutoFind.</p>
-      <div class="group-head">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12M8 11l4 4 4-4"></path><path d="M4 17v3h16v-3"></path></svg>
-        <span data-i18n="setup.import">Импорт из Kensaku</span>
-      </div>
-      <p class="ob-note" data-i18n="setup.importNote">Перенести закреплённые файлы, сохранённые запросы и алиасы из Kensaku.</p>
-      <div class="setup-row">
-        <button type="button" class="set-action" id="setup-scan"
-                data-i18n="setup.scan">Найти Kensaku</button>
-        <button type="button" class="set-action" id="setup-import"
-                data-i18n="setup.importButton">Импортировать</button>
-      </div>
-      <p class="setup-state" id="setup-state" role="status" aria-live="polite"></p>
-      <div class="group-head">
+      <header class="wc-intro">
+        <div class="wc-pocket wc-skip-pocket"><button type="button" id="setup-skip" class="text-btn"
+              data-i18n="setup.skip">Пропустить</button></div>
+        <div><p class="wc-eyebrow" data-i18n="minimal.firstRun">Первый запуск</p>
+          <h1 id="welcome-title" tabindex="-1" data-i18n="setup.title">Добро пожаловать</h1>
+          <p class="lead" data-i18n="setup.lead">Выбери папки, в которых AutoFind будет искать файлы.</p>
+        </div>
+        <div class="wc-art" aria-hidden="true"></div>
+      </header>
+      <div class="wc-grid">
+        <section class="wc-card wc-folders"><div class="group-head">
+          <span class="wc-number" aria-hidden="true">01</span>
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path></svg>
-        <span data-i18n="setup.folders">Папки для индексации</span>
+        <h2 data-i18n="setup.folders">Папки для индексации</h2>
       </div>
       <p class="ob-note" data-i18n="setup.foldersNote">Поиск будет работать только по этим папкам.</p>
       <div class="root-list" id="setup-roots"></div>
@@ -491,10 +487,23 @@
                aria-label="Путь к папке" data-i18n-aria="setup.pathPlaceholder">
         <button type="button" class="set-action" id="setup-add"
                 data-i18n="setup.add">Добавить папку</button>
+      </div></section>
+        <section class="wc-card wc-import"><div class="group-head">
+          <span class="wc-number" aria-hidden="true">02</span>
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12M8 11l4 4 4-4"></path><path d="M4 17v3h16v-3"></path></svg>
+        <h2 data-i18n="setup.import">Импорт из Kensaku</h2>
       </div>
-      <div class="group-head">
+      <p class="ob-note" data-i18n="setup.importNote">Перенести закреплённые файлы, сохранённые запросы и алиасы из Kensaku.</p>
+      <div class="setup-row">
+        <button type="button" class="set-action" id="setup-scan"
+                data-i18n="setup.scan">Найти Kensaku</button>
+        <button type="button" class="set-action" id="setup-import"
+                data-i18n="setup.importButton">Импортировать</button>
+      </div></section>
+        <section class="wc-card wc-launch"><div class="group-head">
+          <span class="wc-number" aria-hidden="true">03</span>
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v8"></path><path d="M6.3 6.5a8 8 0 1 0 11.4 0"></path></svg>
-        <span data-i18n="setup.launch">Запуск</span>
+        <h2 data-i18n="setup.launch">Запуск</h2>
       </div>
       <p class="ob-note" data-i18n="setup.launchNote">Начать индексацию сразу или продолжить к выбору окна.</p>
       <label class="set-row">
@@ -503,13 +512,15 @@
           <small data-i18n="minimal.autostart.note">Запускать вместе с системой</small>
         </span>
         <input type="checkbox" id="setup-autostart">
-      </label>
+      </label></section>
+      </div>
     </div>
-  </div>
-  <div class="set-bottom">
-    <span class="live"><i></i> <span data-i18n="minimal.firstRun">Первый запуск</span></span>
-    <button type="button" id="setup-next" data-i18n="setup.next">Далее</button>
-    <button type="button" id="setup-start" class="primary" data-i18n="setup.start">Начать индексацию</button>
+    <footer class="wc-footer"><p class="setup-state" id="setup-state" role="status" aria-live="polite"></p>
+      <div class="wc-actions">
+        <button type="button" id="setup-next" data-i18n="setup.next">Далее</button>
+        <button type="button" id="setup-start" data-i18n="setup.start">Начать индексацию</button>
+      </div>
+    </footer>
   </div>
 </section>
 
@@ -668,5 +679,6 @@
 <script src="/i18n.js"></script>
 <script src="/minimal.js"></script>
 <script src="/minimal-screens.js"></script>
+<script src="/welcome-focus.js"></script>
 </body>
 </html>

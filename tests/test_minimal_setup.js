@@ -7,7 +7,7 @@ const root = path.resolve(__dirname, "..");
 const html = fs.readFileSync(path.join(root, "web/minimal.html"), "utf8");
 const js = fs.readFileSync(path.join(root, "web/minimal-screens.js"), "utf8");
 const mjs = fs.readFileSync(path.join(root, "web/minimal.js"), "utf8");
-const css = fs.readFileSync(path.join(root, "web/minimal-screens.css"), "utf8");
+const css = fs.readFileSync(path.join(root, "web/welcome.css"), "utf8");
 const i18n = fs.readFileSync(path.join(root, "web/i18n.js"), "utf8");
 
 function check(name, condition) {
@@ -75,15 +75,15 @@ check("setup autostart writes the choice",
   js.includes('changeAutostart(event.target.checked') &&
   mjs.includes('postJSON("/api/autostart"'));
 
-check("setup uses the shared tokens", css.includes("#setup-screen") &&
-  css.includes("var(--surface)") && css.includes("var(--muted)"));
-check("setup fills the screen like the launcher",
-  css.includes("#setup-screen { display: block; padding: 26px 30px 84px") &&
-  /#setup-screen \.setup-page\s*\{[^}]*margin:\s*0 auto/.test(css));
+check("the scoped welcome stylesheet is linked", html.includes('href="/welcome.css"') &&
+  css.includes("#setup-screen .wc-grid") && css.includes("#setup-screen .wc-actions"));
+check("setup keeps scrollable content separate from its actions",
+  /#setup-screen \.ln-shell\s*\{[^}]*grid-template-rows:[^;]*minmax\(0,1fr\) auto/.test(css) &&
+  /#setup-screen \.setup-page\s*\{[^}]*overflow:\s*auto/.test(css));
 check("setup carries the brand icon", html.includes("ln-brand") &&
   /ln-brand[\s\S]{0,200}brand-icon/.test(html));
 check("setup entry motion is gated", css.includes("prefers-reduced-motion") &&
-  css.includes("opacity") && css.includes("translateY"));
+  /animation:\s*none/.test(css));
 
 for (const lang of ["en", "ru", "zh"]) {
   for (const key of ["setup.title", "setup.import", "setup.folders", "setup.launch"]) {

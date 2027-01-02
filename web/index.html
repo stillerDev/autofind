@@ -6,6 +6,7 @@
   <title>AutoFind — local search over files and screenshots</title>
   <link rel="icon" href="/icon.png">
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/welcome.css">
   <!-- The chosen wallpaper has to be on the element before the first paint, or
        every launch flashes the default photo for a frame. This duplicates the
        key and the variable names that `loadTheme` in app.js uses; there is no
@@ -57,7 +58,7 @@
      screen shows, then the host window grows around its centre and the right
      column unfolds into setup. The greeting stays: this is a welcome, not a
      wizard that hides the product until every field is filled in. -->
-<div class="onboard" id="onboard" hidden>
+<div class="onboard" id="onboard" role="dialog" aria-modal="true" aria-labelledby="onboard-title" hidden>
   <div class="onboard-controls" id="onboard-controls">
     <button type="button" data-win="hide"
             data-i18n-title="win.hide" data-i18n-aria="win.hide">
@@ -80,7 +81,7 @@
         <img class="brand-icon" src="/icon.png" alt="" width="24" height="24">
         <span>AutoFind</span>
       </div>
-      <h1 class="onboard-title" id="onboard-title" data-i18n="onboard.title">Welcome to AutoFind</h1>
+      <h1 class="onboard-title" id="onboard-title" tabindex="-1" data-i18n="onboard.title">Welcome to AutoFind</h1>
       <p class="onboard-lead" data-i18n="onboard.subtitle"></p>
 
       <section class="ob-block">
@@ -98,9 +99,9 @@
 
       <section class="ob-block">
         <div class="ob-block-head">
-          <h2 data-i18n="onboard.setupAutostart">Start with Windows</h2>
+          <h2 id="ob-autostart-label" data-i18n="onboard.setupAutostart">Start with Windows</h2>
           <label class="ob-switch">
-            <input type="checkbox" id="ob-autostart">
+            <input type="checkbox" id="ob-autostart" aria-labelledby="ob-autostart-label">
             <span class="ob-switch-track" aria-hidden="true">
               <span class="ob-switch-dot"></span>
             </span>
@@ -142,19 +143,22 @@
   </section>
 
   <section class="onboard-stage">
+    <div class="wc-classic-surface">
     <div class="onboard-greeting">
+      <div class="wc-art" aria-hidden="true"></div>
       <div class="onboard-hello" id="onboard-hello">Hello</div>
       <div class="onboard-hello-lang" id="onboard-hello-lang">English</div>
     </div>
     <div class="onboard-stage-foot">
       <p class="onboard-tagline" data-i18n="onboard.tagline"></p>
-      <div class="onboard-actions">
+      <div class="onboard-actions wc-pocket">
         <button class="btn ob-btn ghost" id="onboard-skip" type="button"
                 data-i18n="onboard.skip">Skip for now</button>
         <button class="btn primary ob-btn" id="onboard-done" type="button"
                 data-i18n="onboard.start">Start searching</button>
       </div>
       <p class="onboard-foot" data-i18n="onboard.footer"></p>
+    </div>
     </div>
   </section>
 </div>
@@ -1117,5 +1121,6 @@ warning 3</textarea></label>
 <script src="/app-search.js"></script>
 <script src="/app-user-data.js"></script>
 <script src="/app.js"></script>
+<script src="/welcome-focus.js"></script>
 </body>
 </html>

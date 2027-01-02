@@ -182,8 +182,9 @@ check("every selectable card shares the choice-card language",
 check("picker cards carry the radio dot", (html.match(/class="radio"/g) || []).length === 6);
 check("group titles are headed by icons",
   (html.match(/class="group-head"/g) || []).length === 9);
-check("launcher actions sit in the same floating pill",
-  (html.match(/class="set-bottom"/g) || []).length === 3);
+check("launcher and settings keep their original floating action pills",
+  /id="launcher-screen"[\s\S]*class="set-bottom"[\s\S]*id="launcher-start"/.test(html) &&
+  /id="settings-screen"[\s\S]*class="set-bottom"[\s\S]*id="settings-save"/.test(html));
 check("the bespoke launcher card is gone",
   !html.includes("ln-card") && !html.includes("ln-foot"));
 check("the chosen open mode is restored on load",
