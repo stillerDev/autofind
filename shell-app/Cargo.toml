@@ -28,5 +28,9 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 
+[target.'cfg(windows)'.dependencies]
+windows = "0.62"
+webview2-com = "0.39"
+
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3.0.12"

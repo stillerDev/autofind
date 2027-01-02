@@ -52,6 +52,9 @@ use tray_icon::{
 };
 use wry::WebViewBuilder;
 
+#[cfg(target_os = "windows")]
+mod window_memory;
+
 // tao removes the caption when computing the client rect but leaves WS_CAPTION
 // in the real window style, so Windows still draws a title bar. Strip it after
 // creation and tell the window manager to recompute the frame.
@@ -1683,6 +1686,8 @@ fn main() -> wry::Result<()> {
     let child_for_loop = backend_child.clone();
 
     let mut _webview: Option<wry::WebView> = None;
+    #[cfg(target_os = "windows")]
+    let memory_policy = window_memory::WindowMemory::from_env(debug);
     let mut backend_ready = false;
     let _hotkeys_manager = hotkeys_manager; // registered hotkeys live for the process
     let mut palette_mode = false;
@@ -1722,6 +1727,8 @@ fn main() -> wry::Result<()> {
                     eprintln!("[shell] backend-up {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
                 }
                 if let Some(web) = _webview.as_ref() {
+                    #[cfg(target_os = "windows")]
+                    memory_policy.wake(Some(web), false);
                     // The splash was already created while Python imported.
                     let _ = web.load_url(&url);
                     mark("navigate", t0);
@@ -1761,6 +1768,7 @@ fn main() -> wry::Result<()> {
                             mark("lazy-webview", t0);
                         }
                         let rect = tray.as_ref().and_then(|t| t.rect());
+                        memory_policy.wake(_webview.as_ref(), true);
                         animation = Some(restore_animation(hwnd, saved_rect, rect, &proxy));
                         window.set_visible(true);
                     }
@@ -1799,6 +1807,7 @@ fn main() -> wry::Result<()> {
                                 mark("lazy-webview", t0);
                             }
                             let rect = tray.as_ref().and_then(|t| t.rect());
+                            memory_policy.wake(_webview.as_ref(), true);
                             animation = Some(restore_animation(hwnd, target, rect, &proxy));
                             window.set_visible(true);
                         }
@@ -1814,6 +1823,10 @@ fn main() -> wry::Result<()> {
             }
             Event::UserEvent(UserEvent::ScreenshotSaved { path, indexed }) => {
                 if let Some(web) = _webview.as_ref() {
+                    // Preserve the screenshot fallback indexing script, even
+                    // when the user has not reopened a parked window.
+                    #[cfg(target_os = "windows")]
+                    memory_policy.wake(Some(web), false);
                     let escaped = escape_js(&path);
                     let script = format!(
                         "window.__autofindLastScreenshot = {{ path: \"{escaped}\", indexed: {indexed} }}; \
@@ -1843,6 +1856,7 @@ fn main() -> wry::Result<()> {
                         animation = None;
                         if finished.kind == AnimKind::Collapse {
                             window.set_visible(false);
+                            memory_policy.park(_webview.as_ref());
                             native::alpha(hwnd, 255);
                             native::place(hwnd, finished.restore.0, finished.restore.1,
                                           finished.restore.2, finished.restore.3);
@@ -1949,6 +1963,7 @@ fn main() -> wry::Result<()> {
                         _webview = build_main_webview(&window, &proxy, port, &url, !backend_ready);
                         mark("lazy-webview", t0);
                     }
+                    memory_policy.wake(_webview.as_ref(), true);
                     match plan_show(animation, window.is_visible(), palette_mode, saved_rect) {
                         ShowAction::Wait => {}
                         ShowAction::Focus => {
