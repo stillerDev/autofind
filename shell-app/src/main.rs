@@ -54,6 +54,9 @@ use wry::WebViewBuilder;
 
 #[cfg(target_os = "windows")]
 mod window_memory;
+mod notification_lifecycle;
+use notification_lifecycle::{Action as NotifyAction, Lifecycle as NotifyLifecycle,
+    Message as NotifyMessage, Timer as NotifyTimer};
 
 // tao removes the caption when computing the client rect but leaves WS_CAPTION
 // in the real window style, so Windows still draws a title bar. Strip it after
@@ -199,8 +202,8 @@ enum UserEvent {
     Ready,
     Drag,
     Tick,
-    NotifyClose,
-    NotifyRestart,
+    NotifyIpc(u64, NotifyMessage), // instance + document message
+    NotifyTimer(u64, NotifyTimer), // presentation generation + phase
     HotkeyToggle,
     HotkeyPalette,
     Screenshot,
@@ -408,6 +411,7 @@ fn build_notify(
     target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
     proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
     position: (i32, i32),
+    instance: u64,
 ) -> Option<(tao::window::Window, wry::WebView)> {
     let window = WindowBuilder::new()
         .with_title("AutoFind notification")
@@ -427,8 +431,7 @@ fn build_notify(
     native::enable_alpha(handle);
     native::alpha(handle, 0);
     window.set_visible(false);
-    let close_proxy = proxy.clone();
-    let open_proxy = proxy.clone();
+    let ipc_proxy = proxy.clone();
     // The web UI follows the system language; the notification must not be
     // the one surface stuck in Russian. AUTOFIND_LANG lets the launcher
     // override it for users whose locale and UI language differ.
@@ -451,15 +454,171 @@ fn build_notify(
         .with_html(html)
         .with_transparent(true)
         .with_ipc_handler(move |request: wry::http::Request<String>| {
-            match request.body().as_str() {
-                "close" => { let _ = close_proxy.send_event(UserEvent::NotifyClose); }
-                "open" => { let _ = open_proxy.send_event(UserEvent::Show); }
-                _ => {}
+            if let Some(message) = NotifyMessage::parse(request.body()) {
+                let _ = ipc_proxy.send_event(UserEvent::NotifyIpc(instance, message));
             }
         })
         .build(&window)
         .ok()?;
     Some((window, web))
+}
+
+/// A delayed event owns only an integer token and a proxy, never a HWND.
+fn schedule_notify(
+    proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
+    generation: u64,
+    timer: NotifyTimer,
+    delay_ms: u64,
+) {
+    let proxy = proxy.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(delay_ms));
+        let _ = proxy.send_event(UserEvent::NotifyTimer(generation, timer));
+    });
+}
+
+#[cfg(target_os = "windows")]
+struct TrayNotification {
+    popup: Option<(tao::window::Window, wry::WebView)>,
+    lifecycle: NotifyLifecycle,
+    release_on_dismiss: bool,
+    debug: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl TrayNotification {
+    fn new(release_on_dismiss: bool, debug: bool) -> Self {
+        Self { popup: None, lifecycle: NotifyLifecycle::default(), release_on_dismiss, debug }
+    }
+
+    fn start(
+        &mut self,
+        target: &tao::event_loop::EventLoopWindowTarget<UserEvent>,
+        proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
+        position: (i32, i32),
+    ) -> bool {
+        self.dismiss();
+        if self.popup.is_none() {
+            let instance = self.lifecycle.new_instance();
+            self.popup = build_notify(target, proxy, position, instance);
+            if self.popup.is_none() {
+                self.lifecycle.dispose();
+                return false;
+            }
+        }
+        let Some(generation) = self.lifecycle.begin(position) else {
+            self.dispose();
+            return false;
+        };
+        schedule_notify(proxy, generation, NotifyTimer::Position, 80);
+        if self.debug {
+            eprintln!("[shell] notify-scheduled generation={generation}");
+        }
+        true
+    }
+
+    fn owns_window(&self, id: tao::window::WindowId) -> bool {
+        self.popup.as_ref().is_some_and(|(window, _)| window.id() == id)
+    }
+
+    fn dismiss(&mut self) {
+        // Cancel first: any IPC already queued is no longer authorized to
+        // change the window, even while Close() pumps its own COM messages.
+        self.lifecycle.cancel();
+        if self.release_on_dismiss {
+            self.dispose();
+        } else if let Some((window, web)) = self.popup.as_ref() {
+            native::hide_popup(window.hwnd() as native::Hwnd);
+            let _ = web.evaluate_script("window.__afNotifyCancel && window.__afNotifyCancel()");
+            if self.debug {
+                eprintln!("[shell] notify-dismiss released=false");
+            }
+        }
+    }
+
+    fn dispose(&mut self) {
+        self.lifecycle.dispose();
+        if let Some((window, web)) = self.popup.take() {
+            native::hide_popup(window.hwnd() as native::Hwnd);
+            // wry's Drop calls Controller.Close and detaches the parent
+            // subclass. The parent HWND must remain valid until that returns.
+            drop(web);
+            drop(window);
+            if self.debug {
+                eprintln!("[shell] notify-dismiss released=true");
+            }
+        }
+    }
+
+    /// Returns false only when the caller should use the existing balloon.
+    fn apply(
+        &mut self, action: NotifyAction,
+        proxy: &tao::event_loop::EventLoopProxy<UserEvent>,
+    ) -> bool {
+        match action {
+            NotifyAction::Ignore => true,
+            NotifyAction::Fallback => {
+                self.dispose();
+                false
+            }
+            NotifyAction::Position(generation, (x, y)) => {
+                let Some((window, _)) = self.popup.as_ref() else { return true };
+                let handle = window.hwnd() as native::Hwnd;
+                native::alpha(handle, 0);
+                // Keep the original invisible move/show, then move again
+                // after ShowWindow applied tao's cached placement.
+                unsafe {
+                    native::MoveWindow(handle, x, y, 340, 132, 1);
+                    native::ShowWindow(handle, native::SW_SHOW);
+                }
+                schedule_notify(proxy, generation, NotifyTimer::Reveal, 40);
+                true
+            }
+            NotifyAction::WaitForPage(generation, (x, y)) => {
+                if let Some((window, _)) = self.popup.as_ref() {
+                    unsafe { native::MoveWindow(window.hwnd() as native::Hwnd, x, y, 340, 132, 1); }
+                    schedule_notify(proxy, generation, NotifyTimer::PageTimeout, 3000);
+                }
+                true
+            }
+            NotifyAction::Reveal(generation, (x, y)) => {
+                let Some((window, web)) = self.popup.as_ref() else { return true };
+                let handle = window.hwnd() as native::Hwnd;
+                unsafe { native::MoveWindow(handle, x, y, 340, 132, 1); }
+                // The ready handshake guarantees the restart function exists.
+                // Pass a string so JavaScript does not round a u64 token.
+                let script = format!("window.__afNotifyRestart('{}')", generation);
+                if web.evaluate_script(&script).is_err() {
+                    self.dispose();
+                    return false;
+                }
+                native::alpha(handle, 255);
+                if self.debug {
+                    eprintln!("[shell] notify-shown generation={generation}");
+                }
+                true
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for TrayNotification {
+    fn drop(&mut self) {
+        self.dispose();
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn notify_balloon(tray: Option<&tray_icon::TrayIcon>) {
+    if let Some(tray) = tray {
+        let body = if ui_is_russian() {
+            "AutoFind продолжает работать. Значок — у часов или среди скрытых значков."
+        } else {
+            "AutoFind keeps running. Find its icon by the clock or in hidden icons."
+        };
+        tray_notification(tray.window_handle(), "AutoFind", body);
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1702,12 +1861,26 @@ fn main() -> wry::Result<()> {
     let mut animation: Option<WindowAnimation> = None;
     #[cfg(not(target_os = "windows"))]
     let mut animation: Option<WindowAnimation> = None;
-    // Lazily created on the first collapse: a second WebView2 controller costs
-    // startup time, and most sessions never need the popup.
-    let mut notify: Option<(tao::window::Window, wry::WebView)> = None;
+    // Lazily created on collapse. The experimental release flag affects only
+    // the auxiliary notification controller, never the main document.
+    #[cfg(target_os = "windows")]
+    let mut notify = TrayNotification::new(env_flag("AUTOFIND_RELEASE_NOTIFY_WEBVIEW"), debug);
 
     event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
+        // A current popup's Open button follows the normal Show path in
+        // the SAME dispatch, not a second queued event that could run after
+        // a newer collapse or another notification's Open message.
+        #[cfg(target_os = "windows")]
+        let event = match event {
+            Event::UserEvent(UserEvent::NotifyIpc(instance, NotifyMessage::Open(generation))) => {
+                if !notify.lifecycle.accepts_ipc(instance, generation) {
+                    return;
+                }
+                Event::UserEvent(UserEvent::Show)
+            }
+            event => event,
+        };
         match event {
             Event::NewEvents(StartCause::Init) => {
                 mark("init-enter", t0);
@@ -1762,6 +1935,7 @@ fn main() -> wry::Result<()> {
                         let rect = tray.as_ref().and_then(|t| t.rect());
                         animation = collapse_animation(hwnd, rect, &mut saved_rect, palette_mode, &proxy);
                     } else {
+                        notify.dismiss();
                         palette_mode = false;
                         if lazy_hidden && _webview.is_none() {
                             _webview = build_main_webview(&window, &proxy, port, &url, !backend_ready);
@@ -1777,6 +1951,7 @@ fn main() -> wry::Result<()> {
             Event::UserEvent(UserEvent::HotkeyPalette) => {
                 #[cfg(target_os = "windows")]
                 if animation.is_none() {
+                    notify.dismiss();
                     // The palette belongs to the display under the cursor,
                     // not the display that last held the main window.
                     let target = palette_rect(monitor_at_cursor(target.available_monitors())
@@ -1836,16 +2011,28 @@ fn main() -> wry::Result<()> {
                     let _ = web.evaluate_script(&script);
                 }
             }
-            Event::UserEvent(UserEvent::NotifyRestart) => {
-                if let Some((_, web)) = notify.as_ref() {
-                    let _ = web.evaluate_script(
-                        "window.__afNotifyRestart && window.__afNotifyRestart()",
-                    );
+            Event::UserEvent(UserEvent::NotifyIpc(instance, NotifyMessage::Ready)) => {
+                #[cfg(target_os = "windows")]
+                {
+                    let action = notify.lifecycle.ready(instance);
+                    if !notify.apply(action, &proxy) {
+                        notify_balloon(tray.as_ref());
+                    }
                 }
             }
-            Event::UserEvent(UserEvent::NotifyClose) => {
-                if let Some((popup, _)) = notify.as_ref() {
-                    native::hide_popup(popup.hwnd() as native::Hwnd);
+            Event::UserEvent(UserEvent::NotifyIpc(instance, NotifyMessage::Close(generation))) => {
+                #[cfg(target_os = "windows")]
+                if notify.lifecycle.accepts_ipc(instance, generation) {
+                    notify.dismiss();
+                }
+            }
+            Event::UserEvent(UserEvent::NotifyTimer(generation, timer)) => {
+                #[cfg(target_os = "windows")]
+                {
+                    let action = notify.lifecycle.timer(generation, timer);
+                    if !notify.apply(action, &proxy) {
+                        notify_balloon(tray.as_ref());
+                    }
                 }
             }
             Event::UserEvent(UserEvent::Tick) => {
@@ -1869,52 +2056,13 @@ fn main() -> wry::Result<()> {
                                 let monitor = monitor_at_cursor(target.available_monitors())
                                     .or_else(|| window.current_monitor());
                                 let (x, y) = notify_position(icon, monitor);
-                                if notify.is_none() {
-                                    notify = build_notify(target, &proxy, (x, y));
-                                }
-                                if let Some((popup, _)) = notify.as_ref() {
-                                    let hwnd_bits = popup.hwnd() as usize;
-                                    let restart_proxy = proxy.clone();
-                                    // Move while still hidden, then show directly:
-                                    // no centred blank frame is ever painted.
-                                    thread::spawn(move || {
-                                        thread::sleep(Duration::from_millis(80));
-                                        unsafe {
-                                            native::MoveWindow(
-                                                hwnd_bits as native::Hwnd, x, y, 340, 132, 1,
-                                            );
-                                            native::ShowWindow(
-                                                hwnd_bits as native::Hwnd, native::SW_SHOW,
-                                            );
-                                        }
-                                        // ShowWindow applies tao's cached centre
-                                        // position; move the now-visible window,
-                                        // still at alpha 0, then reveal it.
-                                        thread::sleep(Duration::from_millis(40));
-                                        unsafe {
-                                            native::MoveWindow(
-                                                hwnd_bits as native::Hwnd, x, y, 340, 132, 1,
-                                            );
-                                        }
-                                        native::alpha(hwnd_bits as native::Hwnd, 255);
-                                        let _ = restart_proxy.send_event(UserEvent::NotifyRestart);
-                                    });
-                                } else if let Some(tray) = tray.as_ref() {
-                                    // Fallback: the native balloon if the card
-                                    // could not be created.
-                                    let body = if ui_is_russian() {
-                                        "AutoFind продолжает работать. Значок — у часов или среди скрытых значков."
-                                    } else {
-                                        "AutoFind keeps running. Find its icon by the clock or in hidden icons."
-                                    };
-                                    tray_notification(tray.window_handle(), "AutoFind", body);
+                                if !notify.start(target, &proxy, (x, y)) {
+                                    notify_balloon(tray.as_ref());
                                 }
                             }
                             #[cfg(target_os = "windows")]
                             if quiet {
-                                if let Some((popup, _)) = notify.as_ref() {
-                                    native::hide_popup(popup.hwnd() as native::Hwnd);
-                                }
+                                notify.dismiss();
                             }
                         } else {
                             window.set_visible(true);
@@ -1956,9 +2104,7 @@ fn main() -> wry::Result<()> {
             })) => {
                 #[cfg(target_os = "windows")]
                 {
-                    if let Some((popup, _)) = notify.as_ref() {
-                        native::hide_popup(popup.hwnd() as native::Hwnd);
-                    }
+                    notify.dismiss();
                     if lazy_hidden && _webview.is_none() {
                         _webview = build_main_webview(&window, &proxy, port, &url, !backend_ready);
                         mark("lazy-webview", t0);
@@ -2001,7 +2147,11 @@ fn main() -> wry::Result<()> {
                 { window.set_visible(true); window.set_focus(); }
             }
             Event::UserEvent(UserEvent::Menu(event)) => match event.id.as_ref() {
-                "quit" => *control_flow = ControlFlow::Exit,
+                "quit" => {
+                    #[cfg(target_os = "windows")]
+                    notify.dispose();
+                    *control_flow = ControlFlow::Exit;
+                }
                 "hide" => {
                     #[cfg(target_os = "windows")]
                     {
@@ -2016,12 +2166,26 @@ fn main() -> wry::Result<()> {
                 }
                 _ => {}
             },
-            Event::UserEvent(UserEvent::Quit) => *control_flow = ControlFlow::Exit,
+            Event::UserEvent(UserEvent::Quit) => {
+                #[cfg(target_os = "windows")]
+                notify.dispose();
+                *control_flow = ControlFlow::Exit;
+            }
             Event::UserEvent(UserEvent::CloseMode(quit)) => quit_on_close = quit,
             Event::WindowEvent {
+                window_id,
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                // A notification's native close must not minimize or quit the
+                // main application. Unknown/stale window IDs are ignored.
+                if window_id != window.id() {
+                    #[cfg(target_os = "windows")]
+                    if notify.owns_window(window_id) {
+                        notify.dismiss();
+                    }
+                    return;
+                }
                 // System close (Alt+F4 or native X) follows the same selected
                 // mode as the web window chrome. Launcher mode remains resident;
                 // explicit Window mode and AUTOFIND_NO_TRAY exit.
@@ -2035,9 +2199,13 @@ fn main() -> wry::Result<()> {
                 }
                 #[cfg(not(target_os = "windows"))]
                 { let _ = &tray; }
+                #[cfg(target_os = "windows")]
+                notify.dispose();
                 *control_flow = ControlFlow::Exit;
             }
             Event::LoopDestroyed => {
+                #[cfg(target_os = "windows")]
+                notify.dispose();
                 // `event_loop.run` never returns, so this is the only place
                 // that can stop the supervisor and release the port.
                 shutdown_for_loop.store(true, Ordering::Relaxed);

@@ -97,28 +97,50 @@
 <script>
   const card = document.getElementById('card');
   const post = (m) => { try { window.ipc.postMessage(m); } catch (e) {} };
+  let generation = null;
   let closing = false;
   let timer = 0;
+  let closeTimer = 0;
+  let frame = 0;
+  function cancel() {
+    generation = null;
+    closing = false;
+    clearTimeout(timer);
+    clearTimeout(closeTimer);
+    cancelAnimationFrame(frame);
+    card.classList.remove('in', 'out');
+  }
   function close() {
-    if (closing) return;
+    if (closing || generation === null) return;
     closing = true;
+    clearTimeout(timer);
+    const current = generation;
     card.classList.remove('in');
     card.classList.add('out');
-    setTimeout(() => post('close'), 180);
+    closeTimer = setTimeout(() => {
+      if (generation === current) post('close:' + current);
+    }, 180);
   }
-  // The same WebView is shown again on the next collapse. Restart the card and
-  // its timer from the host instead of relying on a one-shot page load.
-  window.__afNotifyRestart = function () {
-    closing = false;
-    card.classList.remove('out');
-    clearTimeout(timer);
-    requestAnimationFrame(() => card.classList.add('in'));
-    timer = setTimeout(close, 4200);
+  // The host waits until this document is ready and the popup is positioned.
+  // Both a reused document and a newly created one use exactly the same timer
+  // and animations. Every renderer callback belongs to one presentation.
+  window.__afNotifyCancel = cancel;
+  window.__afNotifyRestart = function (token) {
+    cancel();
+    generation = String(token);
+    const current = generation;
+    frame = requestAnimationFrame(() => {
+      if (generation === current) card.classList.add('in');
+    });
+    timer = setTimeout(() => {
+      if (generation === current) close();
+    }, 4200);
   };
-  document.getElementById('open').addEventListener('click', () => post('open'));
+  document.getElementById('open').addEventListener('click', () => {
+    if (generation !== null) post('open:' + generation);
+  });
   document.getElementById('close').addEventListener('click', close);
-  requestAnimationFrame(() => card.classList.add('in'));
-  timer = setTimeout(close, 4200);
+  post('ready');
 </script>
 </body>
 </html>
