@@ -215,22 +215,19 @@ def _glob_predicate(pattern: str) -> Callable[[str], bool]:
     """A plain function for the glob shapes the shipped categories use.
 
     `fnmatch.fnmatch` runs a compiled regex for every pattern of every row;
-    a 52k-file privacy scan paid that twice per endpoint. Every shipped
-    pattern is an exact name, a prefix, a suffix or a substring, so a direct
-    string test is exact. Anything with `?` or `[` falls back to fnmatch so a
+    a 52k-file privacy scan paid that twice per endpoint. Exact names and a single
+    prefix/suffix star use direct string tests. Interior stars need the full
+    glob even when there is only one of them. Anything with `?` or `[` falls back to fnmatch so a
     future pattern cannot silently change meaning.
     """
     if "?" in pattern or "[" in pattern:
         return lambda name: fnmatch.fnmatch(name, pattern)
-    if pattern.count("*") > 1:
-        # An interior wildcard ("*dump*.sql") is neither a prefix nor a
-        # suffix; reading it as one silently matched nothing. Translate the
-        # glob once at build time instead of compiling a regex per file.
+    stars = pattern.count("*")
+    if stars > 1 or (stars == 1 and not pattern.startswith("*") and not pattern.endswith("*")):
+        # A wildcard between literals (clipboard*.db) is not a literal name.
+        # Compile these or compound globs once, preserving fnmatch semantics.
         rx = re.compile(fnmatch.translate(pattern))
         return lambda name: rx.match(name) is not None
-    if pattern.startswith("*") and pattern.endswith("*") and len(pattern) > 2:
-        needle = pattern[1:-1]
-        return lambda name: needle in name
     if pattern.startswith("*"):
         needle = pattern[1:]
         return lambda name: name.endswith(needle)

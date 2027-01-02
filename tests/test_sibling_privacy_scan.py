@@ -42,6 +42,7 @@ def test_child_reason_and_rule_precedence(cats):
             "/Private Keys/Secrets", "some/dir//.config", "parent.with.dots"]
     names = ["work.txt", "secret.py", "password.txt", "wallet.dat", ".netrc", "A.SQL.GZ",
              "password.seed.phrase.mbox", "report.password.txt", "sample_dump1.sql",
+             "clipboard.db", "clipboard-history.db", "my-clipboard.db", "clipboard.md",
              "config.json.bak", "USER DATA", "prefs.db", "Straße.TXT", "lower\\part\\s",
              "sub\\credentials\\hello.txt", "real\nfile.py", ""]
     # Each shipped substring: match inside parent, across boundary, and at suffix of basename.
@@ -66,3 +67,25 @@ def test_scanner_reports_same_reasons_for_refused_files(tmp_path):
     assert sorted(notices) == sorted(
         (str(p), reason) for p in folder.iterdir() if (reason := reference(p, None))
     )
+
+def test_declared_clipboard_glob_is_applied_before_sniffing(tmp_path, monkeypatch):
+    from core import scanner
+
+    names = ("Clipboard-History.DB", "clipboard.db", "my-clipboard.db", "clipboard-notes.txt")
+    for name in names:
+        (tmp_path / name).write_bytes(b"synthetic clipboard fixture " * 3)
+    assert "clipboard*.db" in privacy.describe()["sensitive_files"]
+    probed = []
+    sniff = scanner._is_probably_text
+
+    def track(path):
+        probed.append(os.path.basename(path).lower())
+        return sniff(path)
+
+    monkeypatch.setattr(scanner, "_is_probably_text", track)
+    skipped = []
+    found = list(iter_entries([tmp_path], categories={"clipboard"}, skipped=skipped))
+    assert {os.path.basename(e.path) for e in found} == set(names[2:])
+    assert {os.path.basename(path): reason for path, reason in skipped} == dict.fromkeys(names[:2], "filename matches 'clipboard*.db'")
+    assert probed == ["my-clipboard.db"]
+    assert {os.path.basename(e.path) for e in iter_entries([tmp_path], categories=set())} == set(names)
