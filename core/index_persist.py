@@ -37,10 +37,21 @@ def store_prepared(
     store: Store,
     stats: IndexStats,
     allow_stale_rename: bool = True,
-    *, force: bool = False,
+    *, force: bool = False, atomic: bool = True,
 ) -> str:
+    """Persist one prepared payload.
+
+    `atomic=False` is only for a caller that already owns a batch savepoint
+    and restores the stats counters, new-path markers and SQLite state
+    itself if any file in that batch fails.
+    """
     if isinstance(prepared, FileResult) and prepared.outcome == "error":
         return _store_prepared(entry, prepared, store, stats, allow_stale_rename, force=force)
+    if not atomic:
+        try:
+            return _store_prepared(entry, prepared, store, stats, allow_stale_rename, force=force)
+        finally:
+            store.end_new(entry.path)
     try:
         with atomic_file_write(store, stats):
             return _store_prepared(entry, prepared, store, stats, allow_stale_rename, force=force)

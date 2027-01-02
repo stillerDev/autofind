@@ -398,19 +398,22 @@ def _run_extraction_stream(
         for _, entry in jobs:
             _check_cancel(cancel_check)
             ready.append((entry, _prepare_text_file(entry, config, store, embedder, prepared_cache=prepared_cache)))
-        for entry, result in ready:
-            store_result(entry, result)
+        store_results(ready)
+
+    def prepare_result(entry, result):
+        if not isinstance(result, FileResult):
+            result = FileResult.from_payload(entry.kind, result)
+        for key, value in (result.get("timing") or {}).items():
+            stats.timings[key] = stats.timings.get(key, 0.0) + float(value)
+        if result.outcome != "error":
+            assert_snapshot_current(entry)
+        return result
 
     def store_result(entry, result):
         _check_cancel(cancel_check)
         mark = time.perf_counter()
         try:
-            if not isinstance(result, FileResult):
-                result = FileResult.from_payload(entry.kind, result)
-            for key, value in (result.get("timing") or {}).items():
-                stats.timings[key] = stats.timings.get(key, 0.0) + float(value)
-            if result.outcome != "error":
-                assert_snapshot_current(entry)
+            result = prepare_result(entry, result)
             status = _store_prepared(entry, result, store, stats, allow_stale_rename)
         except PreparedReuseInvalid:
             # The worker omitted the body based on a stale digest hint.
@@ -432,6 +435,75 @@ def _run_extraction_stream(
             store.end_new(entry.path)
         stats.timings["store"] = stats.timings.get("store", 0.0) + time.perf_counter() - mark
         report(entry, status)
+
+    batch_file_writes = os.environ.get("AUTOFIND_BATCH_FILE_WRITES", "0") == "1"
+    stat_counters = ("indexed", "skipped", "chunks", "images", "symbols",
+                     "duplicates", "ocr_empty", "failed")
+
+    def store_results(items):
+        """Persist a prepared batch under one savepoint, replaying per file on failure.
+
+        One SQLite SAVEPOINT/RELEASE pair per file costs more than the rows
+        themselves on a fresh index. A batch shares one savepoint; if any
+        file raises (a rejected insert, a stale reuse hint, cancellation),
+        the batch savepoint is rolled back and the same items are replayed
+        through `store_result`, whose per-file savepoint isolates exactly the
+        failing file as before. Default off: `AUTOFIND_BATCH_FILE_WRITES=1`.
+        """
+        items = list(items)
+        if len(items) <= 1 or not batch_file_writes:
+            for entry, result in items:
+                store_result(entry, result)
+            return
+        pending = store._pending_fts_rows
+        pending_count = len(pending)
+        new_flags = [(entry.path, store.is_new(entry.path)) for entry, _ in items]
+        counters = {name: getattr(stats, name) for name in stat_counters}
+        errors_len = len(stats.errors)
+        timings = dict(stats.timings)
+        store._begin_write()
+        store.conn.execute("SAVEPOINT autofind_file_batch")
+        statuses = []
+        try:
+            for entry, result in items:
+                _check_cancel(cancel_check)
+                mark = time.perf_counter()
+                try:
+                    prepared = prepare_result(entry, result)
+                    status = _store_prepared(
+                        entry, prepared, store, stats, allow_stale_rename, atomic=False,
+                    )
+                finally:
+                    store.end_new(entry.path)
+                stats.timings["store"] = stats.timings.get("store", 0.0) + time.perf_counter() - mark
+                statuses.append((entry, status))
+            store.conn.execute("RELEASE autofind_file_batch")
+        except BaseException:
+            try:
+                store.conn.execute("ROLLBACK TO autofind_file_batch")
+                store.conn.execute("RELEASE autofind_file_batch")
+            except sqlite3.Error as rollback_error:
+                # SQLITE_FULL/ROLLBACK may have aborted the whole batch.
+                store.rollback()
+                raise FileWriteTransactionLost("SQLite lost the indexing batch") from rollback_error
+            del pending[pending_count:]
+            store._pending_fts_rows = pending
+            store._invalidate_vectors()
+            for name, value in counters.items():
+                setattr(stats, name, value)
+            stats.timings.clear()
+            stats.timings.update(timings)
+            del stats.errors[errors_len:]
+            for path, flag in new_flags:
+                if flag:
+                    store.mark_new(path)
+                else:
+                    store.end_new(path)
+            for entry, result in items:
+                store_result(entry, result)
+            return
+        for entry, status in statuses:
+            report(entry, status)
 
     def batch_for(jobs):
         if len(jobs) == 1 and jobs[0][1].kind == "image":
@@ -542,8 +614,10 @@ def _run_extraction_stream(
                     batch = [batch]
                 if not isinstance(batch, (list, tuple)):
                     batch = []
-                for (_, entry), prepared in zip(jobs, batch, strict=False):
-                    store_result(entry, prepared)
+                store_results([
+                    (entry, prepared)
+                    for (_, entry), prepared in zip(jobs, batch, strict=False)
+                ])
                 # A short/malformed result cannot silently lose source files.
                 store_sequential_batch(jobs[len(batch):])
         if pool is None:

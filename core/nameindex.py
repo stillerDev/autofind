@@ -304,6 +304,8 @@ class NameIndex:
     """
 
     __slots__ = (
+        "_blob_views",
+        "_fast_slice",
         "_kinds_view",
         "_lowered_view",
         "_name_order",
@@ -364,6 +366,8 @@ class NameIndex:
         self._scope_order = None
         self._scope_lock = threading.Lock()
         self._kinds_view = None
+        self._blob_views: dict[int, tuple[object, memoryview]] = {}
+        self._fast_slice = os.environ.get("AUTOFIND_FAST_NAME_SLICE", "0") == "1"
 
         count = len(ids)
 
@@ -574,6 +578,8 @@ class NameIndex:
         index._scope_order = None
         index._scope_lock = threading.Lock()
         index._kinds_view = None
+        index._blob_views: dict[int, tuple[object, memoryview]] = {}
+        index._fast_slice = os.environ.get("AUTOFIND_FAST_NAME_SLICE", "0") == "1"
         if blobs is not None:
             index.blob, index.name_blob, index.path_blob, index.path_lower_blob = blobs
             index.blob_array = index.blob
@@ -607,6 +613,17 @@ class NameIndex:
         """One record out of a blob. The blobs are uint8 arrays (mmapped when
         they came from the sidecar companion), so the slice is copied into
         bytes first — a record is tens of bytes, never the blob."""
+        if self._fast_slice:
+            # Slicing a NumPy memmap allocates a view object and runs its
+            # finalizer for every record. A cached memoryview reads the same
+            # bytes directly and keeps the file-backed mapping unchanged.
+            entry = self._blob_views.get(id(buf))
+            if entry is not None and entry[0] is buf:
+                return entry[1][start:end].tobytes().rstrip(b"\x00")
+            view = memoryview(buf)
+            if view.ndim == 1 and view.c_contiguous and view.format == "B":
+                self._blob_views[id(buf)] = (buf, view)
+                return view[start:end].tobytes().rstrip(b"\x00")
         return bytes(buf[start:end]).rstrip(b"\x00")
 
     def name(self, position: int) -> str:

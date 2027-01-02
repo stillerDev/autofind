@@ -11,10 +11,9 @@ from core.store import Store
 
 
 def revision(store):
-    row = store.conn.execute(
-        "SELECT value FROM meta WHERE key='bm25_content_revision'"
-    ).fetchone()
-    return row[0] if row else None
+    # Public reader: it flushes a deferred opt-in revision advance first, so
+    # the same assertion holds with and without AUTOFIND_BATCH_CONTENT_REVISION.
+    return store.get_meta("bm25_content_revision")
 
 
 def clocks(store):

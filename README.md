@@ -121,8 +121,11 @@ settings directly.
 | `AutoFind.bat` | Regular application and normal profile. |
 | `AutoFind-Turbo-Design.cmd` | Balanced experimental profile: Rust fuzzy/hashing, scoped names, content recall and bounded query plan. |
 | `AutoFind-Turbo-Design-Max.cmd` | Additional experimental RAM filter, header slicing, weighted batches, generation clock/batching and connection-local WAL tuning. |
+| `AutoFind-RND-RAM.cmd` | W112 low-memory research profile. Enables bounded Indra CJK OCR sub-batches alongside the existing opt-in memory controls. |
 
 Both Turbo scripts use port 18981, a separate `.qa-user-home` profile and no tray or global hotkey. Close one before opening the other. They do not reuse the normal index; compare quality, latency, memory and writes on the same corpus before choosing Max.
+
+The W112 RAM launcher uses port 18982 and a separate `.qa-rnd-user-home` profile. The CJK batch option is off in other launchers. In a Windows CPU run on a mixed 4400×3400 screenshot, peak working set fell from 1710.2 to 578.6 MiB (−66%); persisted OCR text, thumbnail, hashes, chunk spans and vectors matched. This is a workload-specific result, not a general process-memory cap or a guarantee for other model/runtime builds. The same W112 verification run passed 2,460 Python tests, 312 JavaScript tests, 1,445 RAM-profile tests and 39 native checks.
 
 ### Building from source
 
@@ -787,6 +790,12 @@ Environment variables:
 | `AUTOFIND_NATIVE_CRT` | with `afnative` loaded, use its older CRT reader instead of the Win32 reader (for A/B measurements) |
 | `AUTOFIND_NICE=1` | lower the indexing process to below-normal priority |
 | `AUTOFIND_FAST_INDEX=1` | `synchronous=OFF` for a Store connection; `autofind index` sets it itself for that run, the server keeps `NORMAL` |
+| `AUTOFIND_NATIVE_HASHING=1` | opt-in Rust `af_hashing` vectors when the DLL is present (exact vector parity tested; Python fallback otherwise) |
+| `AUTOFIND_FAST_NAME_SLICE=1` | opt-in cached `memoryview` reads of name-index name/path records (same results; faster listing/filter queries) |
+| `AUTOFIND_DEFER_SMALL_SNIPPETS=1` | opt-in decoding of snippet text only for the visible rows of small-pool queries (same result payload) |
+| `AUTOFIND_RAW_NEW_PATH=1` | opt-in exact-path keys for the fresh-index new-path marker; a miss falls back to the database conflict check |
+| `AUTOFIND_BATCH_FILE_WRITES=1` | opt-in single SQLite savepoint per prepared batch, replaying per file on failure (same rows, faster fresh index) |
+| `AUTOFIND_BATCH_CONTENT_REVISION=1` | opt-in one `bm25_content_revision` marker write per transaction; Store readers flush it before reading, raw SQL sees it at commit |
 | `AUTOFIND_SHOW_TIMINGS` | `autofind index` prints the per-stage timings |
 | `AUTOFIND_KEEP_TEMP_MAX_AGE` | seconds before an abandoned updater staging directory counts as stale (default 86400) |
 | `AUTOFIND_GRACE_SECONDS` | seconds during which `.part` files are never removed (default 3600) |
