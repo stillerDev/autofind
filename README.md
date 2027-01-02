@@ -797,6 +797,7 @@ Environment variables:
 | `AUTOFIND_BATCH_FILE_WRITES=1` | opt-in single SQLite savepoint per prepared batch for quiet offline indexing (`index --quiet`); observable/cancellable runs keep per-file writes |
 | `AUTOFIND_BATCH_CONTENT_REVISION=1` | opt-in one `bm25_content_revision` marker write per transaction; Store readers flush it before reading, raw SQL sees it at commit |
 | `AUTOFIND_NATIVE_LISTING=1` | opt-in exact native Rust top-k for broad metadata listings and numeric ties; [measurements and build recipe](native/listing/README.md) |
+| `AUTOFIND_NATIVE_TAB_MASKS=1` | opt-in packed Rust filename-mask filtering for broad unsealed metadata listings; [Windows HTTP measurements and guards](docs/decisions/native-tab-masks.md) |
 | `AUTOFIND_LAZY_LISTING_PAGE=1` | opt-in hydrate only visible hits for grouped read-only metadata listings; [benchmarks and guards](docs/decisions/lazy-listing-page.md) |
 | `AUTOFIND_BORROW_WINDOWS_OCR_RGB=1` | opt-in lower peak memory for large decoded RGB images with built-in Windows OCR on verified Pillow 12.0.0; [decision and measurements](docs/decisions/borrow-windows-ocr-rgb.md) |
 | `AUTOFIND_RETAIN_VERIFIED_BLOB=1` | opt-in keep identical packed non-text blobs of at least 4 KiB only after byte-exact proof (less write amplification; sealed/force unchanged) |

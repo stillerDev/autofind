@@ -423,3 +423,11 @@ cd shell-app && cargo check --locked
 - **Core-Write:** подготовка документов, date receipts, пакетирование поколений, optional WAL и сокращение ненужной записи.
 - **Turbo Design:** новый тёмный каталог, PNG и Quick Look, условное сравнение Kensaku; исходники интегрированы в main.
 - **W112:** отдельный opt-in RAM-профиль с bounded CJK OCR batching; точный паритет зафиксирован для проверенного CPU-пака и конкретного смешанного скриншота, более широкие исследования продолжаются.
+
+
+## Local R&D W123 (2027-01-02; not published to main)
+
+- Native filename masks: 28.17 to 7.02 ms for `photo_*.png` (24,576 synthetic rows, 96 exact HTTP comparisons); narrow/unsupported and sealed cases retain existing search. Opt-in listing profiles. [ADR](docs/decisions/native-tab-masks.md)
+- First-index privacy scanning: 626.8 to 587.7 ms on 4,096 generated files; 592.5 to 538.7 ms with 96 exclusions, exact index/search parity. Directory-resolved rules are reused per sibling listing. [ADR](docs/decisions/sibling-privacy-scan.md)
+- Cancellation during sparse/filtered walks, uncertain watcher stat handling, malformed index/watch roots, missing onboarding folders, and clipboard wildcard protection. No personal index was used for experiments.
+- Validation: 2,611 Python tests passed/3 skipped; 317 JS tests passed; Ruff, mypy and independent Rust DLL rebuild passed.
