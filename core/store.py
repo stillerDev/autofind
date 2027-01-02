@@ -2955,7 +2955,9 @@ class Store:
         # writer can see a future revision and a pinned reader an old snapshot;
         # neither can safely label that background connection's rows. Keep
         # private transactions on their local FTS path rather than publishing
-        # a process-wide ranker with the wrong fingerprint.
+        # a process-wide ranker with the wrong fingerprint. A sealed private
+        # transaction has no FTS and must end before shared lexical retrieval;
+        # ordinary API/MCP searches use committed read-only Stores.
         if getattr(getattr(self, "conn", None), "in_transaction", False) is True:
             return None
         sealed = self.sealed
@@ -2965,10 +2967,10 @@ class Store:
         if clock is not None and clock[4]:
             return None  # persisted seal changed mid-request
         cache_key = (str(self.path), clock) if clock is not None else (str(self.path), *self._stamps())
-        if clock is None and not sealed:
-            # Rapid commits can leave identical filesystem timestamps. The
-            # persisted content revision changes in the same transaction as
-            # supported chunk replacements/deletions, including reused ids.
+        if clock is None:
+            # Rapid commits can leave identical filesystem timestamps in
+            # either mode. A single-file reindex under seal also advances the
+            # persisted content revision even when chunk ids are reused.
             cache_key = (*cache_key, self._content_revision())
         # The sidecar works in BOTH modes: sealed (encrypted) and normal
         # (plaintext). The CLI used to pass ram_bm25=False and silently lose
@@ -3365,7 +3367,10 @@ class Store:
         """Caller should hold _BM25_LOCK; it is reentrant for the sealed rebuild."""
         old = _BM25.get("index")
         _publish_bm25_index_locked(index)
-        _BM25["key"] = (str(self.path), *self._stamps())
+        # Installation can race a later commit. Do not assign today's file
+        # stamps/revision to a ranker built from an earlier fingerprint; the
+        # next lookup verifies the fingerprint and establishes the fast key.
+        _BM25["key"] = None
         _BM25["source_path"] = str(self.path)
         _BM25["fp"] = fp if fp is not None else _BM25.get("fp")
         # A retired sealed reader owns an mmap and a file handle. Keeping it
@@ -3481,29 +3486,22 @@ class Store:
 
     def _remember_sealed_fp(self, fp) -> None:
         payload = json.dumps([int(v) for v in fp])
-        if _meta(self.conn, "bm25_sealed_fp") == payload:
-            return
+        # A background builder can outlive its initiating Store. Never write
+        # the receipt through that connection: a failed read-only DML starts
+        # a transaction on SQLite, and a writable caller may meanwhile have
+        # begun unrelated work which this receipt must not commit. The small
+        # independent, existing-only connection cannot resurrect an erased DB.
         try:
-            _set_meta(self.conn, "bm25_sealed_fp", payload)
-            self._commit_transaction()
-            return
-        except sqlite3.Error:
-            pass  # a readonly store: fall through to a short writable handle
-        # The server only ever opens readers, and a read-only connection made
-        # this a silent no-op. The sidecar the server had just rebuilt was
-        # therefore still "stale" to the next index run, which re-tokenized
-        # the whole corpus (~85 s at 763k chunks) to rewrite an identical
-        # file. One short UPDATE is cheap and WAL keeps it safe next to the
-        # writers.
-        try:
-            writer = sqlite3.connect(str(self.path), timeout=5.0)
+            uri = f"file:{quote(self.path.as_posix(), safe='/')}?mode=rw"
+            writer = sqlite3.connect(uri, uri=True, timeout=5.0)
             try:
-                _set_meta(writer, "bm25_sealed_fp", payload)
-                writer.commit()
+                if _meta(writer, "bm25_sealed_fp") != payload:
+                    _set_meta(writer, "bm25_sealed_fp", payload)
+                    writer.commit()
             finally:
                 writer.close()
         except sqlite3.Error:
-            pass  # a truly read-only disk: the sidecar is still valid on disk
+            pass  # a truly read-only disk or busy writer: sidecar stays valid
 
     def reseal_bm25(self) -> bool:
         """Rebuild the in-RAM BM25 and save the sidecar. Under seal the

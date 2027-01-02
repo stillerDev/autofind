@@ -185,6 +185,7 @@ class SealedBm25RebuildTests(unittest.TestCase):
         store = Store.__new__(Store)
         store.path = Path("C:\\tmp\\index.db")
         store._ram_bm25 = True
+        store._content_revision = Mock(return_value="revision")
         store.conn = Mock()
         began = time.perf_counter()
         try:
@@ -226,6 +227,7 @@ class SealedBm25RebuildTests(unittest.TestCase):
         store = Store.__new__(Store)
         store.path = Path("C:\\tmp\\index.db")
         store._ram_bm25 = True
+        store._content_revision = Mock(return_value="revision")
         began = time.perf_counter()
         try:
             with patch.object(Store, "sealed", new_callable=PropertyMock, return_value=True), \
@@ -270,6 +272,7 @@ class SealedBm25RebuildTests(unittest.TestCase):
         store = Store.__new__(Store)
         store.path = Path("C:\\tmp\\index.db")
         store._ram_bm25 = True
+        store._content_revision = Mock(return_value="revision")
         store.conn = Mock()
         stamps = [(1, 2, 3, 4), (1, 2, 3, 5), (1, 2, 3, 6), (1, 2, 3, 7)]
         try:
@@ -301,8 +304,9 @@ class SealedBm25RebuildTests(unittest.TestCase):
                  "building_fp": (7, 9), "fp": (7, 9)}
         store = Store.__new__(Store)
         store.path = Path("C:////tmp////index.db")
-        cache["key"] = (str(store.path), 1, 2, 3, 4)
+        cache["key"] = (str(store.path), 1, 2, 3, 4, "revision")
         store._ram_bm25 = True
+        store._content_revision = Mock(return_value="revision")
         with patch.object(Store, "sealed", new_callable=PropertyMock, return_value=True), \
                 patch.object(store, "_stamps", return_value=(9, 9, 9, 9)), \
                 patch.object(store, "_chunks_fingerprint", return_value=(7, 9)), \
@@ -311,7 +315,7 @@ class SealedBm25RebuildTests(unittest.TestCase):
             result = store.inram_bm25()
         self.assertIs(result, index)
         load.assert_not_called()
-        self.assertEqual(cache["key"], (str(store.path), 9, 9, 9, 9))
+        self.assertEqual(cache["key"], (str(store.path), 9, 9, 9, 9, "revision"))
 
     def test_a_later_query_gets_the_finished_index(self):
         # The degraded answer is not permanent: once the background build
@@ -322,6 +326,7 @@ class SealedBm25RebuildTests(unittest.TestCase):
         store = Store.__new__(Store)
         store.path = Path("C:\\tmp\\index.db")
         store._ram_bm25 = True
+        store._content_revision = Mock(return_value="revision")
         with patch.object(Store, "sealed", new_callable=PropertyMock, return_value=True), \
                 patch.object(store, "_stamps", return_value=(1, 2, 3, 4)), \
                 patch.object(store, "_chunks_fingerprint", return_value=(7, 9)), \
@@ -354,6 +359,7 @@ class SidecarFingerprintTests(unittest.TestCase):
             reader = Store(db, "hashing-384", 384, readonly=True)
             try:
                 reader._remember_sealed_fp((11, 22))
+                self.assertFalse(reader.conn.in_transaction, "receipt must not pin the read pool snapshot")
             finally:
                 reader.close()
             check = Store(db, "hashing-384", 384, readonly=True)

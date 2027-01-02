@@ -257,3 +257,176 @@ def test_pinned_read_snapshot_does_not_build_ranker_from_later_commit(tmp_path, 
                 assert reader.file_text(fid) == "newerword"
     finally:
         store.clear_bm25_cache()
+
+
+@pytest.mark.parametrize("batched", ["0", "1"])
+def test_sealed_single_reindex_rejects_warm_ranker_at_same_file_stamp(tmp_path, monkeypatch, batched):
+    import struct
+
+    from core import vault
+    from core.indexer import index_single, run_index
+
+    monkeypatch.setenv("AUTOFIND_GENERATION_CLOCK", "0")
+    monkeypatch.setenv("AUTOFIND_BATCH_CONTENT_REVISION", batched)
+    monkeypatch.setattr(store.Store, "_stamps", lambda self: (1, 1))
+    store.clear_bm25_cache()
+    prior_vault = vault.current()
+    vault.install(vault.Vault(b"A" * 32))
+    e = HashingEmbedder()
+    root = tmp_path / "tree"
+    root.mkdir()
+    path = root / "doc.txt"
+    path.write_text("olderword " * 24, encoding="utf-8")
+    config = IndexConfig(home=tmp_path / "home", ocr_enabled=False)
+    try:
+        with store.Store(config.db_path, e.name, e.dim) as writer:
+            run_index([root], config, writer, e, workers=1)
+            writer.seal_index()
+            with store.Store(config.db_path, e.name, e.dim, readonly=True, ram_bm25=True) as reader:
+                old = reader.inram_bm25()
+                assert old is not None and old.search("olderword", 3)
+                writer.save_search_query("history without a content change")
+                writer.commit()
+                assert reader.inram_bm25() is old
+                path.write_text("newerword " * 24, encoding="utf-8")
+                index_single(writer, e, path, config)
+                assert reader.file_text(int(reader.get_file(str(path))["id"])) == ("newerword " * 24).strip()
+                assert reader.inram_bm25(wait=0) is not old
+                # The earlier query is finished; release its old mmap so
+                # Windows can atomically replace the encrypted sidecar.
+                del old
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    ranker = reader.inram_bm25(wait=0)
+                    if ranker is not None:
+                        break
+                    time.sleep(.01)
+                else:
+                    pytest.fail("sealed fixture BM25 did not finish")
+                assert ranker.search("newerword", 3)
+                assert not ranker.search("olderword", 3)
+                # Wait until publication of the encrypted mmap sidecar, not
+                # merely the preceding in-memory ranker installation.
+                with store._BM25_LOCK:
+                    assert isinstance(store._BM25["index"], store.bm25mod.SealedSegmentBM25)
+                    fp = reader._chunks_fingerprint()
+                    assert tuple(store._BM25["index"].fingerprint) == fp
+                    assert json.loads(reader.get_meta("bm25_sealed_fp")) == list(fp)
+                    sidecar = writer._sealed_bm25_path().read_bytes()
+                    magic_len = len(store.bm25mod.SEG_MAGIC)
+                    assert sidecar.startswith(store.bm25mod.SEG_MAGIC)
+                    header_len = struct.unpack_from("<Q", sidecar, magic_len)[0]
+                    header_start = magic_len + 8
+                    assert sidecar[header_start:header_start + header_len].startswith(vault.MAGIC)
+                    assert b"newerword" not in sidecar and b"olderword" not in sidecar
+                    assert not list(config.db_path.parent.glob(config.db_path.name + ".bm25.*"))
+            store.clear_bm25_cache()
+            with store.Store(config.db_path, e.name, e.dim, readonly=True, ram_bm25=True) as restarted:
+                recovered = restarted.inram_bm25()
+                assert isinstance(recovered, store.bm25mod.SealedSegmentBM25)
+                assert recovered.search("newerword", 3) and not recovered.search("olderword", 3)
+    finally:
+        store.clear_bm25_cache()
+        vault.install(prior_vault)
+
+
+def test_sealed_receipt_does_not_commit_caller_or_pin_reader_on_busy_db(tmp_path, monkeypatch):
+    import sqlite3
+
+    db = tmp_path / "fixture.db"
+    with store.Store(db) as writer, store.Store(db, readonly=True) as reader:
+        fid = writer.upsert_file(str(tmp_path / "doc"), 10, 1, "fixture", "text")
+        writer.replace_chunks(fid, "uncommitted")
+        assert writer.conn.in_transaction and not reader.conn.in_transaction
+        connect = sqlite3.connect
+
+        def no_wait(path, *args, **kwargs):
+            # Keep the actual SQLite contention failure deterministic/quick;
+            # only the independent receipt connection gets a zero wait budget.
+            if "mode=rw" in str(path):
+                kwargs["timeout"] = 0.0
+            return connect(path, *args, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", no_wait)
+        fp = (2, 1, 1, 123)
+        writer._remember_sealed_fp(fp)
+        assert writer.conn.in_transaction
+        assert reader.get_file(str(tmp_path / "doc")) is None
+        reader._remember_sealed_fp(fp)
+        assert not reader.conn.in_transaction
+        assert reader.get_meta("bm25_sealed_fp") is None
+        writer.rollback()
+        assert reader.get_file(str(tmp_path / "doc")) is None
+        reader._remember_sealed_fp(fp)
+        assert not reader.conn.in_transaction
+        assert json.loads(reader.get_meta("bm25_sealed_fp")) == list(fp)
+
+
+def test_late_sealed_receipt_does_not_recreate_removed_db(tmp_path):
+    db = tmp_path / "fixture.db"
+    with store.Store(db) as writer:
+        pass
+    db.unlink()
+    writer._remember_sealed_fp((2, 1, 1, 123))
+    assert not db.exists()
+
+
+def test_sealed_http_reader_stays_unpinned_after_background_receipt(tmp_path, monkeypatch):
+    from core import vault
+    from core.indexer import run_index
+
+    monkeypatch.setenv("AUTOFIND_GENERATION_CLOCK", "0")
+    cfg = IndexConfig(home=tmp_path / "home", ocr_enabled=False)
+    root = tmp_path / "tree"
+    root.mkdir()
+    (root / "doc.txt").write_text("olderword initialtoken " * 24, encoding="utf-8")
+    e = HashingEmbedder()
+    prior_vault = vault.current()
+    store.clear_bm25_cache()
+    server = thread = None
+    try:
+        with store.Store(cfg.db_path, e.name, e.dim) as writer:
+            run_index([root], cfg, writer, e, workers=1)
+            vault.enable(cfg.home)
+            writer.seal_index()
+            sidecar = writer._sealed_bm25_path()
+        store.clear_bm25_cache()
+        sidecar.unlink()  # synthetic profile: force the real background rebuild
+        observed = []
+        original = store.Store.inram_bm25
+
+        def observe(reader, *args, **kwargs):
+            if reader.path == cfg.db_path:
+                observed.append((reader.readonly, reader.conn.in_transaction))
+            return original(reader, *args, **kwargs)
+
+        monkeypatch.setattr(store.Store, "inram_bm25", observe)
+        server, base = api.start_server(cfg.db_path, cfg, port=0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def search(word):
+            with urllib.request.urlopen(base + "api/search?q=" + word + "&warmup=1", timeout=10) as response:
+                return json.load(response)
+
+        search("olderword")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with store._BM25_LOCK:
+                if isinstance(store._BM25.get("index"), store.bm25mod.SealedSegmentBM25):
+                    break
+            time.sleep(.01)
+        else:
+            pytest.fail("sealed HTTP background sidecar did not publish")
+        result = search("initialtoken")
+        assert result["hits"]
+        assert "initialtoken" in result["hits"][0]["snippet"].lower()
+        assert len(observed) >= 2 and all(snapshot == (True, False) for snapshot in observed)
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        if thread is not None:
+            thread.join(timeout=5)
+        store.clear_bm25_cache()
+        vault.install(prior_vault)
