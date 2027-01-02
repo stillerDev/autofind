@@ -799,6 +799,7 @@ Environment variables:
 | `AUTOFIND_NATIVE_LISTING=1` | opt-in exact native Rust top-k for broad metadata listings and numeric ties; [measurements and build recipe](native/listing/README.md) |
 | `AUTOFIND_NATIVE_TAB_MASKS=1` | opt-in packed Rust filename-mask filtering for broad unsealed metadata listings; [Windows HTTP measurements and guards](docs/decisions/native-tab-masks.md) |
 | `AUTOFIND_NATIVE_BM25_SCORE=1` | opt-in exact native fused BM25 score for broad unsealed postings, with runtime calibration and NumPy fallback; [measurements](docs/decisions/native-bm25-score.md) |
+| `AUTOFIND_NATIVE_BM25_SCOPE=1` | opt-in exact native narrow-scope posting intersection, preserving global BM25 statistics and ties; [measurements](docs/decisions/native-bm25-scope.md) |
 | `AUTOFIND_SHARE_WINDOWS_OCR_BITMAP=1` | opt-in reuse one verified direct Windows bitmap between language packs, without changing OCR output; [measurements](docs/decisions/shared-windows-ocr-bitmap.md) |
 | `AUTOFIND_NATIVE_INDRA_DESKEW=1` | optional fused Rust thumbnail angle scorer, exact NumPy fallback; [measurements and build recipe](native/indra_deskew/README.md) |
 | `AUTOFIND_NATIVE_INDRA_LINES=1` | optional exact Rust reduction of existing detector labels, no model change; [measurements](docs/decisions/native-indra-lines.md) |
