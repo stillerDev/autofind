@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import platform
+import sqlite3
 import sys
 from pathlib import Path
 from typing import NotRequired, TypedDict
@@ -156,6 +157,52 @@ def _app_report() -> dict:
     return out
 
 
+def _verify_text_sample(conn: sqlite3.Connection, sample: int, problems: list[str]) -> int:
+    """Uniform random sample without keeping multiple content blobs in memory."""
+    import hashlib
+
+    from . import vault as vault_mod
+    from .store import _row_slice
+
+    verified = 0
+    # Rank only lightweight rowids, letting SQLite use the covering PK index.
+    # Pin a single read snapshot: a concurrent writer must not change or remove
+    # a sampled row between the random selection and the individual blob fetch.
+    conn.execute("BEGIN")
+    try:
+        rowids = conn.execute(
+            "SELECT rowid FROM file_texts ORDER BY RANDOM() LIMIT ?", (sample,)
+        ).fetchall()
+        for (rowid,) in rowids:
+            row = conn.execute(
+                "SELECT hash, raw_len, block_size, offsets, data FROM file_texts WHERE rowid=?",
+                (rowid,),
+            ).fetchone()
+            try:
+                if vault_mod.Vault.is_sealed(row["data"]):
+                    continue  # preserve legacy sealed diagnostic behavior
+                # A one-time scan must not evict ordinary search's hot snippets.
+                text = _row_slice(row, 0, int(row["raw_len"]), admit_blocks=False)
+                if not text:
+                    problems.append(
+                        f"stored text for {bytes(row['hash'])[:12].hex()}… cannot be inflated"
+                    )
+                    break
+                digest = hashlib.sha256(text.encode("utf-8")).digest()
+                del text
+                if digest != row["hash"]:
+                    problems.append(
+                        f"stored text no longer matches its hash {bytes(row['hash'])[:12].hex()}…"
+                    )
+                    break
+                verified += 1
+            finally:
+                del row  # retire the blob before fetching the next sampled row
+    finally:
+        conn.rollback()  # release the owned read snapshot, including on failure
+    return verified
+
+
 def self_test(db_path, sample: int = 20, model_dir: Path | None = None) -> dict:
     """A bounded integrity check, meant to run at startup.
 
@@ -176,8 +223,6 @@ def self_test(db_path, sample: int = 20, model_dir: Path | None = None) -> dict:
         result["ok"] = False
         result["problems"].append("no index file")
         return result
-    from . import vault as vault_mod
-
     try:
         # The embedder name must match the index's, or Store._check_embedder
         # refuses the open and the check reports a false "cannot open".
@@ -231,32 +276,7 @@ def self_test(db_path, sample: int = 20, model_dir: Path | None = None) -> dict:
 
         # Sampled hash verification: the content address must still match the
         # bytes. One bad row here means the db or the disk corrupted data.
-        rows = conn.execute(
-            "SELECT hash, raw_len, block_size, offsets, data FROM file_texts "
-            "ORDER BY RANDOM() LIMIT ?", (sample,)
-        ).fetchall()
-        verified = 0
-        import hashlib
-
-        from .store import _row_slice
-
-        for row in rows:
-            if vault_mod.Vault.is_sealed(row["data"]):
-                continue  # sealed: the hash covers the ciphertext, skip
-            text = _row_slice(row, 0, int(row["raw_len"]))
-            if not text:
-                result["problems"].append(
-                    f"stored text for {bytes(row['hash'])[:12].hex()}… cannot be inflated"
-                )
-                break
-            digest = hashlib.sha256(text.encode("utf-8")).digest()
-            if digest != row["hash"]:
-                result["problems"].append(
-                    f"stored text no longer matches its hash {bytes(row['hash'])[:12].hex()}…"
-                )
-                break
-            verified += 1
-        result["checks"]["hashes_verified"] = verified
+        result["checks"]["hashes_verified"] = _verify_text_sample(conn, sample, result["problems"])
     finally:
         store.close()
     result["ok"] = not result["problems"]
