@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 from .compact_paths import CompactPathSet
@@ -19,6 +19,7 @@ def scan_entries(
     scan_errors: list[tuple[str, str]] | None = None,
     *, shared_seen: CompactPathSet | None = None,
     defer_unknown: bool = False,
+    checkpoint: Callable[[], None] | None = None,
 ) -> tuple[list[str | Path], Iterator[FileEntry]]:
     """Apply root rules and return the filtered roots plus a lazy scan iterator."""
     rules = rules_for_roots(config.home, roots)
@@ -57,6 +58,7 @@ def scan_entries(
                 # retain their original per-root dedup sets independently.
                 seen_paths=shared_seen if len(valid_roots) == 1 else None,
                 defer_unknown=defer_unknown,
+                checkpoint=checkpoint,
             )
 
     return valid_roots, entries()

@@ -10,8 +10,9 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Protocol
 
@@ -255,6 +256,17 @@ class SkippedPaths(Protocol):
     def append(self, item: tuple[str, str], /) -> None: ...
 
 
+def _polled_entries(entries: Iterable[os.DirEntry[str]], checkpoint: Callable[[], None]) -> Iterator[os.DirEntry[str]]:
+    """Check once per group of raw entries, even if none will be indexed."""
+    source = iter(entries)
+    while True:
+        checkpoint()
+        batch = tuple(islice(source, 64))
+        yield from batch
+        if len(batch) < 64:
+            return
+
+
 def iter_entries(
     roots: Iterable[str | Path],
     excluded_dirs: frozenset[str] = frozenset(),
@@ -267,7 +279,7 @@ def iter_entries(
     extra_ignore: IgnoreSet | None = None,
     scan_errors: list[tuple[str, str]] | None = None,
     seen_paths: set[str] | CompactPathSet | None = None,
-    *, defer_unknown: bool = False,
+    *, defer_unknown: bool = False, checkpoint: Callable[[], None] | None = None,
 ) -> Iterator[FileEntry]:
     """Yield supported files under every root, skipping noise directories.
 
@@ -296,6 +308,8 @@ def iter_entries(
     )
     blocked = sensitive_dirs(categories) if privacy else frozenset()
     for root in roots:
+        if checkpoint is not None:
+            checkpoint()
         base = Path(root).expanduser()
         try:
             base.stat()
@@ -318,9 +332,12 @@ def iter_entries(
         ignore = IgnoreSet()
         stack = [str(base)]
         while stack:
+            if checkpoint is not None:
+                checkpoint()
             dirpath = stack.pop()
             try:
-                listing = list(os.scandir(dirpath))
+                with os.scandir(dirpath) as discovered:
+                    listing = list(discovered if checkpoint is None else _polled_entries(discovered, checkpoint))
             except OSError as exc:
                 if scan_errors is not None:
                     scan_errors.append((dirpath, f"{type(exc).__name__}: {exc}"))
@@ -328,12 +345,14 @@ def iter_entries(
             # The directory listing already contains the ignore-manifest names.
             # Most folders contain none: avoid three negative filesystem probes
             # per directory. Windows case variants still take the normal loader.
-            if respect_ignore and any(entry.name.lower() in IGNORE_FILES for entry in listing):
-                ignore.add_directory(dirpath)
+            if respect_ignore:
+                manifests = listing if checkpoint is None else _polled_entries(listing, checkpoint)
+                if any(entry.name.lower() in IGNORE_FILES for entry in manifests):
+                    ignore.add_directory(dirpath)
             local_ignored = ignore.child_matcher(dirpath) if respect_ignore else None
             extra_ignored = extra_ignore.child_matcher(dirpath) if extra_ignore else None
             dir_resolved: str | None = None  # resolved once per directory
-            for entry in listing:
+            for entry in listing if checkpoint is None else _polled_entries(listing, checkpoint):
                 name = entry.name
                 # Dotfiles such as .env, .bashrc and .dockerignore are text and
                 # indexed by design; only the ignore manifests themselves are

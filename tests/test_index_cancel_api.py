@@ -1,5 +1,6 @@
 """Exercise browser-facing stop, checkpoint retention and retry on isolated files."""
 import json
+import os
 import threading
 import time
 from urllib.error import HTTPError
@@ -7,13 +8,13 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from core import api, indexer
+from core import api, indexer, scanner
 from core.config import IndexConfig
 from core.embed import HashingEmbedder
 from core.store import Store
 
 
-@pytest.mark.parametrize("phase", ["scan", "extract"])
+@pytest.mark.parametrize("phase", ["scan", "extract", "empty-dirs", "filtered"])
 def test_stop_named_job_and_resume(tmp_path, monkeypatch, phase):
     cfg = IndexConfig(home=tmp_path / "home", ocr_enabled=False, extract_workers=1)
     cfg.ensure_home()
@@ -32,10 +33,44 @@ def test_stop_named_job_and_resume(tmp_path, monkeypatch, phase):
 
     at_boundary, release = threading.Event(), threading.Event()
 
+    # A browser stop must reach the filesystem walk even before 256 files
+    # pass filtering and the normal metadata/progress checkpoint can run.
+    visited = 0
+
+    def sparse_step():
+        nonlocal visited
+        visited += 1
+        if not at_boundary.is_set():
+            at_boundary.set()
+            assert release.wait(10)
+
+    if phase == "empty-dirs":
+        for i in range(32):
+            (root / f"empty-{i}").mkdir()
+        scandir = os.scandir
+
+        def observe_dir(path):
+            if isinstance(path, str) and os.path.dirname(path) == str(root):
+                sparse_step()
+            return scandir(path)
+
+        monkeypatch.setattr(os, "scandir", observe_dir)
+    elif phase == "filtered":
+        for i in range(256):
+            (root / f"short-{i}.txt").touch()
+        passes_privacy = scanner._passes_privacy
+
+        def observe_entry(path, *args):
+            if os.path.basename(path).startswith("short-"):
+                sparse_step()
+            return passes_privacy(path, *args)
+
+        monkeypatch.setattr(scanner, "_passes_privacy", observe_entry)
+
     def at_progress(*args, progress, **kwargs):
         def observe(done, total, status, path):
             progress(done, total, status, path)
-            match = status == "scan" if phase == "scan" else (total and done >= 5 and status != "finalize")
+            match = (phase == "scan" and status == "scan") or (phase == "extract" and total and done >= 5 and status != "finalize")
             if match and not at_boundary.is_set():
                 at_boundary.set()
                 assert release.wait(10)
@@ -92,7 +127,11 @@ def test_stop_named_job_and_resume(tmp_path, monkeypatch, phase):
         with Store(cfg.db_path, embed.name, embed.dim) as store:
             assert store.get_file(str(seed))["id"] == seed_id  # no partial prune
             committed = store.conn.execute("SELECT COUNT(*) FROM files").fetchone()[0] - 1
-        if phase == "scan":
+        if phase == "empty-dirs":
+            assert visited == 1
+        elif phase == "filtered":
+            assert 1 <= visited <= 64
+        if phase != "extract":
             assert committed == 0
         else:
             assert 4 <= committed <= 5
@@ -108,3 +147,44 @@ def test_stop_named_job_and_resume(tmp_path, monkeypatch, phase):
         server.shutdown()
         server.server_close()
         thread.join(timeout=10)
+
+
+def test_stop_during_wide_directory_enumeration_closes_handle(tmp_path, monkeypatch):
+    cfg = IndexConfig(home=tmp_path / "home", ocr_enabled=False, extract_workers=1)
+    cfg.ensure_home()
+    root = tmp_path / "wide"
+    root.mkdir()
+    for i in range(192):
+        (root / f"tiny-{i}").touch()
+
+    stream = os.scandir(root)
+    count = 0
+    closed = False
+    cancel = threading.Event()
+
+    class ObservedDirectory:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            nonlocal closed
+            closed = True
+            stream.close()
+
+        def __iter__(self):
+            nonlocal count
+            for entry in stream:
+                count += 1
+                cancel.set()
+                yield entry
+
+    scandir = os.scandir
+    monkeypatch.setattr(os, "scandir", lambda path: ObservedDirectory() if str(path) == str(root) else scandir(path))
+    embed = HashingEmbedder()
+    try:
+        with Store(cfg.db_path, embed.name, embed.dim) as store, pytest.raises(indexer.IndexCancelled):
+            indexer.run_index([root], cfg, store, embed, workers=1, cancel_check=cancel.is_set)
+    finally:
+        stream.close()
+    assert 1 <= count <= 64
+    assert closed

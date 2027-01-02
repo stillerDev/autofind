@@ -158,6 +158,7 @@ def run_index(
     roots, scanned_entries = scan_entries(
         roots, config, blocked, scan_errors,
         defer_unknown=True,
+        checkpoint=(lambda: _check_cancel(cancel_check)) if cancel_check is not None else None,
         shared_seen=seen if isinstance(seen, CompactPathSet) else None,
     )
     scan_owns_seen = isinstance(seen, CompactPathSet) and len(roots) == 1
