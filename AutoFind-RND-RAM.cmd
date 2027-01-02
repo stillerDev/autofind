@@ -43,6 +43,12 @@ set "AUTOFIND_SHARE_WINDOWS_OCR_BITMAP=1"
 set "AUTOFIND_NATIVE_INDRA_DESKEW=1"
 set "AUTOFIND_NATIVE_INDRA_LINES=1"
 set "AUTOFIND_LAZY_INDRA_RECOGNIZERS=1"
+rem Explicit RAM launcher only; the mapped loader verifies the exact local
+rem qualified model bytes and falls back to original ONNX if incompatible.
+if exist "%~dp0.qa-indra-ort-w127\manifest.json" (
+    set "AUTOFIND_INDRA_ORT_MMAP=1"
+    set "AUTOFIND_INDRA_ORT_PACK_DIR=%~dp0.qa-indra-ort-w127"
+)
 set "AUTOFIND_BORROW_WINDOWS_OCR_RGB=1"
 set "AUTOFIND_BORROW_RGB_IMAGES=1"
 set "AUTOFIND_TILED_HSV=1"

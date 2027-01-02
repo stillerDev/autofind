@@ -1040,9 +1040,10 @@ class _LazyRecognizers:
     silently omitting this script or substituting a different recognizer.
     """
 
-    def __init__(self, directory: Path, threads: int) -> None:
+    def __init__(self, directory: Path, threads: int, session_loader=None) -> None:
         self.directory = directory
         self.threads = threads
+        self.session_loader = session_loader or _session
         self.artifacts = {item.name: item for item in INDRA_ARTIFACTS}
         self.sessions: dict[str, object] = {}
         self.lock = threading.Lock()
@@ -1071,7 +1072,7 @@ class _LazyRecognizers:
                     if problem:
                         raise ValueError(problem)
                     stamp = path.stat()
-                    session = _session(path, self.threads)
+                    session = self.session_loader(path, self.threads)
                     after = path.stat()
                     if (stamp.st_dev, stamp.st_ino, stamp.st_size, stamp.st_mtime_ns) != (
                         after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns
@@ -1147,6 +1148,12 @@ class Engine:
         base = spec.vocabs.get("")
         if base is None:
             raise ValueError("indra pack meta.json is missing the base 'vocab' entry")
+        session_loader = _session
+        if os.environ.get("AUTOFIND_INDRA_ORT_MMAP", "0") == "1":
+            from .indra_ort import open_qualified
+            mapped_pack = open_qualified(directory, threads, _session)
+            if mapped_pack is not None:
+                session_loader = mapped_pack.session
         lazy = None
         if os.environ.get("AUTOFIND_LAZY_INDRA_RECOGNIZERS", "0") == "1":
             meta_artifact = next((item for item in INDRA_ARTIFACTS if item.name == "meta.json"), None)
@@ -1155,10 +1162,10 @@ class Engine:
             # including any early failure in an otherwise unused recognizer.
             if (meta_artifact is not None and _artifact_matches(meta_artifact, metadata)
                     and verify_pack(directory) is None):
-                lazy = _LazyRecognizers(directory, threads)
+                lazy = _LazyRecognizers(directory, threads, session_loader)
 
         def recognizer(name: str):
-            return lazy.defer(name) if lazy is not None else _session(directory / name, threads)
+            return lazy.defer(name) if lazy is not None else session_loader(directory / name, threads)
 
         groups = [
             Group(name=name, session=recognizer(f"rec_{name}.onnx"), vocab=vocab)
@@ -1166,10 +1173,10 @@ class Engine:
             if name and (lazy is not None or (directory / f"rec_{name}.onnx").is_file())
         ]
         optional = lambda name: (  # noqa: E731
-            _session(directory / name, threads) if (directory / name).is_file() else None
+            session_loader(directory / name, threads) if (directory / name).is_file() else None
         )
         return cls(
-            det=_session(directory / "det.onnx", threads),
+            det=session_loader(directory / "det.onnx", threads),
             rec=recognizer("rec.onnx"),
             vocab=base,
             groups=groups,
