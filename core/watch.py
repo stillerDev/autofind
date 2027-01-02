@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 import os
+import stat
 import struct
 import sys
 import threading
@@ -28,6 +29,7 @@ from array import array
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from . import vault as _vault_mod
 from .config import IndexConfig, eligible_roots
@@ -39,6 +41,17 @@ from .store import Store
 from .store_metadata import iter_file_path_rows
 
 Stamp = tuple[int, float]
+
+
+def _path_kind(path: str) -> Literal["file", "other", "missing", "unknown"]:
+    """Separate confirmed absence from transient filesystem failures."""
+    try:
+        mode = Path(path).stat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    except OSError:
+        return "unknown"
+    return "file" if stat.S_ISREG(mode) else "other"
 
 
 class _CompactSnapshot(Mapping[str, Stamp]):
@@ -330,11 +343,13 @@ class Watcher:
         changed: list[str] = []
         removed: list[str] = []
         for path in paths:
-            try:
-                exists = Path(path).is_file()
-            except OSError:
-                exists = False
-            (changed if exists else removed).append(path)
+            kind = _path_kind(path)
+            if kind == "file":
+                changed.append(path)
+            elif kind != "unknown":
+                removed.append(path)
+            # A locked/unavailable file can be retried on the next event or
+            # snapshot. Dropping its id here would also drop pins and notes.
         # run_index re-filters through the scanner: kinds, size limits, privacy
         # and .gitignore parity are decided there, not here.
         if changed or removed:
@@ -375,8 +390,10 @@ class Watcher:
                 try:
                     if now - Path(path).stat().st_mtime < self.settle:
                         state[path] = stamp
-                except OSError:
+                except (FileNotFoundError, NotADirectoryError):
                     pass
+                except OSError:
+                    state[path] = stamp  # unknown; retry without emitting a deletion
         return state
 
     def _owns(self, path: str) -> bool:
@@ -409,7 +426,7 @@ class Watcher:
             lowered = path.lower()
             if lowered not in roots and not lowered.startswith(prefixes):
                 continue
-            if path in known or Store._within_roots(path, failed_roots) or Path(path).exists():
+            if path in known or Store._within_roots(path, failed_roots) or _path_kind(path) != "missing":
                 continue
             store.drop_file(int(row["id"]))
             removed += 1
