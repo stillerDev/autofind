@@ -456,3 +456,14 @@ cd shell-app && cargo check --locked
 
 - Independent dependency-free Rust Win32 directory reader (ordinary wide local directories only, compact metadata, all-or-none fallback, no MFT or admin requirement). Threshold 512 retains normal small-folder path. Synthetic flat 8192-files ABBA: scan 54.18→55.45 ms (no speedup); Python allocation peak 8.86→1.95 MiB; first IndexJob tree WS 69.76→61.69 MiB, USS 48.88→40.64 MiB. First wall 892.17→789.95 ms, not attributable solely to scanner; nested 32×256 neutral. Exact ordered manifest, persisted rows/search payloads and no-op skip. Enabled in local RAM profile only. [ADR](docs/decisions/native-directory-scanner.md)
 - Validation: 2684 Python passed/3 skipped; 317 JS; Ruff/mypy; 44 combined RAM tests; independent DLL build matched.
+
+
+## Local R&D W127 (2027-01-02; not published to main)
+
+- Exact narrow scoped BM25: 120k synthetic rows, actual HTTP 9.494→6.506ms and 12.110→7.702ms for verified narrow cases; scoped scratch 1.11MB→16–48KB, 208 exact warm +32 cold FTS comparisons. [ADR](docs/decisions/native-bm25-scope.md).
+- Host/runtime-qualified mapped ORT weights: two isolated OCR workers loaded WS 225.92→172.60 MiB, USS161.29→105.54; peak USS232.10→181.24. 72 exact OCR/graph comparisons; retained converted artifact verified, actual indexing parity including lazy mode. No original model or visible-app RAM claim. [ADR](docs/decisions/indra-ort-mmap.md).
+- Release auxiliary tray notification with generation-safe UI lifecycle (main unchanged); 3 paired real WebView tests: hidden WS520.94→466.52, USS154.66→139.80; reopened WS529.37→473.74/USS162.34→146.55; one fewer WebView descendant. [ADR](docs/decisions/release-notify-webview.md).
+- Official verified SQLite 3.55.0 in explicit app-local isolated launcher (no global Python change, old profile untouched); 75/75 synthetic files, workers/HTTP/CLI/cross-version backups exact. See [provenance and compatibility](native/sqlite-runtime/README.md) and [upstream rare WAL-reset fix](https://www.sqlite.org/wal.html#the_wal_reset_bug).
+- Fixed HTTP rejected POST framing: never process rejected body as next request, bound discard of small frame and close connection, reject ambiguous/unsupported/truncated body. Four deterministic defects reproduced on both SQLite versions and fixed; 61 focused cases passed on each.
+- FTS idle-merge strategy rejected: total process writes including final compaction +1.06%; no runtime change. [ADR](docs/decisions/fts-idle-merge-rejected.md). Further independent research [backlog](docs/decisions/rd-exploration-2027-01-02-wave127.md).
+- Validation: default full suite 2712 passed/3 skipped before HTTP-fix commit, then targeted 61 passed on both runtimes after fix; final patched-runtime full suite 2724 passed/3 skipped; 317 JS, 63 combined search/OCR flag tests, Ruff/mypy, independently rebuilt exact scope DLL, five native notification lifecycle tests and real WebView behavior.
