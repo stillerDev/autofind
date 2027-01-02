@@ -799,6 +799,7 @@ Environment variables:
 | `AUTOFIND_NATIVE_LISTING=1` | opt-in exact native Rust top-k for broad metadata listings and numeric ties; [measurements and build recipe](native/listing/README.md) |
 | `AUTOFIND_NATIVE_TAB_MASKS=1` | opt-in packed Rust filename-mask filtering for broad unsealed metadata listings; [Windows HTTP measurements and guards](docs/decisions/native-tab-masks.md) |
 | `AUTOFIND_NATIVE_BM25_SCORE=1` | opt-in exact native fused BM25 score for broad unsealed postings, with runtime calibration and NumPy fallback; [measurements](docs/decisions/native-bm25-score.md) |
+| `AUTOFIND_SHARE_WINDOWS_OCR_BITMAP=1` | opt-in reuse one verified direct Windows bitmap between language packs, without changing OCR output; [measurements](docs/decisions/shared-windows-ocr-bitmap.md) |
 | `AUTOFIND_WEBVIEW_IDLE_MEMORY=1` | manual Windows experiment: ask WebView2 for lower memory and suspend the hidden main page after collapse; restores the same page; [measured limits](docs/decisions/idle-webview-memory.md) |
 | `AUTOFIND_LOCAL_NAME_ONLY_BATCHES=1` | opt-in bounded local preparation only when the entire pending queue is proven metadata-only; mixed queues retain workers; [measurements and limitations](docs/decisions/local-name-only-batches.md) |
 | `AUTOFIND_LAZY_LISTING_PAGE=1` | opt-in hydrate only visible hits for grouped read-only metadata listings; [benchmarks and guards](docs/decisions/lazy-listing-page.md) |
