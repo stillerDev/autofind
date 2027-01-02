@@ -58,14 +58,19 @@ def test_stop_named_job_and_resume(tmp_path, monkeypatch, phase):
     elif phase == "filtered":
         for i in range(256):
             (root / f"short-{i}.txt").touch()
-        passes_privacy = scanner._passes_privacy
+        bind_privacy = scanner.child_privacy_matcher
 
-        def observe_entry(path, *args):
-            if os.path.basename(path).startswith("short-"):
-                sparse_step()
-            return passes_privacy(path, *args)
+        def observe_directory(directory, *args):
+            child_reason = bind_privacy(directory, *args)
 
-        monkeypatch.setattr(scanner, "_passes_privacy", observe_entry)
+            def observe_entry(name):
+                if name.startswith("short-"):
+                    sparse_step()
+                return child_reason(name)
+
+            return observe_entry
+
+        monkeypatch.setattr(scanner, "child_privacy_matcher", observe_directory)
 
     def at_progress(*args, progress, **kwargs):
         def observe(done, total, status, path):
