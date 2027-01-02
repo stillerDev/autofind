@@ -804,6 +804,8 @@ Environment variables:
 | `AUTOFIND_NATIVE_INDRA_DESKEW=1` | optional fused Rust thumbnail angle scorer, exact NumPy fallback; [measurements and build recipe](native/indra_deskew/README.md) |
 | `AUTOFIND_NATIVE_INDRA_LINES=1` | optional exact Rust reduction of existing detector labels, no model change; [measurements](docs/decisions/native-indra-lines.md) |
 | `AUTOFIND_LAZY_INDRA_RECOGNIZERS=1` | opt-in lazy verified recognizer graph initialization, with eager fallback for custom or unverified packs; [measurements and limitations](docs/decisions/indra-lazy-recognizers.md) |
+| `AUTOFIND_INDRA_ORT_MMAP=1` | opt-in qualified ORT model mapping on the verified host/runtime/cache, exact ONNX fallback; [measurements](docs/decisions/indra-ort-mmap.md) |
+| `AUTOFIND_RELEASE_NOTIFY_WEBVIEW=1` | opt-in close the auxiliary tray notification WebView after dismissal; main interface remains unchanged; [measurements](docs/decisions/release-notify-webview.md) |
 | `AUTOFIND_WEBVIEW_IDLE_MEMORY=1` | manual Windows experiment: ask WebView2 for lower memory and suspend the hidden main page after collapse; restores the same page; [measured limits](docs/decisions/idle-webview-memory.md) |
 | `AUTOFIND_LOCAL_NAME_ONLY_BATCHES=1` | opt-in bounded local preparation only when the entire pending queue is proven metadata-only; mixed queues retain workers; [measurements and limitations](docs/decisions/local-name-only-batches.md) |
 | `AUTOFIND_NATIVE_SCANNER=1` | opt-in compact native Windows directory enumeration for verified wide folders, with safe legacy fallback; [measurements and limitations](docs/decisions/native-directory-scanner.md) |
