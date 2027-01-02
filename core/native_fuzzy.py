@@ -10,6 +10,7 @@ import ctypes as C
 import hashlib
 import sys
 from functools import lru_cache
+from operator import index as integer_index
 from pathlib import Path
 
 from .lazynp import np
@@ -84,6 +85,71 @@ def rank_candidates(index, needle: str, candidates, limit: int):
         return None
     return [(int(index.ids[p]), float(score)) for p, score in
             zip(out_positions[:count], out_scores[:count])]
+
+
+@lru_cache(maxsize=1)
+def _load_mask_rank():
+    library = _checked_library()
+    if library is None:
+        return None
+    try:
+        rank = library.af_rank_masked_subsequence
+        rank.argtypes = [C.c_void_p, C.c_size_t, C.c_void_p, C.c_void_p, C.c_void_p,
+                         C.c_void_p, C.c_size_t, C.c_int64, C.c_void_p, C.c_size_t,
+                         C.c_void_p, C.c_size_t, C.c_bool, C.c_void_p, C.c_void_p, C.c_size_t]
+        rank.restype = C.c_ssize_t
+        return rank
+    except (OSError, ValueError, AttributeError, UnicodeError):
+        # Older checksum-valid ABI-1 DLLs simply lack the optional export.
+        return None
+
+
+def rank_masked(index, needle: str, mask: int, skip: set[int] | None, limit: int):
+    """Return (ranked hits, rare positions), or None for the legacy path.
+
+    Fewer than MIN_CANDIDATES survivors still use NumPy scoring. Bounded
+    position list eliminates full-corpus arrays even for a sparse mask.
+    """
+    if (not needle or not needle.isascii() or not all(0x20 <= ord(ch) < 0x7F for ch in needle)
+            or not 1 <= limit <= 4096 or (skip is not None and len(skip) > 4096)
+            or not 0 <= mask < 2**63 or len(index) < MIN_CANDIDATES):
+        return None
+    arrays = (index.blob_array, index.offsets, index.name_chars, index.name_len, index.masks)
+    expected = (np.dtype("uint8"), np.dtype("int64"), np.dtype("int32"), np.dtype("int32"), np.dtype("int64"))
+    # Unlike the old ABI-1 scorer, the new export handles actual mmap
+    # layouts with deliberately unaligned numeric views via read_unaligned.
+    if any(a.dtype != dtype or a.ndim != 1 or not a.flags.c_contiguous
+           for a, dtype in zip(arrays, expected)):
+        return None
+    if (len(index.offsets) != len(index) + 1 or len(index.name_chars) != len(index)
+            or len(index.masks) != len(index) or len(index.name_len) != len(index)
+            or len(index.blob_array) >= (1 << 31)):
+        return None
+    rank = _load_mask_rank()
+    if rank is None:
+        return None
+    try:
+        omitted = np.asarray(sorted(integer_index(p) for p in skip or ()), dtype=np.int64)
+        output_limit = min(limit, len(index))
+        out_positions = np.empty(max(MIN_CANDIDATES, output_limit), dtype=np.int64)
+        out_scores = np.empty(output_limit, dtype=np.float64)
+        encoded = needle.encode("ascii")
+        # On unaligned sidecars the previous path was NumPy, not Rust.
+        # Its single-letter formula uses division rather than a reciprocal.
+        numpy_single = not all(a.flags.aligned for a in arrays[:3])
+        count = rank(index.blob_array.ctypes.data, index.blob_array.nbytes,
+                     index.offsets.ctypes.data, index.name_chars.ctypes.data, index.name_len.ctypes.data,
+                     index.masks.ctypes.data, len(index), mask, omitted.ctypes.data, len(omitted),
+                     C.c_char_p(encoded), len(encoded), numpy_single, out_positions.ctypes.data,
+                     out_scores.ctypes.data, output_limit)
+        if -(MIN_CANDIDATES - 1) - 2 <= count <= -2:
+            return None, out_positions[:-count - 2]
+        if count < 0 or count > output_limit:
+            return None
+        return [(int(index.ids[p]), float(score)) for p, score in
+                zip(out_positions[:count], out_scores[:count])], None
+    except (OSError, ValueError, TypeError, OverflowError, MemoryError):
+        return None
 
 
 @lru_cache(maxsize=1)

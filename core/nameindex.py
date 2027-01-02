@@ -1143,28 +1143,43 @@ class NameIndex:
     ) -> list[tuple[int, float]]:
         if limit <= 0:
             return []
-        candidates = self._candidates(needle)
-        if not len(candidates):
-            return []
-        if skip:
-            if len(candidates) >= 256:
-                # The literal tier supplies only a small set of positions.
-                # Filter in NumPy instead of boxing every fuzzy candidate
-                # into Python ints; boolean indexing retains original order.
-                if len(skip) == 1:
-                    keep = candidates != next(iter(skip))
-                else:
-                    taken = np.fromiter(skip, dtype=np.intp, count=len(skip))
-                    keep = ~np.isin(candidates, taken, assume_unique=True)
-            else:
-                keep = np.fromiter(
-                    (position not in skip for position in candidates.tolist()),
-                    dtype=bool,
-                    count=len(candidates),
-                )
-            candidates = candidates[keep]
+        candidates = None
+        if (os.environ.get("AUTOFIND_NATIVE_FUZZY") == "1"
+                and os.environ.get("AUTOFIND_FUSED_FUZZY_MASK") == "1"
+                and needle.isascii() and ALPHABET_CHARS.issuperset(needle)):
+            from .native_fuzzy import rank_masked
+
+            masked = rank_masked(self, needle, char_mask(needle), skip, limit)
+            if masked is not None:
+                ranked, candidates = masked
+                if ranked is not None:
+                    return ranked
+        if candidates is None:
+            candidates = self._candidates(needle)
             if not len(candidates):
                 return []
+            if skip:
+                if len(candidates) >= 256:
+                    # The literal tier supplies only a small set of positions.
+                    # Filter in NumPy instead of boxing every fuzzy candidate
+                    # into Python ints; boolean indexing retains original order.
+                    if len(skip) == 1:
+                        keep = candidates != next(iter(skip))
+                    else:
+                        taken = np.fromiter(skip, dtype=np.intp, count=len(skip))
+                        keep = ~np.isin(candidates, taken, assume_unique=True)
+                else:
+                    keep = np.fromiter(
+                        (position not in skip for position in candidates.tolist()),
+                        dtype=bool,
+                        count=len(candidates),
+                    )
+                candidates = candidates[keep]
+                if not len(candidates):
+                    return []
+
+        if not len(candidates):
+            return []
 
         # Experimental native scorer borrows the same candidates/arrays. It
         # cannot change ranking, limits or filters; unsupported inputs fall back.
