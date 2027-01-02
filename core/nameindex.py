@@ -34,6 +34,7 @@ import threading
 import time
 from array import array
 from collections.abc import Iterable, Sequence
+from io import BytesIO
 from itertools import chain, islice
 from pathlib import Path
 
@@ -63,6 +64,7 @@ ALPHABET_BYTES = bytes(range(0x20, 0x7F))
 ALPHABET_FIRST = 0x20
 ALPHA_TILE_MIN_BYTES = 2 * 1024 * 1024
 ALPHA_TILE_BYTES = 512 * 1024
+ALPHA_LOW_MEMORY_TILE_BYTES = 64 * 1024
 NAME_AUTO_STREAM_MIN_FILES = 200_000
 _NAME_SORT_PREFIX_MIN = 131_072
 _NAME_SORT_TILE = 32_768
@@ -260,7 +262,9 @@ def _tiled_alpha_table(flat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Stable per-byte positions, using bounded sorting and integer scratch."""
     # Count every byte in bounded tiles; no int64 conversion of the entire
     # string buffer. Ignore NUL and non-ASCII bytes exactly as before.
-    chunk_size = ALPHA_TILE_BYTES
+    chunk_size = (ALPHA_LOW_MEMORY_TILE_BYTES
+                  if os.environ.get("AUTOFIND_BOUNDED_NAME_BUILD_PEAK", "0") == "1"
+                  else ALPHA_TILE_BYTES)
     counts = np.zeros(256, dtype=np.int64)
     for start in range(0, len(flat), chunk_size):
         counts += np.bincount(flat[start:start + chunk_size], minlength=256)
@@ -790,7 +794,8 @@ class NameIndex:
         """
         ids, masks, sizes, mtimes = array("q"), array("q"), array("q"), array("d")
         lengths, chars, codes = array("i"), array("i"), array("B")
-        blobs = [bytearray() for _ in range(4)]
+        low_peak = os.environ.get("AUTOFIND_BOUNDED_NAME_BUILD_PEAK", "0") == "1"
+        blobs: list[bytearray | BytesIO] = [BytesIO() if low_peak else bytearray() for _ in range(4)]
         offsets = [array("q", [0]) for _ in range(4)]
         vocabulary: list[str] = []
         seen: dict[str, int] = {}
@@ -818,9 +823,14 @@ class NameIndex:
                 path.encode("utf-8", "surrogatepass"),
                 path.lower().encode("utf-8", "surrogatepass"),
             )):
-                blob.extend(encoded)
-                blob.append(0)
-                starts.append(len(blob))
+                if isinstance(blob, BytesIO):
+                    blob.write(encoded)
+                    blob.write(b"\0")
+                    starts.append(blob.tell())
+                else:
+                    blob.extend(encoded)
+                    blob.append(0)
+                    starts.append(len(blob))
             code = seen.get(kind)
             if code is None:
                 code = len(vocabulary)
@@ -833,8 +843,15 @@ class NameIndex:
         # otherwise uses several simultaneous per-byte integer arrays).
         blob_arrays = []
         for i in range(len(blobs)):
-            blob_arrays.append(np.frombuffer(bytes(blobs[i]), dtype=np.uint8))
-            blobs[i] = bytearray()
+            buffer = blobs[i]
+            if isinstance(buffer, BytesIO):
+                # CPython transfers the immutable value without an unconditional
+                # full-size copy. The closed stream leaves only read-only bytes.
+                blob_arrays.append(np.frombuffer(buffer.getvalue(), dtype=np.uint8))
+                buffer.close()
+            else:
+                blob_arrays.append(np.frombuffer(bytes(buffer), dtype=np.uint8))
+                blobs[i] = bytearray()
         flat = blob_arrays[0]
         starts, alpha = _tiled_alpha_table(flat)
         arrays = {
