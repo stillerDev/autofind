@@ -120,25 +120,32 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def verify_pack() -> str | None:
+def _artifact_problem(directory: Path, artifact: Artifact) -> str | None:
+    path = directory / artifact.name
+    try:
+        if not path.is_file():
+            return f"missing {artifact.name}"
+        size = path.stat().st_size
+        if size != artifact.bytes_expected:
+            return f"{artifact.name}: {size} bytes, expected {artifact.bytes_expected}"
+        if file_sha256(path) != artifact.sha256:
+            return f"{artifact.name}: checksum mismatch"
+    except OSError:
+        return f"{artifact.name}: unreadable"
+    return None
+
+
+def verify_pack(directory: Path | None = None) -> str | None:
     """Why the pack on disk cannot be trusted yet, or `None` when it can.
 
     Doctor and the engine report use this instead of `pack_present()`: a
     half-downloaded pack is present and useless.
     """
-    directory = pack_dir()
+    directory = pack_dir() if directory is None else directory
     for artifact in INDRA_ARTIFACTS:
-        path = directory / artifact.name
-        try:
-            if not path.is_file():
-                return f"missing {artifact.name}"
-            size = path.stat().st_size
-            if size != artifact.bytes_expected:
-                return f"{artifact.name}: {size} bytes, expected {artifact.bytes_expected}"
-            if file_sha256(path) != artifact.sha256:
-                return f"{artifact.name}: checksum mismatch"
-        except OSError:
-            return f"{artifact.name}: unreadable"
+        problem = _artifact_problem(directory, artifact)
+        if problem:
+            return problem
     return None
 
 
@@ -1021,6 +1028,80 @@ def _session(path: Path, threads: int):
     )
 
 
+def _artifact_matches(artifact: Artifact, data: bytes) -> bool:
+    return len(data) == artifact.bytes_expected and hashlib.sha256(data).hexdigest() == artifact.sha256
+
+
+class _LazyRecognizers:
+    """One verified pack, at most one graph creation at a time per process.
+
+    ONNX sessions may run concurrently, but previous eager construction was
+    serialized. A sticky late creation failure rejects the engine rather than
+    silently omitting this script or substituting a different recognizer.
+    """
+
+    def __init__(self, directory: Path, threads: int) -> None:
+        self.directory = directory
+        self.threads = threads
+        self.artifacts = {item.name: item for item in INDRA_ARTIFACTS}
+        self.sessions: dict[str, object] = {}
+        self.lock = threading.Lock()
+        self.error: str | None = None
+
+    def _check(self) -> None:
+        if self.error is not None:
+            raise RuntimeError(self.error)
+
+    def check(self) -> None:
+        with self.lock:
+            self._check()
+
+    def get(self, name: str):
+        with self.lock:
+            self._check()
+            if name not in self.sessions:
+                try:
+                    artifact = self.artifacts[name]
+                    # A file might have been replaced since preflight.
+                    # Verify around path-based ORT construction: using bytes
+                    # would keep the entire model serialization in each
+                    # InferenceSession in current Python ONNXRuntime.
+                    path = self.directory / name
+                    problem = _artifact_problem(self.directory, artifact)
+                    if problem:
+                        raise ValueError(problem)
+                    stamp = path.stat()
+                    session = _session(path, self.threads)
+                    after = path.stat()
+                    if (stamp.st_dev, stamp.st_ino, stamp.st_size, stamp.st_mtime_ns) != (
+                        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns
+                    ):
+                        raise ValueError("model file changed while loading")
+                    problem = _artifact_problem(self.directory, artifact)
+                    if problem:
+                        raise ValueError(problem)
+                    self.sessions[name] = session
+                except Exception as exc:
+                    self.error = f"indra pack failed to load deferred {name}: {exc}"
+                    raise RuntimeError(self.error) from exc
+            return self.sessions[name]
+
+    def defer(self, name: str):
+        return _DeferredRecognizer(self, name)
+
+
+@dataclass(frozen=True, slots=True)
+class _DeferredRecognizer:
+    pool: _LazyRecognizers
+    name: str
+
+    def get_outputs(self):
+        return self.pool.get(self.name).get_outputs()
+
+    def run(self, names, feed):
+        return self.pool.get(self.name).run(names, feed)
+
+
 def _run(session, feed: dict) -> dict:
     """Output name -> array, whatever order the graph exports them in."""
     names = [output.name for output in session.get_outputs()]
@@ -1043,6 +1124,7 @@ class Engine:
         height: int,
         window: int,
         script_groups: list[str] | None = None,
+        lazy_recognizers: _LazyRecognizers | None = None,
     ) -> None:
         self.det = det
         self.rec = rec
@@ -1054,26 +1136,41 @@ class Engine:
         self.height = height
         self.window = window
         self.script_groups = script_groups or []
+        self._lazy_recognizers = lazy_recognizers
 
     @classmethod
     def load(cls, directory: Path, threads: int = 2) -> Engine:
-        spec = _Spec.parse(json.loads((directory / "meta.json").read_text(encoding="utf-8")))
+        metadata = (directory / "meta.json").read_bytes()
+        spec = _Spec.parse(json.loads(metadata.decode("utf-8")))
         # A pack without the bare "vocab" entry used to raise a bare KeyError here,
         # which _core() cached as "indra permanently unavailable" with no clue why.
         base = spec.vocabs.get("")
         if base is None:
             raise ValueError("indra pack meta.json is missing the base 'vocab' entry")
+        lazy = None
+        if os.environ.get("AUTOFIND_LAZY_INDRA_RECOGNIZERS", "0") == "1":
+            meta_artifact = next((item for item in INDRA_ARTIFACTS if item.name == "meta.json"), None)
+            # Restrict the experiment to the completely verified pinned pack.
+            # Unverified, custom, missing or broken packs retain eager behavior,
+            # including any early failure in an otherwise unused recognizer.
+            if (meta_artifact is not None and _artifact_matches(meta_artifact, metadata)
+                    and verify_pack(directory) is None):
+                lazy = _LazyRecognizers(directory, threads)
+
+        def recognizer(name: str):
+            return lazy.defer(name) if lazy is not None else _session(directory / name, threads)
+
         groups = [
-            Group(name=name, session=_session(directory / f"rec_{name}.onnx", threads), vocab=vocab)
+            Group(name=name, session=recognizer(f"rec_{name}.onnx"), vocab=vocab)
             for name, vocab in spec.vocabs.items()
-            if name and (directory / f"rec_{name}.onnx").is_file()
+            if name and (lazy is not None or (directory / f"rec_{name}.onnx").is_file())
         ]
         optional = lambda name: (  # noqa: E731
             _session(directory / name, threads) if (directory / name).is_file() else None
         )
         return cls(
             det=_session(directory / "det.onnx", threads),
-            rec=_session(directory / "rec.onnx", threads),
+            rec=recognizer("rec.onnx"),
             vocab=base,
             groups=groups,
             script_session=optional("script.onnx") if groups else None,
@@ -1082,10 +1179,13 @@ class Engine:
             height=spec.height,
             window=spec.window,
             script_groups=spec.script_groups,
+            lazy_recognizers=lazy,
         )
 
     def read(self, page: np.ndarray) -> str:
         """The page's text, one detected line per line, in reading order."""
+        if self._lazy_recognizers is not None:
+            self._lazy_recognizers.check()
         if page.shape[0] < 2 or page.shape[1] < 2:
             return ""
         # The orientation model reads the preview straightened by its row
@@ -1265,6 +1365,8 @@ class Engine:
                         if text.strip() and conf > best[j][1]:
                             best[j] = (text, conf)
                 del batch
+        if self._lazy_recognizers is not None:
+            self._lazy_recognizers.check()
         return best
 
     def line_groups(self, crops: list[Crop]):
